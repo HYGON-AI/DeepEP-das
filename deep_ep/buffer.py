@@ -45,6 +45,7 @@ class Buffer:
         enable_shrink: bool = False,
         enable_dispatch_ll_layered: bool = False,
         enable_combine_overlap: bool = False,
+        enable_ll_layered_opt: bool = False,
     ) -> None:
         """
         Initialize the communication buffer.
@@ -67,6 +68,7 @@ class Buffer:
             enable_shrink: whether to enable shrink mode. The enable mode allocates a mask buffer to support masking ranks dynamically.
             enable_dispatch_ll_layered: Enable low-latency mode with hierarchical dispatch operators.
             enable_combine_overlap: deepgemm DOWN gemm overlop combine send
+            enable_ll_layered_opt: whether to enable low-latency mode with optimized hierarchical dispatch and combine operators, combine currently does not have zero-copy mode.
         """
         check_nvlink_connections(group)
 
@@ -92,7 +94,8 @@ class Buffer:
             explicitly_destroy,
             enable_shrink,
             enable_dispatch_ll_layered,
-            enable_combine_overlap
+            enable_combine_overlap,
+            enable_ll_layered_opt
         )
 
         # Synchronize device IDs
@@ -219,7 +222,7 @@ class Buffer:
     @staticmethod
     def get_low_latency_rdma_size_hint(
         num_max_dispatch_tokens_per_rank: int, hidden: int, num_ranks: int, num_experts: int, 
-        enable_dispatch_ll_layered: bool = False, quant_group_size: int = 0
+        enable_dispatch_ll_layered: bool = False, quant_group_size: int = 0, enable_ll_layered_opt: bool = False, num_topk: int = 8
     ) -> int:
         """
         Get a minimum size requirement for the RDMA buffer. The size calculation will be done with BF16.
@@ -236,7 +239,7 @@ class Buffer:
         """
         return deep_ep_cpp.get_low_latency_rdma_size_hint(
             num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts, 
-            enable_dispatch_ll_layered, quant_group_size
+            enable_dispatch_ll_layered, quant_group_size, enable_ll_layered_opt, num_topk
         )
 
     def get_comm_stream(self) -> torch.Stream:
@@ -849,7 +852,7 @@ class Buffer:
         self.runtime.clean_low_latency_buffer(num_max_dispatch_tokens_per_rank, hidden, num_experts, quant_group_size)
 
     # noinspection PyTypeChecker
-    def low_latency_dispatch(self, x: torch.Tensor, topk_idx: torch.Tensor,
+    def low_latency_dispatch(self, x: torch.Tensor, topk_idx: torch.Tensor, topk_weight: torch.Tensor,
                              num_max_dispatch_tokens_per_rank: int, num_experts: int,
                              quant_type: int = 1, quant_group_size: int = 0, fp8_round_scale: bool = False,
                              async_finish: bool = False, return_recv_hook: bool = False) -> \
@@ -866,6 +869,7 @@ class Buffer:
                 supported. The number of tokens to be dispatched must be less than `num_max_dispatch_tokens_per_rank`.
             topk_idx: `torch.Tensor` with `deep_ep.topk_idx_t` (typically `torch.int64`), shaped as `[num_tokens, num_topk]`,
                 only several top-k shapes are supported. `-1` indices (not selecting any expert) are supported.
+            topk_weight: `torch.Tensor` with `torch.float`, shaped as `[num_tokens, num_topk]`,
             num_max_dispatch_tokens_per_rank: the maximum number of tokens to dispatch, all the ranks must hold the same value.
             num_experts: the number of all experts.
             量化配置
@@ -916,12 +920,12 @@ class Buffer:
             event: the event after executing the kernel (valid only if `async_finish` is set).
             hook: the receiving hook function (valid only if `return_recv_hook` is set).
         """
-        packed_recv_x, packed_recv_x_scales, packed_recv_count, packed_recv_src_info, packed_recv_layout_range, event, hook = \
-            self.runtime.low_latency_dispatch(x, topk_idx,
+        packed_recv_x, packed_recv_x_scales, packed_recv_count, packed_recv_src_info, packed_recv_weights_info, recv_token_unique_counter, recv_token_meta, packed_recv_layout_range, event, hook = \
+            self.runtime.low_latency_dispatch(x, topk_idx, topk_weight,
                                               num_max_dispatch_tokens_per_rank, num_experts,
                                               quant_type, quant_group_size, fp8_round_scale,
                                               async_finish, return_recv_hook)
-        handle = (packed_recv_src_info, packed_recv_layout_range, num_max_dispatch_tokens_per_rank, x.size(1), num_experts)
+        handle = (packed_recv_src_info, packed_recv_weights_info, recv_token_unique_counter, recv_token_meta, packed_recv_layout_range, num_max_dispatch_tokens_per_rank, x.size(1), num_experts)
         tensors_to_record = (x, topk_idx,
                              packed_recv_x, packed_recv_x_scales, packed_recv_count,
                              packed_recv_src_info, packed_recv_layout_range)
@@ -972,8 +976,8 @@ class Buffer:
             event: the event after executing the kernel (valid only if `async_finish` is set).
             hook: the receiving hook function (valid only if `return_recv_hook` is set).
         """
-        src_info, layout_range, num_max_dispatch_tokens_per_rank, hidden, num_experts = handle
-        combined_x, event, hook = self.runtime.low_latency_combine(x, topk_idx, topk_weights, src_info, layout_range,
+        src_info, weight_info, recv_token_unique_counter, recv_token_meta, layout_range, num_max_dispatch_tokens_per_rank, hidden, num_experts = handle
+        combined_x, event, hook = self.runtime.low_latency_combine(x, topk_idx, topk_weights, src_info,  weight_info, recv_token_unique_counter, recv_token_meta, layout_range,
                                                                    packed_recv_count, comp_signal, block_m, threshold, num_sms,
                                                                    combine_wait_recv_cost_stats, 
                                                                    num_max_dispatch_tokens_per_rank, num_experts,
@@ -993,5 +997,5 @@ class Buffer:
                 `[num_local_experts, num_ranks * num_max_dispatch_tokens_per_rank, hidden]`, you should fill this buffer
                 by yourself.
         """
-        src_info, layout_range, num_max_dispatch_tokens_per_rank, hidden, num_experts = handle
+        src_info,  weight_info, recv_token_unique_counter, recv_token_meta, layout_range, num_max_dispatch_tokens_per_rank, hidden, num_experts = handle
         return self.runtime.get_next_low_latency_combine_buffer(num_max_dispatch_tokens_per_rank, hidden, num_experts)

@@ -17,13 +17,14 @@ namespace deep_ep {
 
 Buffer::Buffer(int rank, int num_ranks, int64_t num_nvl_bytes, int64_t num_rdma_bytes,
                bool low_latency_mode, bool explicitly_destroy, bool enable_shrink, 
-               bool enable_dispatch_ll_layered, bool enable_combine_overlap)
+               bool enable_dispatch_ll_layered, bool enable_combine_overlap, bool enable_ll_layered_opt)
     : rank(rank), num_ranks(num_ranks), num_nvl_bytes(num_nvl_bytes),
       num_rdma_bytes(num_rdma_bytes), low_latency_mode(low_latency_mode),
       explicitly_destroy(explicitly_destroy),
       enable_shrink(enable_shrink),
       enable_dispatch_ll_layered(enable_dispatch_ll_layered),
       enable_combine_overlap(enable_combine_overlap),
+      enable_ll_layered_opt(enable_ll_layered_opt),
       comm_stream(at::hip::getStreamFromPoolMasqueradingAsCUDA(true)) {
     // Metadata memory
     int64_t barrier_signal_bytes     = NUM_MAX_NVL_PEERS * sizeof(int);
@@ -1301,8 +1302,8 @@ void Buffer::clean_low_latency_buffer(int num_max_dispatch_tokens_per_rank, int 
                                            at::hip::getCurrentHIPStreamMasqueradingAsCUDA());
 }
 
-std::tuple<torch::Tensor, std::optional<torch::Tensor>, torch::Tensor, torch::Tensor, torch::Tensor, std::optional<EventHandle>, std::optional<std::function<void()>>>
-Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_idx,
+std::tuple<torch::Tensor, std::optional<torch::Tensor>, torch::Tensor, torch::Tensor, std::optional<torch::Tensor>, std::optional<torch::Tensor>, std::optional<torch::Tensor>, torch::Tensor, std::optional<EventHandle>, std::optional<std::function<void()>>>
+Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_idx, const torch::Tensor& topk_weights,
                              int num_max_dispatch_tokens_per_rank, int num_experts,
                              int quant_type, int quant_group_size, bool fp8_round_scale,
                              bool async, bool return_recv_hook) {
@@ -1322,7 +1323,7 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
     auto num_local_experts = num_experts / num_ranks;
 
     // Buffer control
-    LowLatencyLayout layout(rdma_buffer_ptr, num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts, enable_dispatch_ll_layered, quant_group_size);
+    LowLatencyLayout layout(rdma_buffer_ptr, num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts, enable_dispatch_ll_layered, quant_group_size, enable_ll_layered_opt, num_topk);
     EP_HOST_ASSERT(layout.total_bytes <= num_rdma_bytes);
     auto buffer = layout.buffers[low_latency_buffer_idx];
     auto next_buffer = layout.buffers[low_latency_buffer_idx ^= 1];
@@ -1349,16 +1350,29 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
     auto packed_recv_x = torch::empty({num_local_experts, num_ranks * num_max_dispatch_tokens_per_rank, hidden}, x.options().dtype(packed_recv_x_dtype));
 
     torch::Dtype dtype = torch::kInt32;
-    if(enable_dispatch_ll_layered or enable_combine_overlap){
+    if(enable_dispatch_ll_layered or enable_combine_overlap or enable_ll_layered_opt){
         dtype = torch::kInt64;
     }
-    auto packed_recv_src_info = torch::empty(
-        {num_local_experts, num_ranks * num_max_dispatch_tokens_per_rank},
+    int recv_src_info_line_nums = num_local_experts;
+    if (enable_ll_layered_opt) {
+        recv_src_info_line_nums += 1; // use to record expert_mask
+    }
+    auto packed_recv_src_info = torch::zeros(
+        {recv_src_info_line_nums, num_ranks * num_max_dispatch_tokens_per_rank},
         torch::dtype(dtype).device(torch::kCUDA)
     );
 
     auto packed_recv_layout_range = torch::empty({num_local_experts, num_ranks}, torch::dtype(torch::kInt64).device(torch::kCUDA));
     auto packed_recv_count = torch::empty({num_local_experts}, torch::dtype(torch::kInt32).device(torch::kCUDA));
+
+    auto packed_recv_weights_info = std::optional<torch::Tensor>(); // The last line is used to record the meaningful location of local experts.
+    float* packed_recv_weights_info_ptr = nullptr;
+    auto recv_token_unique_map = std::optional<torch::Tensor>();
+    int* recv_token_unique_map_ptr = nullptr;
+    auto recv_token_unique_counter = std::optional<torch::Tensor>(); // only one
+    int* recv_token_unique_counter_ptr = nullptr;
+    auto recv_token_meta = std::optional<torch::Tensor>();
+    int64_t* recv_token_meta_ptr = nullptr;
 
     // Allocate column-majored scales
     auto packed_recv_x_scales = std::optional<torch::Tensor>();
@@ -1373,7 +1387,7 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
             if (quant_type == 3) {
                 scales_col_size = hidden / (QUANTIZATION_GROUPSIZE * 4);
             } else {
-                scales_col_size = hidden / QUANTIZATION_GROUPSIZE;
+                scales_col_size = hidden / QUANTIZATION_GROUPSIZE; // 128
             }
         }
 
@@ -1388,8 +1402,54 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
         packed_recv_x_scales = torch::transpose(packed_recv_x_scales.value(), 1, 2);
         packed_recv_x_scales_ptr = packed_recv_x_scales->data_ptr();
     }
+    if (enable_ll_layered_opt) {
+        packed_recv_weights_info = torch::zeros({recv_src_info_line_nums, num_ranks * num_max_dispatch_tokens_per_rank}, torch::dtype(torch::kFloat).device(torch::kCUDA)); // The last line is used to record the meaningful location of local experts.
+        packed_recv_weights_info_ptr = packed_recv_weights_info->data_ptr<float>();
+        recv_token_unique_map = torch::full({num_ranks * num_max_dispatch_tokens_per_rank}, -1, torch::dtype(torch::kInt32).device(torch::kCUDA));
+        recv_token_unique_map_ptr = recv_token_unique_map->data_ptr<int>();
+        recv_token_unique_counter = torch::zeros({1}, torch::dtype(torch::kInt32).device(torch::kCUDA)); // only one
+        recv_token_unique_counter_ptr = recv_token_unique_counter->data_ptr<int>();
+        recv_token_meta = torch::zeros({num_ranks * num_max_dispatch_tokens_per_rank}, torch::dtype(torch::kInt64).device(torch::kCUDA));
+        recv_token_meta_ptr = recv_token_meta->data_ptr<int64_t>();
 
-    if(!enable_dispatch_ll_layered){
+        // Kernel launch
+        auto next_clean_meta = next_buffer.clean_meta();
+        auto launcher = [=](int phases) {
+            internode_ll::dispatch_ll_layered_opt(packed_recv_x.data_ptr(), (float*)packed_recv_x_scales_ptr,
+                                packed_recv_src_info.data_ptr<int64_t>(), packed_recv_weights_info_ptr, packed_recv_layout_range.data_ptr<int64_t>(),
+                                packed_recv_count.data_ptr<int>(),
+                                global_atomic_counter.data_ptr<int>(),
+                                recv_token_unique_map_ptr,      // [num_ranks * num_max_dispatch_tokens_per_rank], init=-1
+                                recv_token_unique_counter_ptr,  // [1], init=0，
+                                recv_token_meta_ptr,        // [num_ranks * num_max_dispatch_tokens_per_rank]
+                                buffer.dispatch_rdma_recv_data_buffer, buffer.dispatch_rdma_recv_count_buffer, buffer.dispatch_rdma_node_recv_flag_buffer,
+                                buffer.dispatch_rdma_send_buffer,
+                                x.data_ptr(), topk_idx.data_ptr<int64_t>(), topk_weights.data_ptr<float>(), next_buffer.combine_other_node_topk_idx,
+                                next_clean_meta.first, next_clean_meta.second,
+                                num_tokens, hidden, num_max_dispatch_tokens_per_rank,
+                                num_topk, num_experts, rank, num_ranks, quant_type > 0,
+                                workspace, num_device_sms, launch_stream, phases);
+        };
+        launcher(return_recv_hook ? LOW_LATENCY_SEND_PHASE : (LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE));
+
+        // Wait streams
+        std::optional<EventHandle> event;
+        if (async) {
+            // NOTES: we must ensure the all tensors will not be deallocated before the stream-wait happens,
+            // so in Python API, we must wrap all tensors into the event handle.
+            event = EventHandle(launch_stream);
+        } else if (not return_recv_hook) {
+            stream_wait(compute_stream, launch_stream);
+        }
+
+        // Receiver callback
+        std::optional<std::function<void()>> recv_hook = std::nullopt;
+        if (return_recv_hook)
+            recv_hook = [=]() { launcher(LOW_LATENCY_RECV_PHASE); };
+
+        // Return values
+        return {packed_recv_x, packed_recv_x_scales, packed_recv_count, packed_recv_src_info, packed_recv_weights_info, recv_token_unique_counter, recv_token_meta, packed_recv_layout_range, event, recv_hook};
+    } else if(!enable_dispatch_ll_layered){
         // Kernel launch
         auto next_clean_meta = next_buffer.clean_meta();
         auto launcher = [=](int phases) {
@@ -1425,7 +1485,7 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
             recv_hook = [=]() { launcher(LOW_LATENCY_RECV_PHASE); };
 
         // Return values
-        return {packed_recv_x, packed_recv_x_scales, packed_recv_count, packed_recv_src_info, packed_recv_layout_range, event, recv_hook};
+        return {packed_recv_x, packed_recv_x_scales, packed_recv_count, packed_recv_src_info, packed_recv_weights_info, recv_token_unique_counter, recv_token_meta, packed_recv_layout_range, event, recv_hook};
     } else {
         // Kernel launch
         auto next_clean_meta = next_buffer.clean_meta();
@@ -1463,14 +1523,14 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
             recv_hook = [=]() { launcher(LOW_LATENCY_RECV_PHASE); };
 
         // Return values
-        return {packed_recv_x, packed_recv_x_scales, packed_recv_count, packed_recv_src_info, packed_recv_layout_range, event, recv_hook};
+        return {packed_recv_x, packed_recv_x_scales, packed_recv_count, packed_recv_src_info, packed_recv_weights_info, recv_token_unique_counter, recv_token_meta, packed_recv_layout_range, event, recv_hook};
     }
 
 }
 
 std::tuple<torch::Tensor, std::optional<EventHandle>, std::optional<std::function<void()>>>
 Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_idx, const torch::Tensor& topk_weights,
-                            const torch::Tensor& src_info, const torch::Tensor& layout_range,
+                            const torch::Tensor& src_info, const std::optional<torch::Tensor>& weight_info, const std::optional<torch::Tensor>& token_unique_counter, const std::optional<torch::Tensor>& token_meta, const torch::Tensor& layout_range,
                             const std::optional<torch::Tensor>& packed_recv_count,
                             const std::optional<torch::Tensor>& comp_signal,
                             int block_m, int threshold, int num_sms,
@@ -1487,6 +1547,9 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
     EP_HOST_ASSERT((!enable_combine_overlap || block_m != -1) && "Overlap mode requires block_m != -1");
     EP_HOST_ASSERT((!enable_combine_overlap || threshold != -1) && "Overlap mode requires threshold != -1");
     EP_HOST_ASSERT((!enable_combine_overlap || num_sms != -1) && "Overlap mode requires num_sms != -1");
+    EP_HOST_ASSERT((!enable_ll_layered_opt || weight_info.has_value()) && "enable_ll_layered_opt mode requires weight_info");
+    EP_HOST_ASSERT((!enable_ll_layered_opt || token_unique_counter.has_value()) && "enable_ll_layered_opt mode requires token_unique_counter");
+    EP_HOST_ASSERT((!enable_ll_layered_opt || token_meta.has_value()) && "enable_ll_layered_opt mode requires token_meta");
     if (comp_signal.has_value()) {
         EP_HOST_ASSERT(comp_signal->dim() == 1 and comp_signal->is_contiguous());
         EP_HOST_ASSERT(comp_signal->scalar_type() == torch::kInt32);
@@ -1505,7 +1568,9 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
     EP_HOST_ASSERT(topk_weights.size(0) <= num_max_dispatch_tokens_per_rank);
     EP_HOST_ASSERT(topk_weights.scalar_type() == torch::kFloat32);
     EP_HOST_ASSERT(src_info.dim() == 2 and src_info.is_contiguous());
-    if (!enable_dispatch_ll_layered && !enable_combine_overlap) {
+    if (enable_ll_layered_opt) {
+        EP_HOST_ASSERT(src_info.scalar_type() == torch::kInt64 and (x.size(0) + 1) == src_info.size(0));
+    } else if (!enable_dispatch_ll_layered && !enable_combine_overlap) {
         EP_HOST_ASSERT(src_info.scalar_type() == torch::kInt32 and x.size(0) == src_info.size(0));
     } else {
         EP_HOST_ASSERT(src_info.scalar_type() == torch::kInt64 and x.size(0) == src_info.size(0));        
@@ -1525,8 +1590,11 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
     auto num_local_experts = num_experts / num_ranks, num_topk = static_cast<int>(topk_weights.size(1));
     auto num_combined_tokens = static_cast<int>(topk_weights.size(0));
     auto global_atomic_counter = torch::zeros({1}, torch::dtype(torch::kInt32).device(torch::kCUDA));
+    auto atomic_counter_per_node = std::optional<torch::Tensor>();
+    int* atomic_counter_per_node_ptr = nullptr;
+
     // Buffer control
-    LowLatencyLayout layout(rdma_buffer_ptr, num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts, enable_dispatch_ll_layered);
+    LowLatencyLayout layout(rdma_buffer_ptr, num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts, enable_dispatch_ll_layered, 0, enable_ll_layered_opt, num_topk);
     EP_HOST_ASSERT(layout.total_bytes <= num_rdma_bytes);
     auto buffer = layout.buffers[low_latency_buffer_idx];
     auto next_buffer = layout.buffers[low_latency_buffer_idx ^= 1];
@@ -1552,7 +1620,44 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
 
     // Kernel launch
     auto next_clean_meta = next_buffer.clean_meta();
-    if(!enable_combine_overlap) {
+    if (enable_ll_layered_opt) {
+        atomic_counter_per_node = torch::zeros({num_ranks}, torch::dtype(torch::kInt32).device(torch::kCUDA));
+        atomic_counter_per_node_ptr = atomic_counter_per_node->data_ptr<int>();
+
+        auto launcher = [=](int phases) {
+            internode_ll::combine_ll_layered_opt(combined_x.data_ptr(),
+                                  buffer.combine_rdma_recv_data_buffer, buffer.combine_rdma_recv_flag_buffer, buffer.combine_rdma_node_recv_flag_buffer,
+                                  buffer.combine_rdma_send_buffer,
+                                  x.data_ptr(), topk_idx.data_ptr<int64_t>(), topk_weights.data_ptr<float>(), buffer.combine_other_node_topk_idx,
+                                  src_info.data_ptr<int64_t>(), weight_info->data_ptr<float>(), token_unique_counter->data_ptr<int>(), token_meta->data_ptr<int64_t>(), layout_range.data_ptr<int64_t>(),
+                                  global_atomic_counter.data_ptr<int>(), atomic_counter_per_node_ptr,
+                                  next_clean_meta.first, next_clean_meta.second,
+                                  num_combined_tokens, hidden, num_max_dispatch_tokens_per_rank,
+                                  num_topk, num_experts, rank, num_ranks,
+                                  workspace, num_device_sms, num_sms, launch_stream,
+                                  phases);
+        };
+        launcher(return_recv_hook ? LOW_LATENCY_SEND_PHASE : (LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE));
+
+        // Wait streams
+        std::optional<EventHandle> event;
+        if (async) {
+            // NOTES: we must ensure the all tensors will not be deallocated before the stream-wait happens,
+            // so in Python API, we must wrap all tensors into the event handle.
+            event = EventHandle(launch_stream);
+        } else if (not return_recv_hook) {
+            stream_wait(compute_stream, launch_stream);
+        }
+
+        // Receiver callback
+        std::optional<std::function<void()>> recv_hook = std::nullopt;
+        if (return_recv_hook)
+            recv_hook = [=]() { launcher(LOW_LATENCY_RECV_PHASE); };
+
+        // Return values
+        return {combined_x, event, recv_hook};
+
+    } else if(!enable_combine_overlap) {
         auto launcher = [=](int phases) {
             internode_ll::combine(
                 combined_x.data_ptr(),
@@ -1664,7 +1769,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("current_stream_wait", &deep_ep::EventHandle::current_stream_wait);
 
     pybind11::class_<deep_ep::Buffer>(m, "Buffer")
-        .def(pybind11::init<int, int, int64_t, int64_t, bool, bool, bool, bool, bool>())
+        .def(pybind11::init<int, int, int64_t, int64_t, bool, bool, bool, bool, bool, bool>())
         .def("is_available", &deep_ep::Buffer::is_available)
         .def("get_num_rdma_ranks", &deep_ep::Buffer::get_num_rdma_ranks)
         .def("get_rdma_rank", &deep_ep::Buffer::get_rdma_rank)

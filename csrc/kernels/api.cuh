@@ -152,7 +152,19 @@ void dispatch(void* packed_recv_x, void* packed_recv_x_scales,
                 int num_topk, int num_experts, int rank, int num_ranks,
                 int quant_type, int group_size, bool fp8_round_scale,
                 void* workspace, int num_device_sms, hipStream_t stream, int phases);
-
+void dispatch_ll_layered_opt(void* packed_recv_x, float* packed_recv_x_scales,
+              int64_t* packed_recv_src_info, float* packed_recv_weight_info, int64_t* packed_recv_layout_range,
+              int* packed_recv_count,
+              int* global_atomic_counter,
+              int*  recv_token_unique_map,      // [num_ranks * num_max_dispatch_tokens_per_rank], init=-1
+              int*  recv_token_unique_counter,
+              int64_t* recv_token_meta,
+              void* rdma_recv_x, int64_t* rdma_recv_count, int64_t* rdma_node_recv_flag, void* rdma_x,
+              const void* x, const int64_t* topk_idx, const float* topk_weights, int64_t* other_node_topk_idx,
+              int64_t* next_clean, int num_next_clean_int,
+              int num_tokens, int hidden, int num_max_dispatch_tokens_per_rank,
+              int num_topk, int num_experts, int rank, int num_ranks, bool use_fp8,
+              void* workspace, int num_device_sms, hipStream_t stream, int phases);
 void dispatch_ll_layered(bool dispatch_ll_dispatch_opt,
                 void* packed_recv_x, void* packed_recv_x_scales,
                 int64_t* packed_recv_src_info, int64_t* packed_recv_layout_range,
@@ -194,6 +206,18 @@ void combine_sbo(void* combined_x,
                 int num_topk, int num_experts, int rank, int num_ranks,
                 void* workspace, int num_device_sms, hipStream_t stream,
                 int phases, bool zero_copy);
+
+void combine_ll_layered_opt(void* combined_x,
+                            void* rdma_recv_x, int64_t* rdma_recv_flag, int64_t* rdma_node_recv_flag, void* rdma_send_x,
+                            const void* x, const int64_t* topk_idx, const float* topk_weights, const int64_t* other_node_topk_idx,
+                            const int64_t* src_info, const float* weight_info, int* recv_token_unique_counter, int64_t* recv_token_meta,
+                            const int64_t* layout_range,
+                            int* global_atomic_counter, int* atomic_counter_per_node,
+                            int64_t* next_clean, int num_next_clean_int,
+                            int num_combined_tokens, int hidden, int num_max_dispatch_tokens_per_rank,
+                            int num_topk, int num_experts, int rank, int num_ranks,
+                            void* workspace, int num_device_sms, int num_sms, hipStream_t stream,
+                            int phases);
 } // namespace internode_ll
 
 } // namespace deep_ep

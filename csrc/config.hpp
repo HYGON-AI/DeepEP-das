@@ -118,6 +118,11 @@ struct LowLatencyBuffer {
     int64_t* combine_rdma_recv_flag_buffer = nullptr;
 
     void* combine_rdma_send_buffer_data_start = nullptr;
+
+    int64_t* dispatch_rdma_node_recv_flag_buffer = nullptr;
+    int64_t* combine_rdma_node_recv_flag_buffer = nullptr;
+    int64_t* combine_other_node_topk_idx = nullptr;
+
     size_t num_bytes_per_combine_msg = 0;
 
     std::pair<int64_t*, int> clean_meta() {
@@ -137,8 +142,8 @@ struct LowLatencyLayout {
     }
 
     LowLatencyLayout(void *rdma_buffer, int num_max_dispatch_tokens_per_rank, int hidden,
-                     int num_ranks, int num_experts, bool enable_dispatch_ll_layered=false, int quant_group_size=0) {
-        const int num_scales = hidden / QUANTIZATION_GROUPSIZE;
+                     int num_ranks, int num_experts, bool enable_dispatch_ll_layered=false, int quant_group_size=0, bool enable_ll_layered_opt=false, int num_topk=8) {
+        const int num_scales = hidden / QUANTIZATION_GROUPSIZE; // 128
 
         const int num_nodes = num_ranks / NUM_MAX_NVL_PEERS;
 
@@ -158,12 +163,20 @@ struct LowLatencyLayout {
         size_t num_bytes_per_combine_msg = hidden * sizeof(hip_bfloat16) + 
                                            (enable_dispatch_ll_layered ? 0 :
                                            num_scales * sizeof(__hip_bfloat162));
-
+        if (enable_ll_layered_opt) {
+            num_bytes_per_dispatch_msg = sizeof(int4) + std::max(hidden * sizeof(hip_bfloat16), hidden + num_scales * sizeof(float));
+            num_bytes_per_combine_msg = hidden * sizeof(hip_bfloat16);
+        }
         // Send buffer
         size_t dispatch_send_buffer_bytes =
             num_max_dispatch_tokens_per_rank * num_bytes_per_dispatch_msg;
         size_t combine_send_buffer_bytes =
             num_experts * num_max_dispatch_tokens_per_rank * num_bytes_per_combine_msg;
+        if (enable_ll_layered_opt) {
+            dispatch_send_buffer_bytes = num_nodes * num_max_dispatch_tokens_per_rank * (num_bytes_per_dispatch_msg +
+                            num_topk * sizeof(int64_t) + num_topk * sizeof(float)); // token + topk_idx + topk_weights
+            combine_send_buffer_bytes = num_ranks * num_max_dispatch_tokens_per_rank * num_bytes_per_combine_msg;
+        }
         size_t send_buffer_bytes = std::max(dispatch_send_buffer_bytes, combine_send_buffer_bytes);
         EP_HOST_ASSERT(send_buffer_bytes % sizeof(int4) == 0);
         total_bytes += send_buffer_bytes * 2;
@@ -174,6 +187,9 @@ struct LowLatencyLayout {
             num_experts * num_max_dispatch_tokens_per_rank * num_bytes_per_dispatch_msg;
         size_t combine_recv_buffer_bytes =
             num_experts * num_max_dispatch_tokens_per_rank * num_bytes_per_combine_msg;
+        if (enable_ll_layered_opt) {
+            combine_recv_buffer_bytes = num_nodes * num_nodes * num_max_dispatch_tokens_per_rank * num_bytes_per_combine_msg;
+        }
         size_t recv_buffer_bytes =
             std::max(dispatch_recv_data_buffer_bytes, combine_recv_buffer_bytes);
         EP_HOST_ASSERT(recv_buffer_bytes % sizeof(int4) == 0);
@@ -189,6 +205,20 @@ struct LowLatencyLayout {
         size_t signaling_buffer_bytes = std::max(dispatch_recv_count_buffer_bytes, combine_recv_flag_buffer_bytes);
         size_t signaling_buffer_bytes_aligned = ALIGN<size_t>(signaling_buffer_bytes, 128);
         total_bytes += signaling_buffer_bytes_aligned * 2;
+
+
+        size_t combine_other_node_topk_idx_bytes = 0;
+        size_t signaling_node_buffer_bytes_aligned = 0;
+
+        if (enable_ll_layered_opt) {
+            size_t dispatch_node_recv_flag_buffer_bytes = num_nodes * sizeof(int64_t);
+            size_t combine_node_recv_flag_buffer_bytes = num_nodes * sizeof(int64_t);
+            size_t signaling_node_buffer_bytes = std::max(dispatch_node_recv_flag_buffer_bytes, combine_node_recv_flag_buffer_bytes);
+            signaling_node_buffer_bytes_aligned = ALIGN<size_t>(signaling_node_buffer_bytes, 128);
+            combine_other_node_topk_idx_bytes = (num_nodes - 1) * num_max_dispatch_tokens_per_rank * num_topk * sizeof(int64_t);
+            total_bytes += signaling_node_buffer_bytes_aligned * 2;
+            total_bytes += combine_other_node_topk_idx_bytes * 2;
+        }
 
         // Assign pointers
         // NOTES: we still leave some space for distinguishing dispatch/combine buffer,
@@ -207,6 +237,10 @@ struct LowLatencyLayout {
                 // combine_rdma_send_buffer_data_start
                 advance(rdma_buffer, signaling_buffer_bytes_aligned * 2 + send_buffer_bytes * i),
                 //
+                advance<int64_t*>(rdma_buffer, signaling_buffer_bytes_aligned * 2 + send_buffer_bytes * 2 + recv_buffer_bytes * 2 + signaling_node_buffer_bytes_aligned * i),
+                advance<int64_t*>(rdma_buffer, signaling_buffer_bytes_aligned * 2 + send_buffer_bytes * 2 + recv_buffer_bytes * 2 + signaling_node_buffer_bytes_aligned * i),
+                advance<int64_t*>(rdma_buffer, signaling_buffer_bytes_aligned * 2 + send_buffer_bytes * 2 + recv_buffer_bytes * 2 + signaling_node_buffer_bytes_aligned * 2 + combine_other_node_topk_idx_bytes * i),
+
                 num_bytes_per_combine_msg
             };
         }
@@ -215,10 +249,10 @@ struct LowLatencyLayout {
 
 inline size_t get_low_latency_rdma_size_hint(int num_max_dispatch_tokens_per_rank, int hidden,
                                              int num_ranks, int num_experts, 
-                                             bool enable_dispatch_ll_layered=false, int quant_group_size=0) {
+                                             bool enable_dispatch_ll_layered=false, int quant_group_size=0, bool enable_ll_layered_opt=false, int num_topk=8) {
     auto num_bytes =
         LowLatencyLayout(nullptr, num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts, 
-        enable_dispatch_ll_layered, quant_group_size)
+        enable_dispatch_ll_layered, quant_group_size, enable_ll_layered_opt, num_topk)
             .total_bytes;
     return ((num_bytes + NUM_BUFFER_ALIGNMENT_BYTES) / NUM_BUFFER_ALIGNMENT_BYTES) *
            NUM_BUFFER_ALIGNMENT_BYTES;

@@ -436,6 +436,14 @@ __forceinline__ __device__ out_dtype_t extract_required_scale_format(float value
     }
 }
 
+__forceinline__ __device__ float quarter_warp_reduce_max(float value) {
+    value = max(value, shfl_xor<float>(value, 8));
+    value = max(value, shfl_xor<float>(value, 4));
+    value = max(value, shfl_xor<float>( value, 2));
+    value = max(value, shfl_xor<float>(value, 1));
+    return value;
+}
+
 __forceinline__ __device__ int get_lane_id() {
     int lane_id = threadIdx.x % kWarpSize;
     return lane_id;
