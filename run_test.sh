@@ -1,15 +1,23 @@
 # 设置默认值
 testmode="internode"
 profiling=""
+extra_args=()
 
-for para in $*
-do
-    if [[ $para == --testmode* ]];then
-        testmode=${para#*=}
-    elif [[ $para == --profiling* ]];then
-        profiling=${para#*=}
-    fi
+for para in "$@"; do
+    case "$para" in
+        --testmode=*)
+            testmode=${para#*=}
+            ;;
+        --profiling=*)
+            profiling=${para#*=}
+            ;;
+        *)
+            extra_args+=("$para")
+            ;;
+    esac
 done
+
+test_extra_args="${extra_args[*]}"
 
 CURRENT_DIR=$( cd "$( dirname "$0" )" && pwd )
 echo "CURRENT_DIR = ${CURRENT_DIR}"
@@ -41,7 +49,8 @@ mpirun -np ${GPUS}  --hostfile ${HOSTFILE} \
                     ${PORT} \
                     --launch_with_binding=${LAUNCH_WITH_BINDING} \
                     --testmode=${testmode} \
-                    --profiling=${profiling}
+                    --profiling=${profiling} \
+                    ${test_extra_args}
                     "
 		            # > log-${testmode}-$((${GPUS} / 8))nodes-`date +%F-%H%M`.log 2>&1
 wait
@@ -50,4 +59,8 @@ wait
 ## 修改 hostfile，指定测试的模式
 # ./run_test.sh --testmode=intranode 
 # ./run_test.sh --testmode=internode 
-# ./run_test.sh --testmode=lowlatency 
+# ./run_test.sh --testmode=lowlatency
+# ./run_test.sh --testmode=lowlatency --enable-ll-layered-opt
+
+# 如果脚本格式有问题
+# sed -i 's/\r$//' build.sh run_test.sh tests_mpi/*.sh tests_mpi/hostfile

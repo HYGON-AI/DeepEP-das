@@ -43,7 +43,6 @@ class Buffer:
         allow_mnnvl: bool = False,
         explicitly_destroy: bool = False,
         enable_shrink: bool = False,
-        enable_dispatch_ll_layered: bool = False,
         enable_combine_overlap: bool = False,
         enable_ll_layered_opt: bool = False,
     ) -> None:
@@ -66,7 +65,6 @@ class Buffer:
                 otherwise, the resources will be released by the destructor.
                 Note: Releasing resources in the destructor may cause Python's exception handling process to hang.
             enable_shrink: whether to enable shrink mode. The enable mode allocates a mask buffer to support masking ranks dynamically.
-            enable_dispatch_ll_layered: Enable low-latency mode with hierarchical dispatch operators.
             enable_combine_overlap: deepgemm DOWN gemm overlop combine send
             enable_ll_layered_opt: whether to enable low-latency mode with optimized hierarchical dispatch and combine operators, combine currently does not have zero-copy mode.
         """
@@ -82,7 +80,7 @@ class Buffer:
         self.explicitly_destroy = explicitly_destroy
         self.enable_shrink = enable_shrink
 
-        if enable_dispatch_ll_layered and enable_shrink:  # Currently, the layered algorithm for ll dispatch has been optimized, so the shrink mode is no longer supported.
+        if enable_ll_layered_opt and enable_shrink:
             print("DeepEP [ERROR] not support shrink, disable it", flush=True)
             enable_shrink = False
         self.runtime = deep_ep_cpp.Buffer(
@@ -93,7 +91,6 @@ class Buffer:
             low_latency_mode,
             explicitly_destroy,
             enable_shrink,
-            enable_dispatch_ll_layered,
             enable_combine_overlap,
             enable_ll_layered_opt
         )
@@ -222,7 +219,7 @@ class Buffer:
     @staticmethod
     def get_low_latency_rdma_size_hint(
         num_max_dispatch_tokens_per_rank: int, hidden: int, num_ranks: int, num_experts: int, 
-        enable_dispatch_ll_layered: bool = False, quant_group_size: int = 0, enable_ll_layered_opt: bool = False, num_topk: int = 8
+        quant_group_size: int = 0, enable_ll_layered_opt: bool = False, num_topk: int = 8
     ) -> int:
         """
         Get a minimum size requirement for the RDMA buffer. The size calculation will be done with BF16.
@@ -239,7 +236,7 @@ class Buffer:
         """
         return deep_ep_cpp.get_low_latency_rdma_size_hint(
             num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts, 
-            enable_dispatch_ll_layered, quant_group_size, enable_ll_layered_opt, num_topk
+            quant_group_size, enable_ll_layered_opt, num_topk
         )
 
     def get_comm_stream(self) -> torch.Stream:

@@ -49,7 +49,6 @@ def test_main(num_tokens: int,
               num_ranks: int,
               group: dist.ProcessGroup,
               buffer: deep_ep.Buffer,
-              enable_dispatch_ll_layered: bool = False,
               enable_ll_layered_opt: bool = False,
               enable_combine_overlap: bool = False,
               use_logfmt: bool = False,
@@ -57,10 +56,10 @@ def test_main(num_tokens: int,
     torch.manual_seed(seed + rank)
     random.seed(seed + rank)
     if rank == 0:
-        print(f"enable_dispatch_ll_layered={enable_dispatch_ll_layered}, enable_ll_layered_opt={enable_ll_layered_opt}, enable_combine_overlap={enable_combine_overlap}, use_logfmt={use_logfmt}")
+        print(f"enable_ll_layered_opt={enable_ll_layered_opt}, enable_combine_overlap={enable_combine_overlap}, use_logfmt={use_logfmt}")
 
-    assert not (use_logfmt and (enable_dispatch_ll_layered or enable_combine_overlap)), \
-        "use_logfmt=True and enable_dispatch_ll_layered/enable_combine_overlap conflict"
+    assert not (use_logfmt and enable_combine_overlap), \
+        "use_logfmt=True and enable_combine_overlap conflict"
     assert num_experts % num_ranks == 0
     num_local_experts = num_experts // num_ranks
 
@@ -150,7 +149,7 @@ def test_main(num_tokens: int,
                                 recv_x_amin = recv_x[:, :-128].amin(dim=-1)
                                 recv_x_amax = recv_x[:, :-128].amax(dim=-1)
 
-                                if enable_dispatch_ll_layered or enable_combine_overlap:
+                                if enable_combine_overlap:
                                     recv_src_info = recv_src_info[:num_valid_tokens] & int_mask  # 掩掉多余的信息
                                 else:
                                     recv_src_info = recv_src_info[:num_valid_tokens]
@@ -229,7 +228,7 @@ def test_main(num_tokens: int,
                                   f"fp8_round_scale:{fp8_round_scale}, quant_group_size:{quant_group_size} pass")
 
     print("deep_ep 全部正确性测试完成")
-    if enable_dispatch_ll_layered or enable_combine_overlap:
+    if enable_combine_overlap:
         return hash_value
 
     # noinspection PyShadowingNames
@@ -296,13 +295,10 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     num_topk, num_experts = args.num_topk, args.num_experts
 
     enable_ll_layered_opt = args.enable_ll_layered_opt
-    enable_dispatch_ll_layered = args.enable_dispatch_ll_layered
     enable_combine_overlap = args.enable_combine_overlap
-    if enable_dispatch_ll_layered:
-        enable_combine_overlap = True
 
     num_rdma_bytes = deep_ep.Buffer.get_low_latency_rdma_size_hint(num_tokens, hidden, num_ranks, num_experts,
-                                                                   enable_dispatch_ll_layered=enable_dispatch_ll_layered, enable_ll_layered_opt=enable_ll_layered_opt, num_topk=num_topk)
+                                                                   enable_ll_layered_opt=enable_ll_layered_opt, num_topk=num_topk)
     if local_rank == 0:
         print(f'Allocating buffer size: {num_rdma_bytes / 1e6} MB ...', flush=True)
     buffer = deep_ep.Buffer(group,
@@ -312,7 +308,6 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                             allow_nvlink_for_low_latency_mode=not args.disable_nvlink,
                             explicitly_destroy=True,
                             allow_mnnvl=args.allow_mnnvl,
-                            enable_dispatch_ll_layered=enable_dispatch_ll_layered,
                             enable_combine_overlap=enable_combine_overlap,
                             enable_ll_layered_opt=enable_ll_layered_opt,
                             )
@@ -326,13 +321,12 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
               group,
               buffer,
               use_logfmt=args.use_logfmt,
-              enable_dispatch_ll_layered=enable_dispatch_ll_layered,
               enable_ll_layered_opt=enable_ll_layered_opt,
               enable_combine_overlap=enable_combine_overlap,
               seed=1)
 
     do_pressure_test = args.pressure_test
-    for seed in range(int(10) if do_pressure_test else 0):
+    for seed in range(int(100) if do_pressure_test else 0):
         if local_rank == 0:
             print(f'Testing with seed {seed} ...', flush=True)
         ref_hash = test_main(num_tokens,
@@ -344,7 +338,6 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                              group,
                              buffer,
                              use_logfmt=args.use_logfmt,
-                             enable_dispatch_ll_layered=enable_dispatch_ll_layered,
                              enable_ll_layered_opt=enable_ll_layered_opt,
                              enable_combine_overlap=enable_combine_overlap,
                              seed=seed)
@@ -358,7 +351,6 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                              group,
                              buffer,
                              use_logfmt=args.use_logfmt,
-                             enable_dispatch_ll_layered=enable_dispatch_ll_layered,
                              enable_ll_layered_opt=enable_ll_layered_opt,
                              enable_combine_overlap=enable_combine_overlap,
                              seed=seed) == ref_hash, f'Error: seed={seed}'
@@ -384,8 +376,6 @@ if __name__ == '__main__':
     parser.add_argument("--shrink-test", action='store_true', help='Whether to simulate failure and test shrink mode')
     parser.add_argument('--use-logfmt', action='store_true', help='Whether to test LogFMT combine')
     parser.add_argument('--enable-ll-layered-opt', action='store_true', help='Enable low-latency layered dispatch optimization')
-    # 新版 sbo 需要的
-    parser.add_argument('--enable-dispatch-ll-layered', action='store_true', help='Enable low-latency layered dispatch optimization')
     parser.add_argument("--enable-combine-overlap", action='store_true', help='Enable GEMM-compute/communication overlap in the combine phase')
 
     args = parser.parse_args()

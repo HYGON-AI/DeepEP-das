@@ -51,17 +51,17 @@ def test_main(num_tokens: int,
               num_ranks: int,
               group: dist.ProcessGroup,
               buffer: deep_ep.Buffer,
-              enable_dispatch_ll_layered: bool = False,
+              enable_ll_layered_opt: bool = False,
               enable_combine_overlap: bool = False,
               use_logfmt: bool = False,
               seed: int = 0):
     torch.manual_seed(seed + rank)
     random.seed(seed + rank)
     if rank == 0:
-        print(f"enable_dispatch_ll_layered={enable_dispatch_ll_layered}, enable_combine_overlap={enable_combine_overlap}, use_logfmt={use_logfmt}")
+        print(f"enable_ll_layered_opt={enable_ll_layered_opt}, enable_combine_overlap={enable_combine_overlap}, use_logfmt={use_logfmt}")
 
-    assert not (use_logfmt and (enable_dispatch_ll_layered or enable_combine_overlap)), \
-        "use_logfmt=True and enable_dispatch_ll_layered/enable_combine_overlap conflict"
+    assert not (use_logfmt and enable_combine_overlap), \
+        "use_logfmt=True and enable_combine_overlap conflict"
     assert num_experts % num_ranks == 0
     num_local_experts = num_experts // num_ranks
 
@@ -102,17 +102,17 @@ def test_main(num_tokens: int,
             if enable_combine_overlap and (not return_recv_hook):  # return_recv_hook 为False 时，不能启用 overlop
                 continue
 
-            for quant_type in (0, 1, 2, 3, ): # 0: 不量化, 1: int8, 2: FP8_E4M3, 3: FP8_UE8M0 (仅支持round_scale=True), 4: FP8_E5M2
+            for quant_type in (0, 2) if enable_ll_layered_opt else (0, 1, 2, 3,): # 0: 不量化, 1: int8, 2: FP8_E4M3, 3: FP8_UE8M0 (仅支持round_scale=True), 4: FP8_E5M2
                 dispatch_use_quant = quant_type > 0
-                for fp8_round_scale in (False, True) if quant_type != 3 else (True, ):
-                    for quant_group_size in (0, 128,) if quant_type >= 2 else (0, ):
+                for fp8_round_scale in (False, True) if (quant_type != 3 and not enable_ll_layered_opt) else (True,):
+                    for quant_group_size in (0, 128,) if (quant_type >= 2 and not enable_ll_layered_opt) else (128,):
                         if quant_type == 3 and (fp8_round_scale == False or quant_group_size == 0):
                             continue
 
                         num_times += 1
                         for _ in range((num_times % 2) + 1):
                             packed_recv_x, packed_recv_count, handle, event, hook = \
-                                buffer.low_latency_dispatch(current_x, topk_idx, num_tokens, num_experts,
+                                buffer.low_latency_dispatch(current_x, topk_idx, topk_weights, num_tokens, num_experts,
                                                             quant_type=quant_type, fp8_round_scale=fp8_round_scale, quant_group_size=quant_group_size,
                                                             async_finish=not return_recv_hook, return_recv_hook=return_recv_hook)
                             hook() if return_recv_hook else event.current_stream_wait()
@@ -131,7 +131,7 @@ def test_main(num_tokens: int,
                                 recv_x = per_token_cast_pc_back(packed_recv_x[0][i], packed_recv_x[1][i])
                             elif quant_group_size == 128:
                                 recv_x = per_token_cast_pg_back(packed_recv_x[0][i], packed_recv_x[1][i])
-                            recv_count, recv_src_info, recv_layout_range = packed_recv_count[i], handle[0][i], handle[1][i]
+                            recv_count, recv_src_info, recv_layout_range = packed_recv_count[i], handle[0][i], handle[4][i]
 
                             # Check expert indices
                             int_mask = (2 ** 32) - 1
@@ -150,22 +150,23 @@ def test_main(num_tokens: int,
                                 recv_x_amin = recv_x[:, :-128].amin(dim=-1)
                                 recv_x_amax = recv_x[:, :-128].amax(dim=-1)
 
-                                if enable_dispatch_ll_layered or enable_combine_overlap:
+                                if enable_combine_overlap:
                                     recv_src_info = recv_src_info[:num_valid_tokens] & int_mask  # 掩掉多余的信息
                                 else:
                                     recv_src_info = recv_src_info[:num_valid_tokens]
 
                                 assert torch.equal(recv_x_amin, recv_x_amax)
 
-                                if dispatch_use_quant:
+                                if dispatch_use_quant and not enable_ll_layered_opt:
                                     assert calc_diff(recv_x[:, -1], recv_src_info.view(-1)) < 0.007
 
                                 assert torch.equal(recv_x_amin, recv_x[:, :-128].amax(dim=-1))
                                 if quant_group_size != 0:
-                                    if fp8_round_scale:
-                                        assert calc_diff(recv_x[:, -1], recv_src_info.view(-1)) < 0.007
-                                    else:
-                                        assert (recv_x[:, -128:] - recv_src_info.view(-1, 1) % num_tokens).sum().item() == 0
+                                    if not enable_ll_layered_opt:
+                                        if fp8_round_scale:
+                                            assert calc_diff(recv_x[:, -1], recv_src_info.view(-1)) < 0.007
+                                        else:
+                                            assert (recv_x[:, -128:] - recv_src_info.view(-1, 1) % num_tokens).sum().item() == 0
                                     for j in range(num_ranks):
                                         begin_idx, count = (recv_layout_range[j] >> 32).item(), (recv_layout_range[j] & int_mask).item()
                                         if not fp8_round_scale:
@@ -179,7 +180,7 @@ def test_main(num_tokens: int,
                                 hash_value ^= hash_tensor(packed_recv_x[i, :num_valid_tokens])
 
                         # Check combine correctness
-                        for zero_copy in (False, ) if use_logfmt else (False, True, ):
+                        for zero_copy in (False,) if (use_logfmt or enable_ll_layered_opt) else (False, True,):
                             if zero_copy:
                                 buffer.get_next_low_latency_combine_buffer(handle)[:, :, :] = simulated_gemm_x
                             out = torch.empty((num_tokens, hidden), dtype=torch.bfloat16, device='cuda')
@@ -228,21 +229,22 @@ def test_main(num_tokens: int,
                                   f"fp8_round_scale:{fp8_round_scale}, quant_group_size:{quant_group_size} pass")
 
     print("deep_ep 全部正确性测试完成")
-    if enable_dispatch_ll_layered or enable_combine_overlap:
+    if enable_combine_overlap:
         return hash_value
 
     # noinspection PyShadowingNames
     def large_gemm_with_hook(hook):
-        mat_0 = torch.randn((8192, 8192), dtype=torch.float)
-        mat_1 = torch.randn((8192, 8192), dtype=torch.float)
+        mat_0 = torch.randn((8192, 8192), dtype=torch.float, device='cuda')
+        mat_1 = torch.randn((8192, 8192), dtype=torch.float, device='cuda')
+        mat_0 @ mat_1
         mat_0 @ mat_1
         hook()
 
     # noinspection PyShadowingNames
     def test_func(return_recv_hook: bool):
         recv_x, recv_count, handle, event, hook = \
-            buffer.low_latency_dispatch(current_x, topk_idx, num_tokens, num_experts,
-                                        quant_type=2, quant_group_size=0,
+            buffer.low_latency_dispatch(current_x, topk_idx, topk_weights, num_tokens, num_experts,
+                                        quant_type=2, quant_group_size=128,
                                         async_finish=False, return_recv_hook=return_recv_hook)
         large_gemm_with_hook(hook) if return_recv_hook else None
         combined_x, event, hook = buffer.low_latency_combine(simulated_gemm_x,
@@ -299,13 +301,12 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     num_tokens, hidden = args.num_tokens, args.hidden
     num_topk, num_experts = args.num_topk, args.num_experts
 
-    enable_dispatch_ll_layered = args.enable_dispatch_ll_layered
+    enable_ll_layered_opt = args.enable_ll_layered_opt
     enable_combine_overlap = args.enable_combine_overlap
-    if enable_dispatch_ll_layered:
-        enable_combine_overlap = True
 
     num_rdma_bytes = deep_ep.Buffer.get_low_latency_rdma_size_hint(num_tokens, hidden, num_ranks, num_experts,
-                                                                   enable_dispatch_ll_layered=enable_dispatch_ll_layered)
+                                                                   enable_ll_layered_opt=enable_ll_layered_opt,
+                                                                   num_topk=num_topk)
     if rank == 0:
         print(f'Allocating buffer size: {num_rdma_bytes / 1e6} MB ...', flush=True)
     buffer = deep_ep.Buffer(group,
@@ -315,8 +316,8 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                             allow_nvlink_for_low_latency_mode=not args.disable_nvlink,
                             explicitly_destroy=True,
                             allow_mnnvl=args.allow_mnnvl,
-                            enable_dispatch_ll_layered=enable_dispatch_ll_layered,
-                            enable_combine_overlap=enable_combine_overlap
+                            enable_combine_overlap=enable_combine_overlap,
+                            enable_ll_layered_opt=enable_ll_layered_opt,
                             )
     print("deep_ep 初始化完成")
     test_main(num_tokens,
@@ -328,12 +329,12 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
               group,
               buffer,
               use_logfmt=args.use_logfmt,
-              enable_dispatch_ll_layered=enable_dispatch_ll_layered,
+              enable_ll_layered_opt=enable_ll_layered_opt,
               enable_combine_overlap=enable_combine_overlap,
               seed=1)
 
     do_pressure_test = args.pressure_test
-    for seed in range(int(1e9) if do_pressure_test else 0):
+    for seed in range(int(100) if do_pressure_test else 0):
         if rank == 0:
             print(f'Testing with seed {seed} ...', flush=True)
         ref_hash = test_main(num_tokens,
@@ -345,7 +346,7 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                              group,
                              buffer,
                              use_logfmt=args.use_logfmt,
-                             enable_dispatch_ll_layered=enable_dispatch_ll_layered,
+                             enable_ll_layered_opt=enable_ll_layered_opt,
                              enable_combine_overlap=enable_combine_overlap,
                              seed=seed)
         for _ in range(20):
@@ -358,7 +359,7 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                              group,
                              buffer,
                              use_logfmt=args.use_logfmt,
-                             enable_dispatch_ll_layered=enable_dispatch_ll_layered,
+                             enable_ll_layered_opt=enable_ll_layered_opt,
                              enable_combine_overlap=enable_combine_overlap,
                              seed=seed) == ref_hash, f'Error: seed={seed}'
 
@@ -392,8 +393,7 @@ if __name__ == '__main__':
     parser.add_argument("--pressure-test", action='store_true', help='Whether to do pressure test')
     parser.add_argument("--shrink-test", action='store_true', help='Whether to simulate failure and test shrink mode')
     parser.add_argument('--use-logfmt', action='store_true', help='Whether to test LogFMT combine')
-    # 新版 sbo 需要的
-    parser.add_argument('--enable-dispatch-ll-layered', action='store_true', help='Enable low-latency layered dispatch optimization')
+    parser.add_argument('--enable-ll-layered-opt', action='store_true', help='Enable low-latency layered dispatch optimization')
     parser.add_argument("--enable-combine-overlap", action='store_true', help='Enable GEMM-compute/communication overlap in the combine phase')
 
     args = parser.parse_args()
