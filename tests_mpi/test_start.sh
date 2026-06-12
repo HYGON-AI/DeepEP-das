@@ -2,39 +2,48 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: MIT
 
-for para in $*
-do
-    if [[ $para == --launch_with_binding* ]];then
-        launch_with_binding=${para#*=}
-    elif [[ $para == --testmode* ]];then
-        testmode=${para#*=}
-    elif [[ $para == --profiling* ]];then
-        profiling=${para#*=}
-    fi
+extra_args=()
+hidden=""
+num_tokens=""
+num_experts=""
+num_topk=""
+
+for para in "${@:3}"; do
+    case "$para" in
+        --launch_with_binding=*)
+            launch_with_binding=${para#*=}
+            ;;
+        --testmode=*)
+            testmode=${para#*=}
+            ;;
+        --profiling=*)
+            profiling=${para#*=}
+            ;;
+        --hidden=*)
+            hidden=${para#*=}
+            ;;
+        --num-tokens=*)
+            num_tokens=${para#*=}
+            ;;
+        --num-experts=*)
+            num_experts=${para#*=}
+            ;;
+        --num-topk=*)
+            num_topk=${para#*=}
+            ;;
+        *)
+            extra_args+=("$para")
+            ;;
+    esac
 done
 
-# default env
+test_extra_args="${extra_args[*]}"
+
 DIST_URL=${1}
 DIST_PORT=${2}
 RANK=$OMPI_COMM_WORLD_RANK
 LOCAL_RANK=$OMPI_COMM_WORLD_LOCAL_RANK
 WORLD_SIZE=$OMPI_COMM_WORLD_SIZE
-
-# =============================================================================
-# 调试输出（确认环境变量传递正确）
-# =============================================================================
-if [ "$RANK" -eq 0 ]; then
-    echo "=== DeepEP Test Start ==="
-    echo "Test mode: ${testmode:-internode}"
-    echo "World size: $WORLD_SIZE"
-    echo "Master: $DIST_URL:$DIST_PORT"
-    echo "PYTHONPATH: $PYTHONPATH"
-    echo "TEST_DIR: $TEST_DIR"
-    echo "ROCSHMEM_TOPO_FILE_FORCE: $ROCSHMEM_TOPO_FILE_FORCE"
-    echo "NCCL_PLUGIN: ${NCCL_NET_PLUGIN:-none}"
-    echo "NCCL_IB_HCA: ${NCCL_IB_HCA:-auto}"
-    echo "HSA_FORCE_FINE_GRAIN_PCIE: ${HSA_FORCE_FINE_GRAIN_PCIE:-not set}"
-fi
 
 DISTRIBUTED_ARGS=(
     --rank ${RANK}
@@ -43,55 +52,36 @@ DISTRIBUTED_ARGS=(
     --dist-url tcp://${DIST_URL}:${DIST_PORT}
 )
 
-TEST_BASE_ARGS=(
-    --hidden 7168
-    --num-experts 256
-    --num-topk 8
-)
+hidden=${hidden:-7168}
+num_experts=${num_experts:-256}
+num_topk=${num_topk:-8}
 
-# 三种模式的 APP 定义
 case ${testmode} in
     intranode)
-        # 节点内测试
-        INTRANODE_ARGS=(
-            "${TEST_BASE_ARGS[@]}"
-            # intranode 特定参数:
-            --num-tokens 4096
-        )
-        APP="python3 -u ${TEST_DIR}/test_intranode.py \
-            ${DISTRIBUTED_ARGS[@]} \
-            ${INTRANODE_ARGS[@]} \
-            "
+        num_tokens=${num_tokens:-4096}
+        test_file="${TEST_DIR}/test_intranode.py"
         ;;
     lowlatency)
-        # 低延迟测试
-        LOWLATENCY_ARGS=(
-            "${TEST_BASE_ARGS[@]}"
-            # lowlatency 特定参数:
-            --num-tokens 128
-            # --pressure-test
-        )
-        APP="python3 -u ${TEST_DIR}/test_low_latency.py \
-            ${DISTRIBUTED_ARGS[@]} \
-            ${LOWLATENCY_ARGS[@]} \
-            "
+        num_tokens=${num_tokens:-128}
+        test_file="${TEST_DIR}/test_low_latency.py"
         ;;
     internode|*)
-        # 跨节点测试（默认）
-        INTERNODE_ARGS=(
-            "${TEST_BASE_ARGS[@]}"
-            # internode 特定参数:
-            --num-tokens 4096
-            # --test-ll-compatibility
-        )
-        APP="python3 -u ${TEST_DIR}/test_internode.py \
-            ${DISTRIBUTED_ARGS[@]} \
-            ${INTERNODE_ARGS[@]} \
-            "
+        num_tokens=${num_tokens:-4096}
+        test_file="${TEST_DIR}/test_internode.py"
         ;;
 esac
 
-###############################################################################
+TEST_BASE_ARGS=(
+    --hidden ${hidden}
+    --num-experts ${num_experts}
+    --num-topk ${num_topk}
+    --num-tokens ${num_tokens}
+)
+
+APP="python3 -u ${test_file} \
+    ${DISTRIBUTED_ARGS[@]} \
+    ${TEST_BASE_ARGS[@]} \
+    ${test_extra_args}"
 
 TORCH_PROFIE_ARGS=(
     --profile
@@ -111,16 +101,41 @@ HIP_PROFIE_ARGS=(
 )
 
 if [[ $profiling == "torch" ]]; then
-    APP+=" ${TORCH_PROFIE_ARGS[@]}"
+    APP+=" ${TORCH_PROFIE_ARGS[*]}"
 elif [[ $profiling == "hip" ]]; then
     mkdir -p hip_prof_data
-    APP+=" ${HIP_PROFIE_ARGS[@]}"
+    APP+=" ${HIP_PROFIE_ARGS[*]}"
     APP="hipprof -d hip_prof_data --hip-trace --trace-off ${APP}"
 fi
 
-###############################################################################
+if [ "$RANK" -eq 0 ]; then
+    echo "=== DeepEP Test Start ==="
+    echo "Test mode: ${testmode:-internode}"
+    echo "World size: $WORLD_SIZE"
+    echo "Master: $DIST_URL:$DIST_PORT"
+    echo "PYTHONPATH: $PYTHONPATH"
+    echo "TEST_DIR: $TEST_DIR"
+    echo "Test file: ${test_file}"
+    echo "Hidden: ${hidden}"
+    echo "Num tokens: ${num_tokens}"
+    echo "Num experts: ${num_experts}"
+    echo "Num topk: ${num_topk}"
+    echo "Extra args: ${test_extra_args:-none}"
+    echo "Profiling: ${profiling:-none}"
+    echo "ROCSHMEM_TOPO_FILE_FORCE: $ROCSHMEM_TOPO_FILE_FORCE"
+    echo "NCCL_PLUGIN: ${NCCL_NET_PLUGIN:-none}"
+    echo "NCCL_IB_HCA: ${NCCL_IB_HCA:-auto}"
+    echo "HSA_FORCE_FINE_GRAIN_PCIE: ${HSA_FORCE_FINE_GRAIN_PCIE:-not set}"
+fi
 
-echo "launch_with_binding=${launch_with_binding}, APP=${APP}"
+if [[ "${DEEPEP_TEST_VERBOSE:-0}" != "0" ]]; then
+    echo "launch_with_binding=${launch_with_binding}, APP=${APP}"
+elif [ "$RANK" -eq 0 ]; then
+    echo "Launching ${testmode:-internode} test on ${WORLD_SIZE} ranks"
+fi
 
-#for hygon cpu
-${launch_with_binding} ${LOCAL_RANK} ${APP}
+if [[ -n "${launch_with_binding}" ]]; then
+    exec "${launch_with_binding}" "${LOCAL_RANK}" ${APP}
+else
+    exec ${APP}
+fi
