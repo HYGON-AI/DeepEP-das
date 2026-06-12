@@ -60,7 +60,6 @@ wait
 # ./run_test.sh --testmode=intranode 
 # ./run_test.sh --testmode=internode 
 # ./run_test.sh --testmode=lowlatency
-# ./run_test.sh --testmode=lowlatency --enable-ll-layered-opt
 
 # 如果脚本格式有问题
 # sed -i 's/\r$//' build.sh run_test.sh tests_mpi/*.sh tests_mpi/hostfile

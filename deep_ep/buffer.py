@@ -13,6 +13,18 @@ from .deep_ep_cpp import Config, EventHandle
 from .utils import EventOverlap, check_nvlink_connections
 
 
+def _get_env_bool(name: str, default: bool = False) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    value = value.strip().lower()
+    if value in ("1", "true", "t", "yes", "y", "on"):
+        return True
+    if value in ("0", "false", "f", "no", "n", "off", ""):
+        return False
+    raise ValueError(f"Invalid boolean value for {name}: {value!r}")
+
+
 class Buffer:
     """
     The core expert-parallel (EP) communication buffers for Mixture of Experts (MoE) model, which supports:
@@ -44,7 +56,6 @@ class Buffer:
         explicitly_destroy: bool = False,
         enable_shrink: bool = False,
         enable_combine_overlap: bool = False,
-        enable_ll_layered_opt: bool = False,
     ) -> None:
         """
         Initialize the communication buffer.
@@ -66,7 +77,6 @@ class Buffer:
                 Note: Releasing resources in the destructor may cause Python's exception handling process to hang.
             enable_shrink: whether to enable shrink mode. The enable mode allocates a mask buffer to support masking ranks dynamically.
             enable_combine_overlap: deepgemm DOWN gemm overlop combine send
-            enable_ll_layered_opt: whether to enable low-latency mode with optimized hierarchical dispatch and combine operators, combine currently does not have zero-copy mode.
         """
         check_nvlink_connections(group)
 
@@ -79,6 +89,7 @@ class Buffer:
         self.low_latency_mode = low_latency_mode
         self.explicitly_destroy = explicitly_destroy
         self.enable_shrink = enable_shrink
+        enable_ll_layered_opt = self.is_ll_layered_opt_enabled()
 
         if enable_ll_layered_opt and enable_shrink:
             print("DeepEP [ERROR] not support shrink, disable it", flush=True)
@@ -194,6 +205,15 @@ class Buffer:
     #     return deep_ep_cpp.is_sm90_compiled()
 
     @staticmethod
+    def is_ll_layered_opt_enabled() -> bool:
+        """
+        Resolve low-latency layered mode from the environment.
+
+        DEEPEP_ENABLE_LL_LAYERED_OPT accepts 1/0, true/false, yes/no, and on/off.
+        """
+        return _get_env_bool("DEEPEP_ENABLE_LL_LAYERED_OPT", False)
+
+    @staticmethod
     def set_num_sms(new_num_sms: int) -> None:
         """
         Set the number of SMs to use in high-throughput kernels.
@@ -219,7 +239,7 @@ class Buffer:
     @staticmethod
     def get_low_latency_rdma_size_hint(
         num_max_dispatch_tokens_per_rank: int, hidden: int, num_ranks: int, num_experts: int, 
-        quant_group_size: int = 0, enable_ll_layered_opt: bool = False, num_topk: int = 8
+        quant_group_size: int = 0, num_topk: int = 8
     ) -> int:
         """
         Get a minimum size requirement for the RDMA buffer. The size calculation will be done with BF16.
@@ -234,6 +254,7 @@ class Buffer:
         Returns:
             size: the RDMA buffer size recommended.
         """
+        enable_ll_layered_opt = Buffer.is_ll_layered_opt_enabled()
         return deep_ep_cpp.get_low_latency_rdma_size_hint(
             num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts, 
             quant_group_size, enable_ll_layered_opt, num_topk

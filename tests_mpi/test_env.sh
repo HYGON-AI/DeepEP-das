@@ -21,6 +21,10 @@ export ROCSHMEM_ALLOWED_IBV_DEVICES=mlx5_0,mlx5_1,mlx5_2,mlx5_3
 export ROCSHMEM_HEAP_SIZE=3737418240
 export ROCSHMEM_TOPO_FILE_FORCE=$(pwd)/tests_mpi/topo.config
 
+# Enable layered low-latency dispatch/combine without passing Python args.
+# Set this to 0 here or in the shell to run the non-layered low-latency path.
+export DEEPEP_ENABLE_LL_LAYERED_OPT=${DEEPEP_ENABLE_LL_LAYERED_OPT:-1}
+
 export HSA_USE_SVM=0
 export HSA_FORCE_FINE_GRAIN_PCIE=1
 

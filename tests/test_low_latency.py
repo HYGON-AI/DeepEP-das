@@ -49,10 +49,10 @@ def test_main(num_tokens: int,
               num_ranks: int,
               group: dist.ProcessGroup,
               buffer: deep_ep.Buffer,
-              enable_ll_layered_opt: bool = False,
               enable_combine_overlap: bool = False,
               use_logfmt: bool = False,
               seed: int = 0):
+    enable_ll_layered_opt = deep_ep.Buffer.is_ll_layered_opt_enabled()
     torch.manual_seed(seed + rank)
     random.seed(seed + rank)
     if rank == 0:
@@ -294,11 +294,9 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     num_tokens, hidden = args.num_tokens, args.hidden
     num_topk, num_experts = args.num_topk, args.num_experts
 
-    enable_ll_layered_opt = args.enable_ll_layered_opt
     enable_combine_overlap = args.enable_combine_overlap
 
-    num_rdma_bytes = deep_ep.Buffer.get_low_latency_rdma_size_hint(num_tokens, hidden, num_ranks, num_experts,
-                                                                   enable_ll_layered_opt=enable_ll_layered_opt, num_topk=num_topk)
+    num_rdma_bytes = deep_ep.Buffer.get_low_latency_rdma_size_hint(num_tokens, hidden, num_ranks, num_experts, num_topk=num_topk)
     if local_rank == 0:
         print(f'Allocating buffer size: {num_rdma_bytes / 1e6} MB ...', flush=True)
     buffer = deep_ep.Buffer(group,
@@ -309,7 +307,6 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                             explicitly_destroy=True,
                             allow_mnnvl=args.allow_mnnvl,
                             enable_combine_overlap=enable_combine_overlap,
-                            enable_ll_layered_opt=enable_ll_layered_opt,
                             )
     print("deep_ep 初始化完成")
     test_main(num_tokens,
@@ -321,7 +318,6 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
               group,
               buffer,
               use_logfmt=args.use_logfmt,
-              enable_ll_layered_opt=enable_ll_layered_opt,
               enable_combine_overlap=enable_combine_overlap,
               seed=1)
 
@@ -338,7 +334,6 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                              group,
                              buffer,
                              use_logfmt=args.use_logfmt,
-                             enable_ll_layered_opt=enable_ll_layered_opt,
                              enable_combine_overlap=enable_combine_overlap,
                              seed=seed)
         for _ in range(20):
@@ -351,7 +346,6 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                              group,
                              buffer,
                              use_logfmt=args.use_logfmt,
-                             enable_ll_layered_opt=enable_ll_layered_opt,
                              enable_combine_overlap=enable_combine_overlap,
                              seed=seed) == ref_hash, f'Error: seed={seed}'
 
@@ -375,7 +369,6 @@ if __name__ == '__main__':
     parser.add_argument("--pressure-test", action='store_true', help='Whether to do pressure test')
     parser.add_argument("--shrink-test", action='store_true', help='Whether to simulate failure and test shrink mode')
     parser.add_argument('--use-logfmt', action='store_true', help='Whether to test LogFMT combine')
-    parser.add_argument('--enable-ll-layered-opt', action='store_true', help='Enable low-latency layered dispatch optimization')
     parser.add_argument("--enable-combine-overlap", action='store_true', help='Enable GEMM-compute/communication overlap in the combine phase')
 
     args = parser.parse_args()
