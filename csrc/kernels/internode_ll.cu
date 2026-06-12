@@ -1406,7 +1406,7 @@ dispatch_ll_layered_opt(void* packed_recv_x, void* packed_recv_x_scales,
          int64_t* next_clean, int num_next_clean_int,
          int num_tokens, int num_max_dispatch_tokens_per_rank,
          int num_topk, int num_experts, int rank, int num_ranks,
-         int num_warp_groups, int num_warps_per_group,
+         int num_warp_groups, int num_warps_per_group, int grouped_sms,
          bool fp8_round_scale, int phases) {
     const auto sm_id = static_cast<int>(blockIdx.x);
     const auto thread_id = static_cast<int>(threadIdx.x);
@@ -1651,7 +1651,7 @@ LOW_LATENCY_DISPATCH_RECV:
         }
     }
 
-    if (warp_id == num_warps - 1) {
+    if (warp_id == num_warps - 1 && sm_id < grouped_sms) {
         EP_DEVICE_ASSERT(num_sms > 1);
         if (sm_id == 0) {
             // The first SM is also responsible for cleaning the next buffer
@@ -1671,7 +1671,7 @@ LOW_LATENCY_DISPATCH_RECV:
         // Experts counted in the same block will be across nodes.
         // assert ((num_sms / nodes_nums) * num_warp_groups == num_local_node_experts)
         // assert num_local_node_experts % num_warp_groups == 0
-        int responsible_expert_static_node = sm_id / (num_sms / nodes_nums); // 0 ~ 63 / (64 / 2) = 0 ~ 1 or 0~63 / (64 / 6) = 0 ~ 3
+        int responsible_expert_static_node = sm_id / (grouped_sms / nodes_nums); // 0 ~ 63 / (64 / 2) = 0 ~ 1 or 0~63 / (64 / 6) = 0 ~ 3
         int expert_offset = (num_local_node_experts) * (responsible_expert_static_node - local_node);
         const auto expert_begin_idx = sm_id * num_warp_groups; // num_warp_groups is 4 or 5
         const auto expert_end_idx = min(expert_begin_idx + num_warp_groups, num_experts);
@@ -1899,7 +1899,8 @@ void dispatch_ll_layered_opt(void* packed_recv_x, void* packed_recv_x_scales,
     const auto num_warp_groups = ll_cfg.num_warp_groups;
     const auto num_warps_per_group = ll_cfg.num_warps_per_group;
     const auto num_warps = ll_cfg.num_warps;
-    const auto num_sms = ll_cfg.num_sms;
+    const auto grouped_sms = ll_cfg.num_sms;
+    const auto num_sms = num_device_sms;
 
     // Workspace checks
     auto atomic_counter_per_expert = reinterpret_cast<int*>(workspace);
@@ -1935,7 +1936,7 @@ void dispatch_ll_layered_opt(void* packed_recv_x, void* packed_recv_x_scales,
               atomic_counter_per_expert, atomic_finish_counter_per_expert, \
               next_clean, num_next_clean_int, \
               num_tokens, num_max_dispatch_tokens_per_rank, \
-              num_topk, num_experts, rank, num_ranks, num_warp_groups, num_warps_per_group, fp8_round_scale, phases); } break
+              num_topk, num_experts, rank, num_ranks, num_warp_groups, num_warps_per_group, grouped_sms, fp8_round_scale, phases); } break
 
     SETUP_LAUNCH_CONFIG(num_sms, num_warps * kWarpSize, stream);
     SWITCH_HIDDEN(DISPATCH_LAUNCH_CASE);
@@ -2295,8 +2296,6 @@ void combine_ll_layered_opt(void* combined_x,
                             void* workspace, int num_device_sms, int num_sms, hipStream_t stream,
                             int phases) {
 
-    constexpr int kLayeredOptMinSms = 48;
-    constexpr int kLayeredOptMaxSms = 80;
     constexpr int kNumMaxTopk = 11;
     constexpr int kNumMaxExperts = 512;
     // Check workspace
@@ -2305,13 +2304,9 @@ void combine_ll_layered_opt(void* combined_x,
     // EP_HOST_ASSERT(sizeof(int) <= NUM_WORKSPACE_BYTES);
     EP_HOST_ASSERT(num_topk <= kNumMaxTopk);
     EP_HOST_ASSERT(num_experts <= kNumMaxExperts);
-    const auto ll_cfg = get_layered_opt_launch_config(num_experts, num_ranks, num_device_sms,
-                                                      kLayeredOptMinSms, kLayeredOptMaxSms, kNumMaxTopk);
-    const auto num_warp_groups = ll_cfg.num_warp_groups;
-    const auto num_warps_per_group = ll_cfg.num_warps_per_group;
-    const auto num_warps = ll_cfg.num_warps;
-    num_sms = ll_cfg.num_sms;
-    // printf("rank %d combine launch config num_sms %d num_warps %d\n", rank, num_sms, num_warps);
+    int num_warp_groups = 4, num_warps_per_group = 4, num_warps = 16;
+    // In combine mode, there is no need to split warp groups; all available CUs are used.
+    num_sms = num_device_sms;
 
     #define COMBINE_LAUNCH_CASE(hidden) { \
     auto combine_func = combine_ll_layered_opt<hidden, kNumMaxTopk, kNumMaxExperts>; \
