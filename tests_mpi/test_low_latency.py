@@ -102,10 +102,10 @@ def test_main(num_tokens: int,
             if enable_combine_overlap and (not return_recv_hook):  # return_recv_hook 为False 时，不能启用 overlop
                 continue
 
-            for quant_type in (0, 2) if enable_ll_layered_opt else (0, 1, 2, 3,): # 0: 不量化, 1: int8, 2: FP8_E4M3, 3: FP8_UE8M0 (仅支持round_scale=True), 4: FP8_E5M2
+            for quant_type in (0, 1, 2, 3,): # 0: 不量化, 1: int8, 2: FP8_E4M3, 3: FP8_UE8M0 (仅支持round_scale=True), 4: FP8_E5M2
                 dispatch_use_quant = quant_type > 0
                 for fp8_round_scale in (False, True) if (quant_type != 3 and not enable_ll_layered_opt) else (True,):
-                    for quant_group_size in (0, 128,) if (quant_type >= 2 and not enable_ll_layered_opt) else (128,):
+                    for quant_group_size in (0, 128,):
                         if quant_type == 3 and (fp8_round_scale == False or quant_group_size == 0):
                             continue
 

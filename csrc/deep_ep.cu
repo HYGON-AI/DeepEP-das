@@ -1412,7 +1412,7 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
         // Kernel launch
         auto next_clean_meta = next_buffer.clean_meta();
         auto launcher = [=](int phases) {
-            internode_ll::dispatch_ll_layered_opt(packed_recv_x.data_ptr(), (float*)packed_recv_x_scales_ptr,
+            internode_ll::dispatch_ll_layered_opt(packed_recv_x.data_ptr(), packed_recv_x_scales_ptr,
                                 packed_recv_src_info.data_ptr<int64_t>(), packed_recv_weights_info_ptr, packed_recv_layout_range.data_ptr<int64_t>(),
                                 packed_recv_count.data_ptr<int>(),
                                 global_atomic_counter.data_ptr<int>(),
@@ -1424,7 +1424,8 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
                                 x.data_ptr(), topk_idx.data_ptr<int64_t>(), topk_weights.data_ptr<float>(), next_buffer.combine_other_node_topk_idx,
                                 next_clean_meta.first, next_clean_meta.second,
                                 num_tokens, hidden, num_max_dispatch_tokens_per_rank,
-                                num_topk, num_experts, rank, num_ranks, quant_type > 0,
+                                num_topk, num_experts, rank, num_ranks,
+                                quant_type, quant_group_size, fp8_round_scale,
                                 workspace, num_device_sms, launch_stream, phases);
         };
         launcher(return_recv_hook ? LOW_LATENCY_SEND_PHASE : (LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE));

@@ -1390,9 +1390,9 @@ void combine_sbo(void* combined_x,
 #undef COMBINE_OVERLOP_LAUNCH_CASE
 }
 
-template <bool kUseFP8, int kHidden>
+template <int kHidden, int kQuantType=0, int kQuantGroupSize=0>
 __global__ __launch_bounds__(1024, 1) void
-dispatch_ll_layered_opt(void* packed_recv_x, float* packed_recv_x_scales,
+dispatch_ll_layered_opt(void* packed_recv_x, void* packed_recv_x_scales,
          int64_t* packed_recv_src_info, float* packed_recv_weights_info, int64_t* packed_recv_layout_range,
          int* packed_recv_count,
          int* global_atomic_counter,
@@ -1406,7 +1406,7 @@ dispatch_ll_layered_opt(void* packed_recv_x, float* packed_recv_x_scales,
          int num_tokens, int num_max_dispatch_tokens_per_rank,
          int num_topk, int num_experts, int rank, int num_ranks,
          int num_warp_groups, int num_warps_per_group,
-         int phases) {
+         bool fp8_round_scale, int phases) {
     const auto sm_id = static_cast<int>(blockIdx.x);
     const auto thread_id = static_cast<int>(threadIdx.x);
     const auto warp_id = thread_id / kWarpSize, lane_id = get_lane_id();
@@ -1420,17 +1420,24 @@ dispatch_ll_layered_opt(void* packed_recv_x, float* packed_recv_x_scales,
     const auto local_node = rank / 8;
     const auto num_local_node_experts = num_experts / nodes_nums;
 
-    // FP8 staffs
-    constexpr int kNumPerChannels = 128;
-    constexpr float kFP8Margin = 1e-4, kFP8Amax = 448, kFP8AmaxInv = 1.0f / 448.0f;
-    const size_t hidden_bytes = kHidden * (kUseFP8 ? sizeof(__hip_fp8_storage_t) : sizeof(hip_bfloat16));
-    const int num_scales = kHidden / kNumPerChannels;
+    constexpr bool kUseQuant8Bit = kQuantType > 0;
+    constexpr bool kUseUE8M0 = kQuantType == 3;
+    using scale_t = std::conditional_t<kUseUE8M0, uint8_t, float>;
+    using packed_t = std::conditional_t<kUseUE8M0, uint32_t, float>;
+    EP_STATIC_ASSERT(sizeof(packed_t) % sizeof(scale_t) == 0, "Invalid vector length");
+
+    // Quantization staffs
+    constexpr int kNumPerChannels = QUANTIZATION_GROUPSIZE;
+    constexpr int kNumScales = kHidden / kNumPerChannels;
+    constexpr int num_scales = kNumScales;
+    const size_t hidden_bytes = kHidden * (kUseQuant8Bit ? sizeof(__hip_fp8_storage_t) : sizeof(hip_bfloat16));
     const size_t hidden_int4 = hidden_bytes / sizeof(int4);
 
-    // Message package: hidden data, FP8 scales, index at source
+    // Message package: hidden data, quant scales, index at source
     // NOTES: currently we have 3 reserved int fields for future use
-    using vec_t = typename std::conditional<kUseFP8, int2, int4>::type;
-    const size_t num_bytes_per_msg = sizeof(int4) + (kUseFP8 ? (kHidden + num_scales * sizeof(float)) : (kHidden * sizeof(hip_bfloat16)));
+    using vec_t = typename std::conditional<kUseQuant8Bit, int2, int4>::type;
+    const size_t num_bytes_per_msg = sizeof(int4) +
+        (kUseQuant8Bit ? (kHidden + kNumScales * sizeof(float)) : (kHidden * sizeof(hip_bfloat16)));
     const size_t num_int4_per_msg = num_bytes_per_msg / sizeof(int4);
     EP_DEVICE_ASSERT(num_bytes_per_msg % sizeof(int4) == 0);
 
@@ -1440,6 +1447,7 @@ dispatch_ll_layered_opt(void* packed_recv_x, float* packed_recv_x_scales,
     constexpr int kNumMaxWarpGroups = 32;
     __shared__ int shared_num_tokens_sent_per_expert[kNumMaxWarpGroups];
     constexpr int kNumElemsPerRead = sizeof(int4) / sizeof(hip_bfloat16);
+    constexpr int kNumThreadPerGroup = QUANTIZATION_GROUPSIZE / kNumElemsPerRead;
     EP_DEVICE_ASSERT(kHidden % kNumElemsPerRead == 0);
     EP_STATIC_ASSERT(kNumElemsPerRead * kWarpSize % kNumPerChannels == 0, "Invalid vectorization");
     const auto num_threads = num_warps * kWarpSize;
@@ -1474,42 +1482,78 @@ dispatch_ll_layered_opt(void* packed_recv_x, float* packed_recv_x_scales,
         }
         thread_id == (2 * kWarpSize) ? (*rdma_x_src_idx = token_idx) : 0;
 
-        // FP8 cast
+        __shared__ float channel_amaxf[kNumScales];
+        if constexpr(kUseQuant8Bit && kQuantGroupSize == 0) {
+            if (thread_id < kNumScales)
+                channel_amaxf[thread_id] = 0.0f;
+            __syncthreads();
+        }
+
+        // Quant cast
         #pragma unroll
         for (int i = thread_id; i < hidden_bf16_int4; i += num_threads) {
             // Read
             auto int4_value = __ldg(x_int4 + i);
 
-            if constexpr (kUseFP8) {
+            if constexpr (kUseQuant8Bit) {
                 // Calculate local amax
                 auto bf16_values = reinterpret_cast<hip_bfloat16*>(&int4_value);
                 float fp32_values[kNumElemsPerRead];
-                float amax = kFP8Margin, scale, scale_inv;
+                float amax = 0.0f, scale, scale_inv;
                 #pragma unroll
                 for (int j = 0; j < kNumElemsPerRead; ++ j) {
                     fp32_values[j] = static_cast<float>(bf16_values[j]);
                     amax = fmaxf(amax, fabsf(fp32_values[j]));
                 }
                 EP_STATIC_ASSERT(kNumElemsPerRead * kWarpSize / kNumPerChannels == 4, "Invalid vectorization");
-                amax = quarter_warp_reduce_max(amax), scale = kFP8Amax / amax, scale_inv = amax * kFP8AmaxInv;
-                if (lane_id % 16 == 0)
-                    rdma_x_scales[i * kNumElemsPerRead / 128] = scale_inv;
+                amax = warp_reduce_max<kNumThreadPerGroup>(amax);
+                const int scale_offset = i * kNumElemsPerRead / QUANTIZATION_GROUPSIZE;
 
-                // Cast into send buffer
-                vec_t int2_value;
-                auto fp8x2_values = reinterpret_cast<__hip_fp8x2_storage_t*>(&int2_value);
+                if constexpr(kQuantGroupSize == 0) {
+                    channel_amaxf[scale_offset] = fmaxf(amax, channel_amaxf[scale_offset]);
+                } else {
+                    calculate_quant8bit_scales<kQuantType>(amax, scale, scale_inv, fp8_round_scale);
+                    if (lane_id % kNumThreadPerGroup == 0)
+                        rdma_x_scales[scale_offset] = scale_inv;
 
-                #pragma unroll
-                for (int j = 0; j < kNumElemsPerRead; j += 2) {
-                    float2 fp32x2 = {fp32_values[j] * scale, fp32_values[j + 1] * scale};
-                    fp8x2_values[j / 2] = __hip_cvt_float2_to_fp8x2(fp32x2, __HIP_SATFINITE, __HIP_E4M3);
-
+                    // Cast into send buffer
+                    vec_t int2_value;
+                    pack_quantized_values<kQuantType, kNumElemsPerRead>(fp32_values, scale, int2_value);
+                    rdma_x_vec[i] = int2_value;
                 }
-                rdma_x_vec[i] = int2_value;
             } else {
                 // Reinterpret-cast is for C++14 compatibility
                 rdma_x_vec[i] = *reinterpret_cast<vec_t*>(&int4_value);
             }
+        }
+        __syncthreads();
+
+        if constexpr(kUseQuant8Bit && kQuantGroupSize == 0) {
+            float amax_per_token = 0.0f;
+            for (int s = 0; s < kNumScales; s += kWarpSize) {
+                int src_idx = s + lane_id;
+                float tmp_amaxf = 0.0f;
+                if (src_idx < kNumScales)
+                    tmp_amaxf = channel_amaxf[src_idx];
+                tmp_amaxf = warp_reduce_max<kWarpSize>(tmp_amaxf);
+                channel_amaxf[0] = fmaxf(tmp_amaxf, channel_amaxf[0]);
+                __syncthreads();
+            }
+            amax_per_token = channel_amaxf[0];
+
+            float scale, scale_inv;
+            calculate_quant8bit_scales<kQuantType>(amax_per_token, scale, scale_inv, fp8_round_scale);
+            if (thread_id == 0)
+                rdma_x_scales[0] = scale_inv;
+
+            for (int i = thread_id; i < hidden_bf16_int4; i += num_threads) {
+                auto int4_value = __ldg(x_int4 + i);
+                auto bf16_values = reinterpret_cast<hip_bfloat16*>(&int4_value);
+                vec_t int2_value;
+                pack_quantized_values<kQuantType, kNumElemsPerRead>(bf16_values, scale, int2_value);
+                rdma_x_vec[i] = int2_value;
+            }
+            __syncthreads();
         }
     }
 
@@ -1703,7 +1747,6 @@ LOW_LATENCY_DISPATCH_RECV:
                 src_rank * num_max_dispatch_tokens_per_rank * num_bytes_per_msg;
         const auto recv_x_int4 = reinterpret_cast<int4*>(packed_recv_x) +
                 local_expert_idx * num_ranks * num_max_dispatch_tokens_per_rank * hidden_int4;
-        const auto recv_x_scales = packed_recv_x_scales + local_expert_idx * num_ranks * num_max_dispatch_tokens_per_rank * num_scales;
         const auto recv_src_info = packed_recv_src_info + local_expert_idx * num_ranks * num_max_dispatch_tokens_per_rank;
         // const auto recv_weights_info = packed_recv_weights_info + local_expert_idx * num_ranks * num_max_dispatch_tokens_per_rank;
         unsigned int* recv_weights_expert_mask = reinterpret_cast<unsigned int*>(packed_recv_src_info + num_local_experts * num_ranks * num_max_dispatch_tokens_per_rank);
@@ -1790,14 +1833,34 @@ LOW_LATENCY_DISPATCH_RECV:
             UNROLLED_WARP_COPY(8, lane_id, hidden_int4, dst_data, src_data, ld_nc_global, st_na_global);
 
             // Copy scales
-            if constexpr (kUseFP8) {
+            if constexpr (kUseQuant8Bit) {
+                const auto num_aligned_scales = ALIGN<int>(kNumScales, sizeof(float) / sizeof(scale_t));
+                const auto recv_x_scales = static_cast<scale_t*>(packed_recv_x_scales) +
+                        local_expert_idx * num_ranks * num_max_dispatch_tokens_per_rank *
+                        (kQuantGroupSize == 0 ? 1 : num_aligned_scales);
                 const auto src_scales = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(src_data) + hidden_bytes);
-                const auto dst_scales = reinterpret_cast<float*>(recv_x_scales + recv_token_begin_idx + i);
-                const auto scale_stride = num_ranks * num_max_dispatch_tokens_per_rank;
-                auto scale_0 = lane_id < num_scales ? ld_nc_global(src_scales + lane_id) : 0;
-                auto scale_1 = (lane_id + kWarpSize) < num_scales ? ld_nc_global(src_scales + lane_id + kWarpSize) : 0;
-                lane_id < num_scales ? dst_scales[lane_id * scale_stride] = scale_0 : 0.0f;
-                (lane_id + kWarpSize) < num_scales ? dst_scales[(lane_id + kWarpSize) * scale_stride] = scale_1 : 0.0f;
+                const auto num_elems_per_pack = static_cast<int>(sizeof(packed_t) / sizeof(scale_t));
+                const auto token_idx = recv_token_begin_idx + i;
+                const auto token_stride = num_elems_per_pack;
+                const auto pack_stride = num_ranks * num_max_dispatch_tokens_per_rank * num_elems_per_pack;
+
+                if constexpr(kQuantGroupSize == 0) {
+                    if (lane_id == 0)
+                        recv_x_scales[token_idx] = ld_nc_global(src_scales);
+                } else {
+                    if (lane_id < kNumScales) {
+                        const auto pack_idx = lane_id / num_elems_per_pack;
+                        const auto elem_idx = lane_id % num_elems_per_pack;
+                        auto scale = extract_required_scale_format<kUseUE8M0>(ld_nc_global(src_scales + lane_id));
+                        recv_x_scales[token_idx * token_stride + pack_idx * pack_stride + elem_idx] = scale;
+                    }
+                    if (lane_id + kWarpSize < kNumScales) {
+                        const auto pack_idx = (lane_id + kWarpSize) / num_elems_per_pack;
+                        const auto elem_idx = (lane_id + kWarpSize) % num_elems_per_pack;
+                        auto scale = extract_required_scale_format<kUseUE8M0>(ld_nc_global(src_scales + lane_id + kWarpSize));
+                        recv_x_scales[token_idx * token_stride + pack_idx * pack_stride + elem_idx] = scale;
+                    }
+                }
             }
         }
     } else {
@@ -1806,7 +1869,7 @@ LOW_LATENCY_DISPATCH_RECV:
 
 }
 
-void dispatch_ll_layered_opt(void* packed_recv_x, float* packed_recv_x_scales,
+void dispatch_ll_layered_opt(void* packed_recv_x, void* packed_recv_x_scales,
                             int64_t* packed_recv_src_info, float* packed_recv_weight_info, int64_t* packed_recv_layout_range,
                             int* packed_recv_count,
                             int* global_atomic_counter,
@@ -1817,15 +1880,19 @@ void dispatch_ll_layered_opt(void* packed_recv_x, float* packed_recv_x_scales,
                             const void* x, const int64_t* topk_idx, const float* topk_weights, int64_t* other_node_topk_idx,
                             int64_t* next_clean, int num_next_clean_int,
                             int num_tokens, int hidden, int num_max_dispatch_tokens_per_rank,
-                            int num_topk, int num_experts, int rank, int num_ranks, bool use_fp8,
+                            int num_topk, int num_experts, int rank, int num_ranks,
+                            int quant_type, int quant_group_size, bool fp8_round_scale,
                             void* workspace, int num_device_sms, hipStream_t stream, int phases) {
 
-    constexpr int kLayeredOptMinSms = 64;
+    constexpr int kLayeredOptMinSms = 48;
     constexpr int kLayeredOptMaxSms = 80;
     constexpr int kNumMaxTopK = 11;
     constexpr int kNumMaxExperts = 512;
     EP_HOST_ASSERT(num_topk <= kNumMaxTopK);
     EP_HOST_ASSERT(num_experts <= kNumMaxExperts);
+    EP_HOST_ASSERT(quant_type >= 0 && quant_type <= 3);
+    EP_HOST_ASSERT(quant_group_size == 0 || quant_group_size == QUANTIZATION_GROUPSIZE);
+    EP_HOST_ASSERT(quant_type != 3 || (fp8_round_scale && quant_group_size == QUANTIZATION_GROUPSIZE));
     const auto ll_cfg = get_layered_opt_launch_config(num_experts, num_ranks, num_device_sms,
                                                       kLayeredOptMinSms, kLayeredOptMaxSms, kNumMaxTopK);
     const auto num_warp_groups = ll_cfg.num_warp_groups;
@@ -1841,10 +1908,20 @@ void dispatch_ll_layered_opt(void* packed_recv_x, float* packed_recv_x_scales,
 
 
 #define DISPATCH_LAUNCH_CASE(hidden) { \
-auto dispatch_func = use_fp8 ? \
-        (dispatch_ll_layered_opt<true, hidden>) : \
-        (dispatch_ll_layered_opt<false, hidden>); \
-LAUNCH_KERNEL_NON_COOPERATIVE(&cfg, dispatch_func, \
+    auto dispatch_func = dispatch_ll_layered_opt<hidden, 0, 0>; \
+    if (quant_group_size == 0) { \
+        switch (quant_type) { \
+            case 1: dispatch_func = dispatch_ll_layered_opt<hidden, 1, 0>; break; \
+            case 2: dispatch_func = dispatch_ll_layered_opt<hidden, 2, 0>; break; \
+        } \
+    } else { \
+        switch (quant_type) { \
+            case 1: dispatch_func = dispatch_ll_layered_opt<hidden, 1, QUANTIZATION_GROUPSIZE>; break; \
+            case 2: dispatch_func = dispatch_ll_layered_opt<hidden, 2, QUANTIZATION_GROUPSIZE>; break; \
+            case 3: dispatch_func = dispatch_ll_layered_opt<hidden, 3, QUANTIZATION_GROUPSIZE>; break; \
+        } \
+    } \
+    LAUNCH_KERNEL_NON_COOPERATIVE(&cfg, dispatch_func, \
               packed_recv_x, packed_recv_x_scales, \
               packed_recv_src_info, packed_recv_weight_info, packed_recv_layout_range, \
               packed_recv_count, \
@@ -1857,7 +1934,7 @@ LAUNCH_KERNEL_NON_COOPERATIVE(&cfg, dispatch_func, \
               atomic_counter_per_expert, atomic_finish_counter_per_expert, \
               next_clean, num_next_clean_int, \
               num_tokens, num_max_dispatch_tokens_per_rank, \
-              num_topk, num_experts, rank, num_ranks, num_warp_groups, num_warps_per_group, phases); } break
+              num_topk, num_experts, rank, num_ranks, num_warp_groups, num_warps_per_group, fp8_round_scale, phases); } break
 
     SETUP_LAUNCH_CONFIG(num_sms, num_warps * kWarpSize, stream);
     SWITCH_HIDDEN(DISPATCH_LAUNCH_CASE);
@@ -2217,7 +2294,7 @@ void combine_ll_layered_opt(void* combined_x,
                             void* workspace, int num_device_sms, int num_sms, hipStream_t stream,
                             int phases) {
 
-    constexpr int kLayeredOptMinSms = 64;
+    constexpr int kLayeredOptMinSms = 48;
     constexpr int kLayeredOptMaxSms = 80;
     constexpr int kNumMaxTopk = 11;
     constexpr int kNumMaxExperts = 512;
