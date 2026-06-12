@@ -28,20 +28,29 @@ __device__ __forceinline__ dtype_b_t pack2(const dtype_a_t& x, const dtype_a_t& 
 }
 
 __device__ void grid_barrier(int* global_counter, int num_blocks) {
-    volatile int ret;
+    int ret;
     __syncthreads();
-    if (threadIdx.x == 0 ) {
+    if (threadIdx.x == 0) {
         __threadfence();
-        ret = __hip_atomic_fetch_add(&global_counter[0], 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        ret = __hip_atomic_fetch_add(&global_counter[0], 1,
+                __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     }
     __syncthreads();
     if (threadIdx.x == 0) {
-        while (__hip_atomic_load(global_counter, __ATOMIC_RELAXED,__HIP_MEMORY_SCOPE_AGENT) < num_blocks) {
-            __builtin_amdgcn_s_sleep(NUM_WAIT_CYCLES_TIMES_64);
-        };
+        if (ret == num_blocks - 1) {
+            __hip_atomic_store(&global_counter[0], 0,
+                    __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        } else {
+            while (true) {
+                int val = __hip_atomic_load(global_counter,
+                             __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                if (val == num_blocks || val == 0) break;
+            }
+        }
     }
     __syncthreads();
 }
+
 template <typename dtype_t>
 __host__ __device__ dtype_t ceil_div(dtype_t a, dtype_t b) {
     return (a + b - 1) / b;

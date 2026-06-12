@@ -293,7 +293,7 @@ __device__ __forceinline__ void st_na_relaxed(const int4 *ptr, int4 val) {
 
 __device__ __forceinline__ void st_na_release(const int *ptr, int val) {
     int *non_const_ptr = const_cast<int *>(ptr);
-    __hip_atomic_store(non_const_ptr, val, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    __hip_atomic_store(non_const_ptr, val, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
 }
 
 __device__ __forceinline__ void st_na_release(const uint32_t *ptr, uint32_t val) {
