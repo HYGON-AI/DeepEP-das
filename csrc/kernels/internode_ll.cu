@@ -1643,15 +1643,16 @@ LOW_LATENCY_DISPATCH_RECV:
                             }
                         }
                         // Increase counter after finishing
-                        syncwarp();
+                        // syncwarp();
+                        __threadfence_system();
                         lane_id == 0 ? atomic_add_release_global(atomic_finish_counter_per_expert + dst_expert_idx + expert_offset, 1) : 0;
                     }
                 }
             }
         }
     }
-
-    if (warp_id == num_warps - 1 && sm_id < grouped_sms) {
+    if (sm_id >= grouped_sms) return;
+    if (warp_id == num_warps - 1) {
         EP_DEVICE_ASSERT(num_sms > 1);
         if (sm_id == 0) {
             // The first SM is also responsible for cleaning the next buffer
@@ -1704,8 +1705,8 @@ LOW_LATENCY_DISPATCH_RECV:
     __syncthreads();
 
     // Issue count sends
-    __threadfence_system();
-    if (sm_id >= grouped_sms) return;
+    // __threadfence_system();
+    // if (sm_id >= grouped_sms) return;
 
     if (responsible_expert_idx < num_experts and sub_warp_id == 0 and lane_id == 0) {
         const auto responsible_notify_node = responsible_expert_idx / (num_local_node_experts);
