@@ -30,8 +30,8 @@ __device__ __forceinline__ dtype_b_t pack2(const dtype_a_t& x, const dtype_a_t& 
 __device__ void grid_barrier(int* global_counter, int num_blocks) {
     volatile int ret;
     __syncthreads();
+    __threadfence();
     if (threadIdx.x == 0 ) {
-        __threadfence();
         ret = __hip_atomic_fetch_add(&global_counter[0], 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     }
     __syncthreads();
@@ -75,7 +75,7 @@ inline LayeredOptLaunchConfig get_layered_opt_launch_config(int num_experts, int
         const int num_warps = num_warp_groups * num_warps_per_group;
         if (num_warps_per_group > 0 and
             num_local_node_experts % num_warp_groups == 0 and
-            max_num_topk + 1 <= num_warps) {
+            max_num_topk + 1 <= num_warps and num_warps >= nodes_nums) { // If num_warps is less than nodes_nums, the first warp of a different block can also be used to initiate an IBGDA task.
             return {effective_num_sms, num_warp_groups, num_warps_per_group, num_warps};
         }
     }
@@ -1557,7 +1557,7 @@ dispatch_ll_layered_opt(void* packed_recv_x, void* packed_recv_x_scales,
             __syncthreads();
         }
     }
-
+    __threadfence_system();
     grid_barrier(global_atomic_counter, num_sms);
 
     // send token and top-k index to the same rank in in other nodes
@@ -1704,6 +1704,8 @@ LOW_LATENCY_DISPATCH_RECV:
     __syncthreads();
 
     // Issue count sends
+    __threadfence_system();
+    if (sm_id >= grouped_sms) return;
 
     if (responsible_expert_idx < num_experts and sub_warp_id == 0 and lane_id == 0) {
         const auto responsible_notify_node = responsible_expert_idx / (num_local_node_experts);
@@ -1737,7 +1739,7 @@ LOW_LATENCY_DISPATCH_RECV:
     syncwarp();
 
     // For send-and-recv kernels, we need a grid sync for making `packed_recv_count` visible
-    grid_barrier(global_atomic_counter, num_sms * 3);
+    grid_barrier(global_atomic_counter, num_sms * 2 + grouped_sms);
     // Receiving and packing
     // return;
     if (responsible_expert_idx < num_experts) {
@@ -1798,6 +1800,7 @@ LOW_LATENCY_DISPATCH_RECV:
             recv_range[src_rank] = pack2<int, int64_t>(num_recv_tokens, recv_token_begin_idx);
         }
         asm volatile("s_barrier");
+        __threadfence();
 
         num_recv_tokens = shared_num_recv_tokens[warp_group_id];
         recv_token_begin_idx = shared_recv_token_begin_idx[warp_group_id];
@@ -1999,7 +2002,7 @@ combine_ll_layered_opt(void* combined_x,
     const int remote_node_count = max(nodes_nums - 1, 0);
     // todo: Set num_local_blocks according to num_sms
     int num_local_blocks = 28; //
-    if (nodes_nums > 2) num_local_blocks = num_sms_per_group - (nodes_nums - 1);
+    if (nodes_nums > 2 && num_sms_per_group > (nodes_nums - 1)) num_local_blocks = num_sms_per_group - (nodes_nums - 1);
     int num_inter_blocks = num_sms - num_local_blocks; // node2: 64 - 28 = 36, node4: 64 - 8 = 56
     const int local_low_rank = local_node * 8;
     const int local_high_rank = (local_node + 1) * 8;
@@ -2066,7 +2069,7 @@ combine_ll_layered_opt(void* combined_x,
             }
         }
     }
-
+    __threadfence_system();
     grid_barrier(global_atomic_counter, num_sms);
     // P2P read reads data for all ranks it is responsible for: rank and peer rank of all nodes
     // Inter-node synchronization is required to ensure data （rdma send） for other ranks is ready.
@@ -2206,6 +2209,7 @@ combine_ll_layered_opt(void* combined_x,
                 }
             }
         }
+        __threadfence_system();
         grid_barrier(inter_sync_counter + remote_node, inter_blocks_for_node);
             // All ranks on this node are responsible for ensuring that data sent to this rank and its peers with the same ID is ready.
         if (inter_block_rank == 0 && warp_id == 0) {
@@ -2238,6 +2242,7 @@ LOW_LATENCY_COMBINE_RECV:
             st_na_release(reinterpret_cast<int *>(rdma_node_recv_flag + warp_id), 0); // Reuse next time
         }
     }
+    __threadfence_system();
     grid_barrier(global_atomic_counter, 3 * num_sms);
 
     // Reduce tokens with FP8 cast
