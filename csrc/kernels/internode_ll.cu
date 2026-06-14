@@ -1799,8 +1799,9 @@ LOW_LATENCY_DISPATCH_RECV:
             shared_recv_token_begin_idx[warp_group_id] = recv_token_begin_idx;
             recv_range[src_rank] = pack2<int, int64_t>(num_recv_tokens, recv_token_begin_idx);
         }
-        asm volatile("s_barrier");
         __threadfence();
+        asm volatile("s_barrier");
+
 
         num_recv_tokens = shared_num_recv_tokens[warp_group_id];
         recv_token_begin_idx = shared_recv_token_begin_idx[warp_group_id];
