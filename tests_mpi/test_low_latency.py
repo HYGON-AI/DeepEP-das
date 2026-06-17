@@ -54,7 +54,7 @@ def test_main(num_tokens: int,
               enable_combine_overlap: bool = False,
               use_logfmt: bool = False,
               seed: int = 0):
-    enable_ll_layered_opt = deep_ep.Buffer.is_ll_layered_opt_enabled()
+    enable_ll_layered_opt = deep_ep.Buffer.is_ll_layered_opt_enabled(num_ranks)
     torch.manual_seed(seed + rank)
     random.seed(seed + rank)
     if rank == 0:

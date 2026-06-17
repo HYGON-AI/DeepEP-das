@@ -89,7 +89,7 @@ class Buffer:
         self.low_latency_mode = low_latency_mode
         self.explicitly_destroy = explicitly_destroy
         self.enable_shrink = enable_shrink
-        enable_ll_layered_opt = self.is_ll_layered_opt_enabled()
+        enable_ll_layered_opt = self.is_ll_layered_opt_enabled(self.group_size)
 
         if enable_ll_layered_opt and enable_shrink:
             print("DeepEP [ERROR] not support shrink, disable it", flush=True)
@@ -205,12 +205,14 @@ class Buffer:
     #     return deep_ep_cpp.is_sm90_compiled()
 
     @staticmethod
-    def is_ll_layered_opt_enabled() -> bool:
+    def is_ll_layered_opt_enabled(group_size: int = 8) -> bool:
         """
         Resolve low-latency layered mode from the environment.
 
         DEEPEP_ENABLE_LL_LAYERED_OPT accepts 1/0, true/false, yes/no, and on/off.
         """
+        if group_size <= 8:
+            return False
         return _get_env_bool("DEEPEP_ENABLE_LL_LAYERED_OPT", False)
 
     @staticmethod
@@ -254,7 +256,7 @@ class Buffer:
         Returns:
             size: the RDMA buffer size recommended.
         """
-        enable_ll_layered_opt = Buffer.is_ll_layered_opt_enabled()
+        enable_ll_layered_opt = Buffer.is_ll_layered_opt_enabled(num_ranks)
         return deep_ep_cpp.get_low_latency_rdma_size_hint(
             num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts, 
             quant_group_size, enable_ll_layered_opt, num_topk
