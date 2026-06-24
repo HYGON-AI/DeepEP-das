@@ -15,15 +15,42 @@
 
 namespace deep_ep {
 
+namespace {
+
+size_t align_mori_rdma_bytes(size_t bytes) {
+    return ((bytes + NUM_BUFFER_ALIGNMENT_BYTES - 1) / NUM_BUFFER_ALIGNMENT_BYTES) *
+           NUM_BUFFER_ALIGNMENT_BYTES;
+}
+
+void* mori_xdp_buffer_from_single_allocation(void* rdma_buffer_ptr, size_t total_hdp_bytes) {
+    return static_cast<void*>(static_cast<uint8_t*>(rdma_buffer_ptr) +
+                              align_mori_rdma_bytes(total_hdp_bytes));
+}
+
+torch::Dtype mori_packed_dtype(int quant_type) {
+    switch (quant_type) {
+        case 0: return torch::kBFloat16;
+        case 1: return torch::kInt8;
+        case 2: return torch::kFloat8_e4m3fn;
+        case 4: return torch::kFloat8_e5m2;
+        default:
+            EP_HOST_ASSERT(false && "MoriEP layered path supports quant_type 0, 1, 2 and 4 only");
+    }
+    return torch::kBFloat16;
+}
+
+} // namespace
+
 Buffer::Buffer(int rank, int num_ranks, int64_t num_nvl_bytes, int64_t num_rdma_bytes,
                bool low_latency_mode, bool explicitly_destroy, bool enable_shrink, 
-               bool enable_combine_overlap, bool enable_ll_layered_opt)
+               bool enable_combine_overlap, bool enable_ll_layered_opt, bool enable_ll_layered)
     : rank(rank), num_ranks(num_ranks), num_nvl_bytes(num_nvl_bytes),
       num_rdma_bytes(num_rdma_bytes), low_latency_mode(low_latency_mode),
       explicitly_destroy(explicitly_destroy),
       enable_shrink(enable_shrink),
       enable_combine_overlap(enable_combine_overlap),
       enable_ll_layered_opt(enable_ll_layered_opt),
+      enable_ll_layered(enable_ll_layered),
       comm_stream(at::hip::getStreamFromPoolMasqueradingAsCUDA(true)) {
     // Metadata memory
     int64_t barrier_signal_bytes     = NUM_MAX_NVL_PEERS * sizeof(int);
@@ -121,6 +148,135 @@ Buffer::~Buffer() noexcept(false) {
     }
 }
 
+void Buffer::destroy_moriep_low_latency_state() {
+    auto free_if_needed = [](auto*& ptr) {
+        if (ptr != nullptr) {
+            CUDA_CHECK(hipFree(ptr));
+            ptr = nullptr;
+        }
+    };
+
+    free_if_needed(mori_disp_dest_tok_id_map);
+    free_if_needed(mori_inter_node_disp_send_map);
+    free_if_needed(mori_inter_node_disp_dest_tok_id_map);
+    free_if_needed(mori_disp_tok_to_ep_slot_map);
+    free_if_needed(mori_block_flag_counter);
+    free_if_needed(mori_dest_pe_token_counter);
+    free_if_needed(mori_inter_node_blocks_barrier);
+    free_if_needed(mori_total_recv_token_num);
+    free_if_needed(mori_cross_device_barrier_flag);
+    free_if_needed(mori_dispatch_grid_barrier);
+    free_if_needed(mori_combine_grid_barrier);
+    free_if_needed(mori_inter_node_chunk_flag_combine);
+    free_if_needed(mori_standard_packed_recv_count);
+
+    mori_num_tokens = 0;
+    mori_hidden = 0;
+    mori_num_topk = 0;
+    mori_num_local_experts = 0;
+    mori_num_experts = 0;
+    mori_num_max_dispatch_tokens_per_rank = 0;
+    mori_scale_dim = 0;
+    mori_scale_bytes = 0;
+    mori_num_nodes = 0;
+}
+
+void Buffer::ensure_moriep_low_latency_state(int num_max_dispatch_tokens_per_rank, int hidden,
+                                             int num_topk, int num_experts, int scale_dim, int scale_bytes) {
+    const int num_local_experts = num_experts / num_ranks;
+    const int num_nodes = num_ranks / mori_gpu_per_node;
+    const bool layout_changed =
+        mori_disp_dest_tok_id_map != nullptr &&
+        (mori_scale_dim != scale_dim || mori_scale_bytes != scale_bytes);
+    const bool needs_realloc =
+        mori_disp_dest_tok_id_map == nullptr ||
+        mori_num_max_dispatch_tokens_per_rank != num_max_dispatch_tokens_per_rank ||
+        mori_hidden != hidden ||
+        mori_num_topk != num_topk ||
+        mori_num_experts != num_experts ||
+        mori_num_local_experts != num_local_experts ||
+        mori_num_nodes != num_nodes ||
+        layout_changed;
+
+    if (!needs_realloc)
+        return;
+
+    if (layout_changed && rdma_buffer_ptr != nullptr && num_rdma_bytes > 0) {
+        CUDA_CHECK(hipDeviceSynchronize());
+        internode::barrier();
+        CUDA_CHECK(hipMemset(rdma_buffer_ptr, 0, static_cast<size_t>(num_rdma_bytes)));
+        CUDA_CHECK(hipDeviceSynchronize());
+        internode::barrier();
+    }
+
+    destroy_moriep_low_latency_state();
+
+    mori_num_tokens = num_max_dispatch_tokens_per_rank;
+    mori_hidden = hidden;
+    mori_num_topk = num_topk;
+    mori_num_local_experts = num_local_experts;
+    mori_num_experts = num_experts;
+    mori_num_max_dispatch_tokens_per_rank = num_max_dispatch_tokens_per_rank;
+    mori_scale_dim = scale_dim;
+    mori_scale_bytes = scale_bytes;
+    mori_num_nodes = num_nodes;
+
+    const size_t max_num_out_token =
+        static_cast<size_t>(num_ranks) * num_max_dispatch_tokens_per_rank * num_topk;
+    CUDA_CHECK(hipMalloc(&mori_disp_dest_tok_id_map, max_num_out_token * sizeof(int64_t)));
+    CUDA_CHECK(hipMemset(mori_disp_dest_tok_id_map, 0, max_num_out_token * sizeof(int64_t)));
+
+    const size_t inter_node_disp_send_map_size =
+        static_cast<size_t>(num_nodes) * num_max_dispatch_tokens_per_rank * sizeof(int64_t);
+    CUDA_CHECK(hipMalloc(&mori_inter_node_disp_send_map, inter_node_disp_send_map_size));
+    CUDA_CHECK(hipMemset(mori_inter_node_disp_send_map, 0, inter_node_disp_send_map_size));
+
+    const size_t max_num_inter_node_token =
+        static_cast<size_t>(num_nodes) * num_max_dispatch_tokens_per_rank * num_topk;
+    CUDA_CHECK(hipMalloc(&mori_inter_node_disp_dest_tok_id_map,
+                         max_num_inter_node_token * sizeof(int64_t)));
+    CUDA_CHECK(hipMemset(mori_inter_node_disp_dest_tok_id_map, 0,
+                         max_num_inter_node_token * sizeof(int64_t)));
+
+    const size_t map_size =
+        static_cast<size_t>(num_ranks) * num_max_dispatch_tokens_per_rank * num_topk *
+        sizeof(int64_t);
+    CUDA_CHECK(hipMalloc(&mori_disp_tok_to_ep_slot_map, map_size));
+    CUDA_CHECK(hipMemset(mori_disp_tok_to_ep_slot_map, 0, map_size));
+
+    CUDA_CHECK(hipMalloc(&mori_block_flag_counter, num_nodes * sizeof(index_t)));
+    CUDA_CHECK(hipMemset(mori_block_flag_counter, 0, num_nodes * sizeof(index_t)));
+
+    CUDA_CHECK(hipMalloc(&mori_dest_pe_token_counter, num_ranks * sizeof(index_t)));
+    CUDA_CHECK(hipMemset(mori_dest_pe_token_counter, 0, num_ranks * sizeof(index_t)));
+
+    CUDA_CHECK(hipMalloc(&mori_inter_node_blocks_barrier, 4 * sizeof(index_t)));
+    CUDA_CHECK(hipMemset(mori_inter_node_blocks_barrier, 0, 4 * sizeof(index_t)));
+
+    CUDA_CHECK(hipMalloc(&mori_total_recv_token_num, sizeof(index_t)));
+    CUDA_CHECK(hipMemset(mori_total_recv_token_num, 0, sizeof(index_t)));
+
+    CUDA_CHECK(hipMalloc(&mori_cross_device_barrier_flag, sizeof(uint64_t)));
+    CUDA_CHECK(hipMemset(mori_cross_device_barrier_flag, 0, sizeof(uint64_t)));
+
+    const size_t barrier_size = static_cast<size_t>(num_ranks) * sizeof(int64_t);
+    CUDA_CHECK(hipMalloc(&mori_dispatch_grid_barrier, barrier_size));
+    CUDA_CHECK(hipMemset(mori_dispatch_grid_barrier, 0, barrier_size));
+
+    CUDA_CHECK(hipMalloc(&mori_combine_grid_barrier, barrier_size));
+    CUDA_CHECK(hipMemset(mori_combine_grid_barrier, 0, barrier_size));
+
+    CUDA_CHECK(hipMalloc(&mori_standard_packed_recv_count,
+                         num_local_experts * sizeof(int)));
+    CUDA_CHECK(hipMemset(mori_standard_packed_recv_count, 0,
+                         num_local_experts * sizeof(int)));
+
+    const size_t inter_node_chunk_flag_size =
+        static_cast<size_t>(num_nodes) * num_max_dispatch_tokens_per_rank * sizeof(uint64_t);
+    CUDA_CHECK(hipMalloc(&mori_inter_node_chunk_flag_combine, inter_node_chunk_flag_size));
+    CUDA_CHECK(hipMemset(mori_inter_node_chunk_flag_combine, 0, inter_node_chunk_flag_size));
+}
+
 bool Buffer::is_available() const {
     return available;
 }
@@ -180,6 +336,7 @@ void Buffer::destroy() {
 
     // Synchronize
     CUDA_CHECK(hipDeviceSynchronize());
+    destroy_moriep_low_latency_state();
 
     if (num_nvl_bytes > 0) {
         // Barrier
@@ -1283,7 +1440,7 @@ void Buffer::clean_low_latency_buffer(int num_max_dispatch_tokens_per_rank, int 
     EP_HOST_ASSERT(low_latency_mode);
 
     auto layout = LowLatencyLayout(rdma_buffer_ptr, num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts, 
-                                   quant_group_size, enable_ll_layered_opt);
+                                   quant_group_size, enable_ll_layered_opt, enable_ll_layered);
     auto clean_meta_0 = layout.buffers[0].clean_meta();
     auto clean_meta_1 = layout.buffers[1].clean_meta();
 
@@ -1303,12 +1460,16 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>, torch::Tensor, torch::Te
 Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_idx, const torch::Tensor& topk_weights,
                              int num_max_dispatch_tokens_per_rank, int num_experts,
                              int quant_type, int quant_group_size, bool fp8_round_scale,
-                             bool async, bool return_recv_hook) {
+                             bool async, bool return_recv_hook, const std::optional<torch::Tensor>& x_scales) {
     EP_HOST_ASSERT(low_latency_mode);
+    EP_HOST_ASSERT((!enable_ll_layered || !return_recv_hook) &&
+                   "MoriEP layered dispatch does not support return_recv_hook=True");
 
     // Tensor checks
     // By default using `ptp128c` FP8 cast
-    EP_HOST_ASSERT(x.dim() == 2 and x.is_contiguous() and x.scalar_type() == torch::kBFloat16);
+    // EP_HOST_ASSERT(x.dim() == 2 and x.is_contiguous() and x.scalar_type() == torch::kBFloat16);
+    EP_HOST_ASSERT(x.dim() == 2 and x.is_contiguous());
+    if (!enable_ll_layered) EP_HOST_ASSERT(x.scalar_type() == torch::kBFloat16);
     EP_HOST_ASSERT(x.size(1) % sizeof(int4) == 0 and x.size(1) % 128 == 0);
     EP_HOST_ASSERT(topk_idx.dim() == 2 and topk_idx.is_contiguous());
     EP_HOST_ASSERT(x.size(0) == topk_idx.size(0) and x.size(0) <= num_max_dispatch_tokens_per_rank);
@@ -1318,6 +1479,105 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
     auto num_tokens = static_cast<int>(x.size(0)), hidden = static_cast<int>(x.size(1));
     auto num_topk = static_cast<int>(topk_idx.size(1));
     auto num_local_experts = num_experts / num_ranks;
+
+    auto compute_stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA();
+    EP_HOST_ASSERT(not (async and return_recv_hook));
+
+    auto packed_recv_weights_info = std::optional<torch::Tensor>(); // The last line is used to record the meaningful location of local experts.
+    auto recv_token_unique_counter = std::optional<torch::Tensor>(); // only one
+    auto recv_token_meta = std::optional<torch::Tensor>();
+
+    if (enable_ll_layered) {
+        EP_HOST_ASSERT(quant_type == 0 && "MoriEP layered path is BF16-only for now; quant_type=2 support will be added later");
+        EP_HOST_ASSERT(quant_group_size == 0 && "MoriEP layered path does not support quant_group_size yet");
+        EP_HOST_ASSERT(topk_weights.dim() == 2 and topk_weights.is_contiguous() && topk_weights.scalar_type() == torch::kFloat32);
+        EP_HOST_ASSERT(topk_weights.size(0) == num_tokens and topk_weights.size(1) == num_topk);
+
+        int scale_dim = 0;
+        int scale_bytes = 0;
+        const void* x_scales_ptr = nullptr;
+        auto packed_recv_x_scales = std::optional<torch::Tensor>();
+        void* packed_recv_x_scales_ptr = nullptr;
+
+        if (quant_type == 0) {
+            EP_HOST_ASSERT(x.scalar_type() == torch::kBFloat16);
+            EP_HOST_ASSERT(!x_scales.has_value() && "BF16 MoriEP dispatch should not pass x_scales");
+        } else {
+            EP_HOST_ASSERT(x_scales.has_value() &&
+                           "Quantized MoriEP layered dispatch requires x_scales");
+            EP_HOST_ASSERT(x_scales->dim() == 2 && x_scales->is_contiguous());
+            EP_HOST_ASSERT(x_scales->size(0) == num_tokens);
+            EP_HOST_ASSERT(x_scales->scalar_type() == torch::kFloat32 ||
+                           x_scales->scalar_type() == torch::kInt32);
+            if (quant_type == 1)
+                EP_HOST_ASSERT(x.scalar_type() == torch::kInt8);
+            if (quant_type == 2)
+                EP_HOST_ASSERT(x.scalar_type() == torch::kFloat8_e4m3fn);
+            if (quant_type == 4)
+                EP_HOST_ASSERT(x.scalar_type() == torch::kFloat8_e5m2);
+
+            scale_dim = static_cast<int>(x_scales->size(1));
+            scale_bytes = static_cast<int>(x_scales->element_size());
+            x_scales_ptr = x_scales->data_ptr();
+        }
+
+        LowLatencyLayoutMori sizing_layout(nullptr, nullptr, num_max_dispatch_tokens_per_rank,
+                                           hidden, num_ranks, num_experts, num_topk,
+                                           scale_dim, scale_bytes);
+        const size_t mori_hdp_bytes = align_mori_rdma_bytes(sizing_layout.total_hdp_bytes);
+        EP_HOST_ASSERT(mori_hdp_bytes + sizing_layout.total_xdp_bytes <=
+                       static_cast<size_t>(num_rdma_bytes));
+        LowLatencyLayoutMori mori_layout(
+            rdma_buffer_ptr, mori_xdp_buffer_from_single_allocation(rdma_buffer_ptr,
+                                                                    sizing_layout.total_hdp_bytes),
+            num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts, num_topk,
+            scale_dim, scale_bytes);
+        ensure_moriep_low_latency_state(num_max_dispatch_tokens_per_rank, hidden, num_topk, num_experts, scale_dim, scale_bytes);
+
+        auto packed_recv_x = torch::empty(
+            {num_local_experts, num_ranks * num_max_dispatch_tokens_per_rank, hidden},
+            x.options().dtype(mori_packed_dtype(quant_type)));
+        if (scale_dim > 0) {
+            packed_recv_x_scales = torch::empty(
+                {num_local_experts, num_ranks * num_max_dispatch_tokens_per_rank, scale_dim},
+                x_scales->options());
+            packed_recv_x_scales_ptr = packed_recv_x_scales->data_ptr();
+        }
+        auto packed_recv_src_info = torch::empty(
+            {num_local_experts, num_ranks * num_max_dispatch_tokens_per_rank},
+            torch::dtype(torch::kInt32).device(torch::kCUDA));
+        auto packed_recv_layout_range =
+            torch::empty({0},
+                         torch::dtype(torch::kInt64).device(torch::kCUDA));
+        auto packed_recv_count =
+            torch::from_blob(mori_standard_packed_recv_count, {num_local_experts},
+                             torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
+
+        auto launch_stream = compute_stream;
+        moriep::dispatch(
+            mori_layout,
+            packed_recv_x.data_ptr(), packed_recv_x_scales_ptr, packed_recv_src_info.data_ptr<int>(),
+            mori_standard_packed_recv_count,
+            x.data_ptr(), x_scales_ptr,
+            topk_idx.data_ptr<int64_t>(), topk_weights.data_ptr<float>(),
+            mori_disp_dest_tok_id_map, mori_inter_node_disp_dest_tok_id_map,
+            mori_inter_node_disp_send_map, mori_block_flag_counter,
+            mori_dest_pe_token_counter, mori_inter_node_blocks_barrier,
+            mori_total_recv_token_num, mori_cross_device_barrier_flag,
+            mori_dispatch_grid_barrier, mori_combine_grid_barrier,
+            mori_disp_tok_to_ep_slot_map,
+            rank, num_ranks, mori_gpu_per_node,
+            num_topk, num_local_experts,
+            num_tokens, hidden, num_max_dispatch_tokens_per_rank,
+            scale_dim, scale_bytes, static_cast<int>(x.element_size()),
+            mori_num_qps_per_rank, launch_stream);
+
+        std::optional<EventHandle> event;
+        if (async)
+            event = EventHandle(launch_stream);
+        return {packed_recv_x, packed_recv_x_scales, packed_recv_count, packed_recv_src_info,
+		packed_recv_weights_info, recv_token_unique_counter, recv_token_meta, packed_recv_layout_range, event, std::nullopt};
+    }
 
     // Buffer control
     LowLatencyLayout layout(rdma_buffer_ptr, num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts, quant_group_size, enable_ll_layered_opt, num_topk);
@@ -1329,9 +1589,7 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
 
     // Wait previous tasks to be finished
     // NOTES: the hook mode will always use the default stream
-    auto compute_stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA();
     auto launch_stream = return_recv_hook ? compute_stream : comm_stream;
-    EP_HOST_ASSERT(not (async and return_recv_hook));
     if (not return_recv_hook)
         stream_wait(launch_stream, compute_stream);
 
@@ -1362,13 +1620,10 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
     auto packed_recv_layout_range = torch::empty({num_local_experts, num_ranks}, torch::dtype(torch::kInt64).device(torch::kCUDA));
     auto packed_recv_count = torch::empty({num_local_experts}, torch::dtype(torch::kInt32).device(torch::kCUDA));
 
-    auto packed_recv_weights_info = std::optional<torch::Tensor>(); // The last line is used to record the meaningful location of local experts.
     float* packed_recv_weights_info_ptr = nullptr;
     auto recv_token_unique_map = std::optional<torch::Tensor>();
     int* recv_token_unique_map_ptr = nullptr;
-    auto recv_token_unique_counter = std::optional<torch::Tensor>(); // only one
     int* recv_token_unique_counter_ptr = nullptr;
-    auto recv_token_meta = std::optional<torch::Tensor>();
     int64_t* recv_token_meta_ptr = nullptr;
 
     // Allocate column-majored scales
@@ -1510,6 +1765,8 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
     EP_HOST_ASSERT((!enable_ll_layered_opt || weight_info.has_value()) && "enable_ll_layered_opt mode requires weight_info");
     EP_HOST_ASSERT((!enable_ll_layered_opt || token_unique_counter.has_value()) && "enable_ll_layered_opt mode requires token_unique_counter");
     EP_HOST_ASSERT((!enable_ll_layered_opt || token_meta.has_value()) && "enable_ll_layered_opt mode requires token_meta");
+    EP_HOST_ASSERT((!enable_ll_layered || !return_recv_hook) && "MoriEP layered combine does not support return_recv_hook=True");
+    EP_HOST_ASSERT((!enable_ll_layered || !zero_copy) && "MoriEP layered combine does not support zero_copy=True");
     if (comp_signal.has_value()) {
         EP_HOST_ASSERT(comp_signal->dim() == 1 and comp_signal->is_contiguous());
         EP_HOST_ASSERT(comp_signal->scalar_type() == torch::kInt32);
@@ -1528,22 +1785,24 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
     EP_HOST_ASSERT(topk_weights.size(0) <= num_max_dispatch_tokens_per_rank);
     EP_HOST_ASSERT(topk_weights.scalar_type() == torch::kFloat32);
     EP_HOST_ASSERT(src_info.dim() == 2 and src_info.is_contiguous());
-    if (enable_ll_layered_opt) {
-        EP_HOST_ASSERT(src_info.scalar_type() == torch::kInt64 and (x.size(0) + 1) == src_info.size(0));
-    } else if (!enable_combine_overlap) {
-        EP_HOST_ASSERT(src_info.scalar_type() == torch::kInt32 and x.size(0) == src_info.size(0));
-    } else {
-        EP_HOST_ASSERT(src_info.scalar_type() == torch::kInt64 and x.size(0) == src_info.size(0));        
-    }
+    if (!enable_ll_layered) {
+        if (enable_ll_layered_opt) {
+            EP_HOST_ASSERT(src_info.scalar_type() == torch::kInt64 and (x.size(0) + 1) == src_info.size(0));
+        } else if (!enable_combine_overlap) {
+            EP_HOST_ASSERT(src_info.scalar_type() == torch::kInt32 and x.size(0) == src_info.size(0));
+        } else {
+            EP_HOST_ASSERT(src_info.scalar_type() == torch::kInt64 and x.size(0) == src_info.size(0));
+        }
 
-    EP_HOST_ASSERT(layout_range.dim() == 2 and layout_range.is_contiguous());
-    EP_HOST_ASSERT(layout_range.scalar_type() == torch::kInt64);
-    EP_HOST_ASSERT(layout_range.size(0) == num_experts / num_ranks and layout_range.size(1) == num_ranks);
+        EP_HOST_ASSERT(layout_range.dim() == 2 and layout_range.is_contiguous());
+        EP_HOST_ASSERT(layout_range.scalar_type() == torch::kInt64);
+        EP_HOST_ASSERT(layout_range.size(0) == num_experts / num_ranks and layout_range.size(1) == num_ranks);
 
-    if (combine_wait_recv_cost_stats.has_value()) {
-        EP_HOST_ASSERT(combine_wait_recv_cost_stats->scalar_type() == torch::kInt64);
-        EP_HOST_ASSERT(combine_wait_recv_cost_stats->dim() == 1 and combine_wait_recv_cost_stats->is_contiguous());
-        EP_HOST_ASSERT(combine_wait_recv_cost_stats->size(0) == num_ranks);
+        if (combine_wait_recv_cost_stats.has_value()) {
+            EP_HOST_ASSERT(combine_wait_recv_cost_stats->scalar_type() == torch::kInt64);
+            EP_HOST_ASSERT(combine_wait_recv_cost_stats->dim() == 1 and combine_wait_recv_cost_stats->is_contiguous());
+            EP_HOST_ASSERT(combine_wait_recv_cost_stats->size(0) == num_ranks);
+        }
     }
 
     auto hidden = static_cast<int>(x.size(2));
@@ -1552,6 +1811,60 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
     auto global_atomic_counter = torch::zeros({1}, torch::dtype(torch::kInt32).device(torch::kCUDA));
     auto atomic_counter_per_node = std::optional<torch::Tensor>();
     int* atomic_counter_per_node_ptr = nullptr;
+
+    if (enable_ll_layered) {
+        EP_HOST_ASSERT(mori_total_recv_token_num != nullptr &&
+                       "MoriEP layered combine must run after MoriEP layered dispatch");
+        EP_HOST_ASSERT(mori_hidden == hidden && mori_num_topk == num_topk &&
+                       mori_num_experts == num_experts &&
+                       mori_num_max_dispatch_tokens_per_rank == num_max_dispatch_tokens_per_rank);
+
+        LowLatencyLayoutMori sizing_layout(nullptr, nullptr, num_max_dispatch_tokens_per_rank,
+                                           hidden, num_ranks, num_experts, num_topk,
+                                           mori_scale_dim, mori_scale_bytes);
+        const size_t mori_hdp_bytes = align_mori_rdma_bytes(sizing_layout.total_hdp_bytes);
+        EP_HOST_ASSERT(mori_hdp_bytes + sizing_layout.total_xdp_bytes <=
+                       static_cast<size_t>(num_rdma_bytes));
+        LowLatencyLayoutMori mori_layout(
+            rdma_buffer_ptr, mori_xdp_buffer_from_single_allocation(rdma_buffer_ptr,
+                                                                    sizing_layout.total_hdp_bytes),
+            num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts, num_topk,
+            mori_scale_dim, mori_scale_bytes);
+
+        auto launch_stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA();
+        moriep::combine(
+            mori_layout,
+            x.data_ptr(), topk_idx.data_ptr<int64_t>(),
+            topk_weights.data_ptr<float>(), mori_inter_node_chunk_flag_combine,
+            mori_inter_node_blocks_barrier, mori_cross_device_barrier_flag,
+            mori_disp_dest_tok_id_map, mori_inter_node_disp_dest_tok_id_map,
+            mori_total_recv_token_num, mori_block_flag_counter,
+            mori_inter_node_disp_send_map, mori_standard_packed_recv_count,
+            mori_disp_tok_to_ep_slot_map,
+            rank, num_ranks, mori_gpu_per_node,
+            num_topk, num_local_experts,
+            num_combined_tokens, hidden, num_max_dispatch_tokens_per_rank,
+            mori_num_qps_per_rank, launch_stream);
+
+        torch::Tensor combined_x;
+        if (out.has_value()) {
+            combined_x = out.value();
+            CUDA_CHECK(hipMemcpyAsync(
+                combined_x.data_ptr(), mori_layout.shmemCombineOutTokMemObj,
+                static_cast<size_t>(num_combined_tokens) * hidden * elementSize(x.scalar_type()),
+                hipMemcpyDeviceToDevice, launch_stream));
+        } else {
+            combined_x = torch::from_blob(
+                mori_layout.shmemCombineOutTokMemObj,
+                {num_combined_tokens, hidden},
+                torch::TensorOptions().dtype(x.scalar_type()).device(torch::kCUDA));
+        }
+
+        std::optional<EventHandle> event;
+        if (async)
+            event = EventHandle(launch_stream);
+        return {combined_x, event, std::nullopt};
+    }
 
     // Buffer control
     LowLatencyLayout layout(rdma_buffer_ptr, num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts, 0, enable_ll_layered_opt, num_topk);
@@ -1698,6 +2011,12 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
 }
 
 torch::Tensor Buffer::get_next_low_latency_combine_buffer(int num_max_dispatch_tokens_per_rank, int hidden, int num_experts) {
+
+    if (enable_ll_layered) {
+        return torch::empty({num_experts / num_ranks, num_ranks * num_max_dispatch_tokens_per_rank, hidden},
+                            torch::TensorOptions().dtype(torch::kBFloat16).device(torch::kCUDA));
+    }
+
     LowLatencyLayout layout(rdma_buffer_ptr, num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts);
     auto buffer = layout.buffers[low_latency_buffer_idx];
     auto dtype = torch::kBFloat16;
@@ -1729,7 +2048,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("current_stream_wait", &deep_ep::EventHandle::current_stream_wait);
 
     pybind11::class_<deep_ep::Buffer>(m, "Buffer")
-        .def(pybind11::init<int, int, int64_t, int64_t, bool, bool, bool, bool, bool>())
+        .def(pybind11::init<int, int, int64_t, int64_t, bool, bool, bool, bool, bool, bool>())
         .def("is_available", &deep_ep::Buffer::is_available)
         .def("get_num_rdma_ranks", &deep_ep::Buffer::get_num_rdma_ranks)
         .def("get_rdma_rank", &deep_ep::Buffer::get_rdma_rank)

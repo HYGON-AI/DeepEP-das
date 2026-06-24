@@ -172,12 +172,13 @@ INCLUDE_PATHS=${INCLUDE_PATHS:=-Icsrc/ -I${SHMEM_INSTALL_PREFIX}/include/ -I/opt
 
 # 定义源文件列表（相对路径）
 SOURCES=(
+    "csrc/deep_ep.cu"
     "csrc/kernels/runtime.cu"
     "csrc/kernels/layout.cu"
     "csrc/kernels/intranode.cu"
     "csrc/kernels/internode.cu"
     "csrc/kernels/internode_ll.cu"
-    "csrc/deep_ep.cu"
+    "csrc/kernels/moriep/moriep.cu"
 )
 
 # 初始化对象文件列表

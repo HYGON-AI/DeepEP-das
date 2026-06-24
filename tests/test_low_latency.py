@@ -40,6 +40,149 @@ def query_mask_buffer_and_check(api: Literal["dispatch", "combine", "clean"], bu
 def ceil_div(a, b):
     return (a + b - 1) // b
 
+def test_main_moriep_layered(num_tokens: int,
+                             hidden: int,
+                             num_experts: int,
+                             num_topk: int,
+                             rank: int,
+                             num_ranks: int,
+                             group: dist.ProcessGroup,
+                             buffer: deep_ep.Buffer,
+                             x: torch.Tensor,
+                             topk_idx: torch.Tensor,
+                             topk_weights: torch.Tensor):
+    """Run a MoriEP-style layered low-latency test.
+
+    MoriEP's original test checks BF16 dispatch/combine only:
+    - no random -1 expert mask
+    - no quant_type sweep
+    - no DeepEP layout_range per-source-rank check
+
+    This isolates whether the MoriEP protocol itself works after being wired
+    into DeepEP. Full DeepEP compatibility can be added later in csrc.
+    """
+    assert num_experts % num_ranks == 0
+    num_local_experts = num_experts // num_ranks
+    rank_offset = 128
+
+    packed_recv_x, packed_recv_count, handle, event, _ = buffer.low_latency_dispatch(
+        x, topk_idx, topk_weights, num_tokens, num_experts,
+        quant_type=0, quant_group_size=0,
+        async_finish=True, return_recv_hook=False)
+    event.current_stream_wait()
+
+    all_topk_idx = torch.empty((num_ranks, num_tokens, num_topk),
+                               dtype=topk_idx.dtype, device='cuda')
+    dist.all_gather_into_tensor(all_topk_idx, topk_idx, group=group)
+
+    hash_value = 0
+    for i in range(num_local_experts):
+        expert_id = rank * num_local_experts + i
+        recv_x = packed_recv_x[i]
+        recv_count, recv_src_info = packed_recv_count[i], handle[0][i]
+
+        num_valid_tokens = recv_count.item()
+        expected_tokens = (all_topk_idx == expert_id).sum().item()
+        if num_valid_tokens != expected_tokens:
+            print("[moriep_dispatch_check] token count mismatch:",
+                  f"rank={rank}", f"expert_id={expert_id}",
+                  f"num_valid_tokens={num_valid_tokens}",
+                  f"expected_tokens={expected_tokens}",
+                  f"packed_recv_count_head={packed_recv_count[:8].tolist()}",
+                  flush=True)
+        assert num_valid_tokens == expected_tokens, f'{num_valid_tokens} != {expected_tokens}'
+
+        if num_valid_tokens == 0:
+            continue
+
+        recv_x = recv_x[:num_valid_tokens]
+        recv_src_info = recv_src_info[:num_valid_tokens]
+        recv_src_rank = torch.div(recv_src_info.to(torch.int64), num_tokens, rounding_mode='floor')
+        recv_x_amin = recv_x[:, :-128].amin(dim=-1)
+        recv_x_amax = recv_x[:, :-128].amax(dim=-1)
+        assert torch.equal(recv_x_amin, recv_x_amax)
+
+        diff_rank = recv_x_amin - (recv_src_rank - rank_offset)
+        if diff_rank.abs().sum().item() != 0:
+            max_idx = diff_rank.abs().argmax().item()
+            print("[moriep_dispatch_check] recv_x_amin mismatch:",
+                  f"rank={rank}", f"expert_id={expert_id}",
+                  f"num_valid_tokens={num_valid_tokens}",
+                  f"max_abs={diff_rank.abs().max().item()}",
+                  f"max_idx={max_idx}",
+                  f"recv_x_amin_at_max={recv_x_amin[max_idx].item()}",
+                  f"recv_src_rank_at_max={recv_src_rank[max_idx].item()}",
+                  f"expected={recv_src_rank[max_idx].item() - rank_offset}",
+                  f"recv_src_info_head={recv_src_info[:8].tolist()}",
+                  flush=True)
+        assert diff_rank.abs().sum().item() == 0
+        assert (recv_x[:, -128:] - (recv_src_info.view(-1, 1) % num_tokens)).sum().item() == 0
+        hash_value ^= hash_tensor(packed_recv_x[i, :num_valid_tokens])
+
+    torch.cuda.synchronize()
+    print(f"[rank {rank}] enable_lowlatency_layered dispatch correctness passed", flush=True)
+    dist.barrier(group=group)
+
+    simulated_gemm_x = packed_recv_x.clone()
+    combined_x, event, _ = buffer.low_latency_combine(
+        simulated_gemm_x, topk_idx, topk_weights, handle,
+        async_finish=True, return_recv_hook=False)
+    event.current_stream_wait()
+    torch.cuda.synchronize()
+
+    diff = calc_diff(x * topk_weights.masked_fill(topk_idx == -1, 0).sum(dim=1).view(-1, 1), combined_x)
+    # expected = x * topk_weights.sum(dim=1).view(-1, 1)
+    # diff = calc_diff(expected, combined_x)
+    assert torch.isnan(combined_x).sum().item() == 0
+    assert diff < 1e-5, f'Error: diff={diff}'
+    hash_value ^= hash_tensor(combined_x)
+    print(f"[rank {rank}] enable_lowlatency_layered combine correctness passed", flush=True)
+
+    def test_func():
+        recv_x, _, handle, _, _ = buffer.low_latency_dispatch(
+            x, topk_idx, topk_weights, num_tokens, num_experts,
+            quant_type=0, quant_group_size=0,
+            async_finish=False, return_recv_hook=False)
+        combined_x, _, _ = buffer.low_latency_combine(
+            simulated_gemm_x, topk_idx, topk_weights, handle,
+            async_finish=False, return_recv_hook=False)
+
+    num_bf16_bytes = hidden * 2
+    num_dispatch_comm_bytes, num_combine_comm_bytes = 0, 0
+    for i in range(num_tokens):
+        num_selections = topk_idx[i].numel()
+        num_dispatch_comm_bytes += num_bf16_bytes * num_selections
+        num_combine_comm_bytes += num_bf16_bytes * num_selections
+
+    avg_t, min_t, max_t = bench(test_func)
+    print(f'[rank {rank}] Dispatch + combine bandwidth: '
+          f'{(num_dispatch_comm_bytes + num_combine_comm_bytes) / 1e9 / avg_t:.2f} GB/s, '
+          f'avg_t={avg_t * 1e6:.2f} us, min_t={min_t * 1e6:.2f} us, '
+          f'max_t={max_t * 1e6:.2f} us',
+          flush=True)
+
+    kernel_names = (
+        "EpDispatchCopyToStaging",
+        "EpDispatchInterNodeV1KernelLowLatency",
+        "EpDispatchConvertDispatchOutput",
+        "CombineConvertCombineInput",
+        "CombineSyncBarrier",
+        "EpCombineInterNodeV1KernelLowLatency",
+        "CombineAll",
+    )
+    group.barrier()
+    timings = list(bench_kineto(test_func,
+                                kernel_names=kernel_names,
+                                barrier_comm_profiling=True,
+                                suppress_kineto_output=True))
+    dispatch_t = sum(timings[:3])
+    combine_t = sum(timings[3:])
+    print(f'[rank {rank}] Dispatch bandwidth: {num_dispatch_comm_bytes / 1e9 / dispatch_t:.2f} GB/s, '
+          f'avg_t={dispatch_t * 1e6:.2f} us | '
+          f'Combine bandwidth: {num_combine_comm_bytes / 1e9 / combine_t:.2f} GB/s, '
+          f'avg_t={combine_t * 1e6:.2f} us',
+          flush=True)
+    return hash_value
 
 def test_main(num_tokens: int,
               hidden: int,
@@ -53,10 +196,11 @@ def test_main(num_tokens: int,
               use_logfmt: bool = False,
               seed: int = 0):
     enable_ll_layered_opt = deep_ep.Buffer.is_ll_layered_opt_enabled(num_ranks)
+    enable_ll_layered = deep_ep.Buffer.is_ll_layered_enabled(num_ranks)
     torch.manual_seed(seed + rank)
     random.seed(seed + rank)
     if rank == 0:
-        print(f"enable_ll_layered_opt={enable_ll_layered_opt}, enable_combine_overlap={enable_combine_overlap}, use_logfmt={use_logfmt}")
+        print(f"enable_ll_layered_opt={enable_ll_layered_opt}, enable_ll_layered={enable_ll_layered}, enable_combine_overlap={enable_combine_overlap}, use_logfmt={use_logfmt}")
 
     assert not (use_logfmt and enable_combine_overlap), \
         "use_logfmt=True and enable_combine_overlap conflict"
@@ -91,6 +235,10 @@ def test_main(num_tokens: int,
     # For failure simulation and shrink testing
     mask_status = torch.zeros((num_ranks,), dtype=torch.int, device='cuda')
     expected_masked_ranks = set()
+
+    if enable_ll_layered:
+        return test_main_moriep_layered(num_tokens, hidden, num_experts, num_topk,
+                    rank, num_ranks, group, buffer, x, topk_idx, topk_weights)
 
     # Check dispatch correctness
     do_check = True

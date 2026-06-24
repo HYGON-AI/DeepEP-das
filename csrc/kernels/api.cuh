@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "configs.cuh"
+#include "moriep/layout.cuh"
 
 namespace deep_ep {
 
@@ -206,5 +207,38 @@ void combine_ll_layered_opt(void* combined_x,
                             void* workspace, int num_device_sms, int num_sms, hipStream_t stream,
                             int phases);
 } // namespace internode_ll
+
+namespace moriep {
+
+void dispatch(const LowLatencyLayoutMori& layout,
+              void* packed_recv_x, void* packed_recv_x_scales, int* packed_recv_src_info,
+              int* packed_recv_count,
+              const void* x, const void* x_scales, int64_t* topk_idx, float* topk_weights,
+              int64_t* disp_dest_tok_id_map, int64_t* inter_node_disp_dest_tok_id_map,
+              int64_t* inter_node_disp_send_map, index_t* block_flag_counter,
+              index_t* dest_pe_token_counter, int64_t* inter_node_blocks_barrier,
+              index_t* total_recv_token_num, int64_t* cross_device_barrier_flag,
+              int64_t* dispatch_grid_barrier, int64_t* combine_grid_barrier,
+              int64_t* disp_tok_to_ep_slot_map,
+              int rank, int num_ranks, int gpu_per_node,
+              int num_topk, int num_local_experts,
+              int num_tokens, int hidden, int num_max_dispatch_tokens_per_rank,
+              int scale_dim, int scale_type_size, int token_bytes,
+              int num_qps_per_rank, hipStream_t stream);
+
+void combine(const LowLatencyLayoutMori& layout,
+             void* packed_recv_x, int64_t* topk_idx, float* topk_weights,
+             int64_t* inter_node_chunk_flag_combine,
+             int64_t* inter_node_blocks_barrier, int64_t* cross_device_barrier_flag,
+             int64_t* disp_dest_tok_id_map, int64_t* inter_node_disp_dest_tok_id_map,
+             index_t* total_recv_token_num, index_t* block_flag_counter,
+             int64_t* inter_node_disp_send_map, int* packed_recv_count,
+             int64_t* disp_tok_to_ep_slot_map,
+             int rank, int num_ranks, int gpu_per_node,
+             int num_topk, int num_local_experts,
+             int num_tokens, int hidden, int num_max_dispatch_tokens_per_rank,
+             int num_qps_per_rank, hipStream_t stream);
+
+} // namespace moriep
 
 } // namespace deep_ep
