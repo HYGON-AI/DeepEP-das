@@ -142,7 +142,7 @@ struct LowLatencyLayout {
     }
 
     LowLatencyLayout(void *rdma_buffer, int num_max_dispatch_tokens_per_rank, int hidden,
-                     int num_ranks, int num_experts, int quant_group_size=0, bool enable_ll_layered_opt=false, int num_topk=8) {
+                     int num_ranks, int num_experts, int quant_group_size=0, bool enable_ll_layered_opt=false, int ll_layered_opt_token_nums_threshold=32, int num_topk=8) {
         const int num_scales = hidden / QUANTIZATION_GROUPSIZE; // 128
 
         const int num_nodes = num_ranks / NUM_MAX_NVL_PEERS;
@@ -162,19 +162,22 @@ struct LowLatencyLayout {
 
         size_t num_bytes_per_combine_msg = hidden * sizeof(hip_bfloat16) +
                                            num_scales * sizeof(__hip_bfloat162);
-        if (enable_ll_layered_opt) {
-            num_bytes_per_dispatch_msg = sizeof(int4) + std::max(hidden * sizeof(hip_bfloat16), hidden + num_scales * sizeof(float));
-            num_bytes_per_combine_msg = hidden * sizeof(hip_bfloat16);
-        }
+        size_t num_bytes_per_dispatch_msg_ll_opt = sizeof(int4) + std::max(hidden * sizeof(hip_bfloat16), hidden + num_scales * sizeof(float));
+        size_t num_bytes_per_combine_msg_ll_opt =  hidden * sizeof(hip_bfloat16);
+
         // Send buffer
         size_t dispatch_send_buffer_bytes =
             num_max_dispatch_tokens_per_rank * num_bytes_per_dispatch_msg;
         size_t combine_send_buffer_bytes =
             num_experts * num_max_dispatch_tokens_per_rank * num_bytes_per_combine_msg;
-        if (enable_ll_layered_opt) {
-            dispatch_send_buffer_bytes = num_nodes * num_max_dispatch_tokens_per_rank * (num_bytes_per_dispatch_msg +
+        if (enable_ll_layered_opt && (ll_layered_opt_token_nums_threshold <= 0)) {
+            dispatch_send_buffer_bytes = num_nodes * num_max_dispatch_tokens_per_rank * (num_bytes_per_dispatch_msg_ll_opt +
                             num_topk * sizeof(int64_t) + num_topk * sizeof(float)); // token + topk_idx + topk_weights
-            combine_send_buffer_bytes = num_ranks * num_max_dispatch_tokens_per_rank * num_bytes_per_combine_msg;
+            combine_send_buffer_bytes = num_ranks * num_max_dispatch_tokens_per_rank * num_bytes_per_combine_msg_ll_opt;
+        } else if (enable_ll_layered_opt && ll_layered_opt_token_nums_threshold > 0) {
+            dispatch_send_buffer_bytes = std::max(dispatch_send_buffer_bytes, num_nodes * num_max_dispatch_tokens_per_rank * (num_bytes_per_dispatch_msg_ll_opt +
+                num_topk * sizeof(int64_t) + num_topk * sizeof(float)));
+            combine_send_buffer_bytes = std::max(combine_send_buffer_bytes, num_ranks * num_max_dispatch_tokens_per_rank * num_bytes_per_combine_msg_ll_opt);
         }
         size_t send_buffer_bytes = std::max(dispatch_send_buffer_bytes, combine_send_buffer_bytes);
         EP_HOST_ASSERT(send_buffer_bytes % sizeof(int4) == 0);
@@ -186,8 +189,10 @@ struct LowLatencyLayout {
             num_experts * num_max_dispatch_tokens_per_rank * num_bytes_per_dispatch_msg;
         size_t combine_recv_buffer_bytes =
             num_experts * num_max_dispatch_tokens_per_rank * num_bytes_per_combine_msg;
-        if (enable_ll_layered_opt) {
-            combine_recv_buffer_bytes = num_nodes * num_nodes * num_max_dispatch_tokens_per_rank * num_bytes_per_combine_msg;
+        if (enable_ll_layered_opt && (ll_layered_opt_token_nums_threshold <= 0)) {
+            combine_recv_buffer_bytes = num_nodes * num_nodes * num_max_dispatch_tokens_per_rank * num_bytes_per_combine_msg_ll_opt;
+        } else if (enable_ll_layered_opt && ll_layered_opt_token_nums_threshold > 0) {
+            combine_recv_buffer_bytes = std::max(combine_recv_buffer_bytes, num_nodes * num_nodes * num_max_dispatch_tokens_per_rank * num_bytes_per_combine_msg_ll_opt);
         }
         size_t recv_buffer_bytes =
             std::max(dispatch_recv_data_buffer_bytes, combine_recv_buffer_bytes);
@@ -243,8 +248,7 @@ struct LowLatencyLayout {
 };
 
 inline size_t get_low_latency_rdma_size_hint(int num_max_dispatch_tokens_per_rank, int hidden,
-                                             int num_ranks, int num_experts, 
-                                             int quant_group_size=0, bool enable_ll_layered_opt=false, bool enable_ll_layered=false, int num_topk=8) {
+                                             int num_ranks, int num_experts, int quant_group_size=0, bool enable_ll_layered_opt=false, bool enable_ll_layered=false, int ll_layered_opt_token_nums_threshold = 32, int num_topk=8) {
     if (enable_ll_layered) {
         const int scale_dim = quant_group_size > 0 ? hidden / quant_group_size : hidden / QUANTIZATION_GROUPSIZE;
         const int scale_type_size = sizeof(float);
@@ -261,7 +265,7 @@ inline size_t get_low_latency_rdma_size_hint(int num_max_dispatch_tokens_per_ran
     }
     auto num_bytes =
         LowLatencyLayout(nullptr, num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts, 
-        quant_group_size, enable_ll_layered_opt, num_topk)
+        quant_group_size, enable_ll_layered_opt, ll_layered_opt_token_nums_threshold, num_topk)
             .total_bytes;
     return ((num_bytes + NUM_BUFFER_ALIGNMENT_BYTES) / NUM_BUFFER_ALIGNMENT_BYTES) *
            NUM_BUFFER_ALIGNMENT_BYTES;

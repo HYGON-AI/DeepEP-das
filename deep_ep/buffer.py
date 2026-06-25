@@ -24,6 +24,15 @@ def _get_env_bool(name: str, default: bool = False) -> bool:
         return False
     raise ValueError(f"Invalid boolean value for {name}: {value!r}")
 
+def _get_env_int(name: str, default: int = 32) -> int:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    try:
+        return int(value.strip())
+    except ValueError:
+        raise ValueError(f"Invalid integer value for {name}: {value!r}")
+
 _FP8_E4M3_MAX = 448.0
 _FP8_E5M2_MAX = 57344.0
 
@@ -129,8 +138,7 @@ class Buffer:
         self.enable_shrink = enable_shrink
         enable_ll_layered_opt = self.is_ll_layered_opt_enabled(self.group_size)
         enable_ll_layered = self.is_ll_layered_enabled(self.group_size)
-        self.enable_ll_layered_opt = enable_ll_layered_opt
-        self.enable_ll_layered = enable_ll_layered
+        ll_layered_opt_token_nums_threshold = self.ll_layered_opt_token_nums_threshold()
 
         if enable_ll_layered_opt and enable_shrink:
             print("DeepEP [ERROR] not support shrink, disable it", flush=True)
@@ -145,7 +153,8 @@ class Buffer:
             enable_shrink,
             enable_combine_overlap,
             enable_ll_layered_opt,
-            enable_ll_layered
+            enable_ll_layered,
+            ll_layered_opt_token_nums_threshold
         )
 
         # Synchronize device IDs
@@ -269,6 +278,15 @@ class Buffer:
         return _get_env_bool("DEEPEP_ENABLE_MORI_EP_LL_LAYERED", False)
 
     @staticmethod
+    def ll_layered_opt_token_nums_threshold() -> bool:
+        """
+        When DEEPEP_ENABLE_LL_LAYERED_OPT is set, optimization will only be enabled if this environment variable
+        is set to be greater than or equal to that value.
+        A value of 0 means all are enabled by default.
+        """
+        return _get_env_int("DEEPEP_LL_LAYERED_OPT_TOKEN_NUMS_THRESHOLD", 32)
+
+    @staticmethod
     def set_num_sms(new_num_sms: int) -> None:
         """
         Set the number of SMs to use in high-throughput kernels.
@@ -311,9 +329,10 @@ class Buffer:
         """
         enable_ll_layered_opt = Buffer.is_ll_layered_opt_enabled(num_ranks)
         enable_ll_layered = Buffer.is_ll_layered_enabled(num_ranks)
+        ll_layered_opt_token_nums_threshold = Buffer.ll_layered_opt_token_nums_threshold()
         return deep_ep_cpp.get_low_latency_rdma_size_hint(
             num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts, 
-            quant_group_size, enable_ll_layered_opt, enable_ll_layered, num_topk
+            quant_group_size, enable_ll_layered_opt, enable_ll_layered, ll_layered_opt_token_nums_threshold, num_topk
         )
 
     def get_comm_stream(self) -> torch.Stream:

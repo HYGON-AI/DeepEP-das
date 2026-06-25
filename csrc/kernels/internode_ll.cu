@@ -2222,7 +2222,7 @@ combine_ll_layered_opt(void* combined_x,
             const auto dst_ptr = reinterpret_cast<int*>(reinterpret_cast<uint8_t*>(rdma_recv_x_vec) + remote_node * num_max_dispatch_tokens_per_rank * num_bytes_per_slot);
 
             internode_ll_putmem_nbi(
-            reinterpret_cast<signed char*>(dst_ptr), reinterpret_cast<signed char*>(src_ptr), num_ranks, dst_rank, remote_node, num_max_dispatch_tokens_per_rank * num_bytes_per_slot); // use first qp
+            reinterpret_cast<signed char*>(dst_ptr), reinterpret_cast<signed char*>(src_ptr), num_ranks, dst_rank, remote_node, num_combined_tokens * num_bytes_per_slot); // use first qp
 
             // Notify the peer node of the same rank
             int64_t* dst_flag_ptr =(rdma_node_recv_flag + local_node);

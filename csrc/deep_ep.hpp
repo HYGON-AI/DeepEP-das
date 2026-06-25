@@ -71,6 +71,7 @@ private:
     bool enable_ll_layered = false;
     int* mask_buffer_ptr = nullptr;
     int* sync_buffer_ptr = nullptr;
+    int ll_layered_opt_token_nums_threshold = 32;
 
     // Device info and communication
     int               device_id;
@@ -112,7 +113,7 @@ private:
 public:
     Buffer(int rank, int num_ranks, int64_t num_nvl_bytes, int64_t num_rdma_bytes,
            bool low_latency_mode, bool explicitly_destroy, bool enable_shrink, 
-           bool enable_combine_overlap, bool enable_ll_layered_opt = false, bool enable_ll_layered = false);
+           bool enable_combine_overlap, bool enable_ll_layered_opt = false, bool enable_ll_layered = false, int ll_layered_opt_token_nums_threshold = 32);
 
     ~Buffer() noexcept(false);
 
