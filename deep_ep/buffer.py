@@ -266,7 +266,7 @@ class Buffer:
         """
         if group_size <= 8:
             return False
-        return _get_env_bool("DEEPEP_ENABLE_LL_LAYERED", False)
+        return _get_env_bool("DEEPEP_ENABLE_MORI_EP_LL_LAYERED", False)
 
     @staticmethod
     def set_num_sms(new_num_sms: int) -> None:
