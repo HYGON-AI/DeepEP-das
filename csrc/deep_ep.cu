@@ -1488,8 +1488,10 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
     auto recv_token_meta = std::optional<torch::Tensor>();
 
     if (enable_ll_layered) {
-        EP_HOST_ASSERT(quant_type == 0 && "MoriEP layered path is BF16-only for now; quant_type=2 support will be added later");
-        EP_HOST_ASSERT(quant_group_size == 0 && "MoriEP layered path does not support quant_group_size yet");
+	    EP_HOST_ASSERT(quant_type != 3 && "MoriEP layered path does not support quant_type=3/UE8M0 yet");
+        EP_HOST_ASSERT((quant_type == 0 || quant_type == 1 || quant_type == 2 || quant_type == 4) &&
+                       "MoriEP layered path supports quant_type 0, 1, 2 and 4 only");
+        EP_HOST_ASSERT((quant_type == 0 || !fp8_round_scale) && "MoriEP layered path does not support fp8_round_scale yet");
         EP_HOST_ASSERT(topk_weights.dim() == 2 and topk_weights.is_contiguous() && topk_weights.scalar_type() == torch::kFloat32);
         EP_HOST_ASSERT(topk_weights.size(0) == num_tokens and topk_weights.size(1) == num_topk);
 

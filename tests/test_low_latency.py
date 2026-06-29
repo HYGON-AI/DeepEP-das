@@ -7,9 +7,9 @@ import torch
 import torch.distributed as dist
 from functools import partial
 from typing import Literal, Set
-
+from typing import Literal, Set, Optional
 import deep_ep
-from utils import init_dist, bench, bench_kineto, calc_diff, hash_tensor, per_token_cast_pg_back, per_token_cast_pc_back
+from utils import init_dist, bench, bench_kineto, calc_diff, hash_tensor, per_token_cast_pg_back, per_token_cast_pc_back, deepep_per_token_quantize, per_token_cast_back_generic
 
 
 def simulate_failure_and_skip(rank: int, api: Literal["dispatch", "combine", "clean"], expected_masked_ranks: Set[int]):
@@ -41,148 +41,319 @@ def ceil_div(a, b):
     return (a + b - 1) // b
 
 def test_main_moriep_layered(num_tokens: int,
-                             hidden: int,
-                             num_experts: int,
-                             num_topk: int,
-                             rank: int,
-                             num_ranks: int,
-                             group: dist.ProcessGroup,
-                             buffer: deep_ep.Buffer,
-                             x: torch.Tensor,
-                             topk_idx: torch.Tensor,
-                             topk_weights: torch.Tensor):
-    """Run a MoriEP-style layered low-latency test.
+              hidden: int,
+              num_experts: int,
+              num_topk: int,
+              rank: int,
+              num_ranks: int,
+              group: dist.ProcessGroup,
+              buffer: deep_ep.Buffer,
+              quant_type: int,
+              group_size: int,
+              seed: int = 0):
 
-    MoriEP's original test checks BF16 dispatch/combine only:
-    - no random -1 expert mask
-    - no quant_type sweep
-    - no DeepEP layout_range per-source-rank check
+    torch.manual_seed(seed + rank)
+    random.seed(seed + rank)
 
-    This isolates whether the MoriEP protocol itself works after being wired
-    into DeepEP. Full DeepEP compatibility can be added later in csrc.
-    """
     assert num_experts % num_ranks == 0
     num_local_experts = num_experts // num_ranks
+
     rank_offset = 128
+    assert num_ranks - rank_offset < 257, 'Too many ranks (exceeding test precision limit)'
 
-    packed_recv_x, packed_recv_count, handle, event, _ = buffer.low_latency_dispatch(
-        x, topk_idx, topk_weights, num_tokens, num_experts,
-        quant_type=0, quant_group_size=0,
-        async_finish=True, return_recv_hook=False)
-    event.current_stream_wait()
+    # 构造测试数据
+    x = torch.ones((num_tokens, hidden), dtype=torch.bfloat16, device='cuda') * (rank - rank_offset)
+    x[:, -128:] = torch.arange(num_tokens, device='cuda').to(torch.bfloat16).view(-1, 1)
+    scores = torch.randn((num_tokens, num_experts), dtype=torch.float32, device='cuda').abs() + 1
+    topk_idx = torch.topk(scores, num_topk, dim=-1, largest=True, sorted=True)[1]
+    topk_weights = torch.ones((num_tokens, num_topk), dtype=torch.float32, device='cuda').abs()
 
-    all_topk_idx = torch.empty((num_ranks, num_tokens, num_topk),
-                               dtype=topk_idx.dtype, device='cuda')
+    # 动态执行量化
+    x_quant, x_scales = deepep_per_token_quantize(x, quant_type, group_size)
+    x_quant = x_quant.contiguous()
+
+    if rank == 0:
+        print(f"\n--- [Testing Mode: {quant_type} | Group Size: {group_size}] ---", flush=True)
+        print("x_quant shape & dtype: ", x_quant.size(), x_quant.dtype, flush=True)
+        if x_scales is not None:
+            print("x_scales shape & dtype: ", x_scales.size(), x_scales.dtype, flush=True)
+        else:
+            print("x_scales is None (BF16 Mode)", flush=True)
+
+    packed_recv_x, packed_recv_count, handle, event, hook = \
+        buffer.low_latency_dispatch(
+            x=x_quant,
+            topk_idx=topk_idx,
+            topk_weight=topk_weights,
+            num_max_dispatch_tokens_per_rank=num_tokens,
+            num_experts=num_experts,
+            quant_type=quant_type, quant_group_size=0,
+            async_finish=False,
+            return_recv_hook=False,
+            x_scales=x_scales # 量化因子，BF16下传入 None
+        )
+
+    # 聚合全局路由拓扑以供校验
+    all_topk_idx = torch.empty((num_ranks, num_tokens, num_topk), dtype=topk_idx.dtype, device='cuda')
     dist.all_gather_into_tensor(all_topk_idx, topk_idx, group=group)
 
-    hash_value = 0
-    for i in range(num_local_experts):
-        expert_id = rank * num_local_experts + i
-        recv_x = packed_recv_x[i]
-        recv_count, recv_src_info = packed_recv_count[i], handle[0][i]
+    # 记录本地专家 验证失败的次数
+    local_errors = 0
 
-        num_valid_tokens = recv_count.item()
-        expected_tokens = (all_topk_idx == expert_id).sum().item()
-        if num_valid_tokens != expected_tokens:
-            print("[moriep_dispatch_check] token count mismatch:",
-                  f"rank={rank}", f"expert_id={expert_id}",
-                  f"num_valid_tokens={num_valid_tokens}",
-                  f"expected_tokens={expected_tokens}",
-                  f"packed_recv_count_head={packed_recv_count[:8].tolist()}",
-                  flush=True)
-        assert num_valid_tokens == expected_tokens, f'{num_valid_tokens} != {expected_tokens}'
+    if isinstance(packed_recv_x, tuple):
+        # =================================== 采用 主数据对比的方式确保分发的 Token 数据 及 Scale 数据 正确
+        # 收集 全Rank 量化后的 token 数据
+        all_token_quant = torch.empty((num_ranks, num_tokens, hidden), dtype=x_quant.dtype, device='cuda')
+        dist.all_gather_into_tensor(all_token_quant, x_quant, group=group)
 
-        if num_valid_tokens == 0:
-            continue
+        # 收集 全Rank 量化后的 scale 数据
+        all_token_scale = torch.empty((num_ranks, num_tokens, x_scales.size()[1]), dtype=x_scales.dtype, device='cuda')
+        dist.all_gather_into_tensor(all_token_scale, x_scales, group=group)
 
-        recv_x = recv_x[:num_valid_tokens]
-        recv_src_info = recv_src_info[:num_valid_tokens]
-        recv_src_rank = torch.div(recv_src_info.to(torch.int64), num_tokens, rounding_mode='floor')
-        recv_x_amin = recv_x[:, :-128].amin(dim=-1)
-        recv_x_amax = recv_x[:, :-128].amax(dim=-1)
-        assert torch.equal(recv_x_amin, recv_x_amax)
+        # 遍历验证 本地专家
+        for i in range(num_local_experts):
+            expert_id = rank * num_local_experts + i   # 获取 本地专家的 全局专家索引
 
-        diff_rank = recv_x_amin - (recv_src_rank - rank_offset)
-        if diff_rank.abs().sum().item() != 0:
-            max_idx = diff_rank.abs().argmax().item()
-            print("[moriep_dispatch_check] recv_x_amin mismatch:",
-                  f"rank={rank}", f"expert_id={expert_id}",
-                  f"num_valid_tokens={num_valid_tokens}",
-                  f"max_abs={diff_rank.abs().max().item()}",
-                  f"max_idx={max_idx}",
-                  f"recv_x_amin_at_max={recv_x_amin[max_idx].item()}",
-                  f"recv_src_rank_at_max={recv_src_rank[max_idx].item()}",
-                  f"expected={recv_src_rank[max_idx].item() - rank_offset}",
-                  f"recv_src_info_head={recv_src_info[:8].tolist()}",
-                  flush=True)
-        assert diff_rank.abs().sum().item() == 0
-        assert (recv_x[:, -128:] - (recv_src_info.view(-1, 1) % num_tokens)).sum().item() == 0
-        hash_value ^= hash_tensor(packed_recv_x[i, :num_valid_tokens])
+            # 获取 当前本地专家 Dispatch 接收到的 token 数据 及 Scale 数据
+            recv_x_quant = packed_recv_x[0][i].contiguous()
+            recv_x_scale = packed_recv_x[1][i].contiguous()
+            # 获取 当前本地专家 Dispatch 接收到的 token 总数 及 每个token 的 源索引
+            recv_count, recv_src_info = packed_recv_count[i], handle[0][i]
+
+            # 判断 当前本地专家 接收 的Token 总数 是否和 全局 topk_ids 对的上
+            num_valid_tokens = recv_count.item()
+            expected_tokens = (all_topk_idx == expert_id).sum().item()
+            if num_valid_tokens != expected_tokens:
+                print(f"❌ [Rank {rank}] token count mismatch! expert_id={expert_id} "
+                    f"recv={num_valid_tokens} expect={expected_tokens}", flush=True)
+            assert num_valid_tokens == expected_tokens, f'{num_valid_tokens} != {expected_tokens}'
+
+            # 当前本地专家 不接收token 则不需要验证 token 和 scale 数据是否正确
+            if num_valid_tokens == 0:
+                continue
+
+            # 截取有效区间
+            recv_x_quant = recv_x_quant[:num_valid_tokens]
+            recv_x_scale = recv_x_scale[:num_valid_tokens]
+            recv_src_info = recv_src_info[:num_valid_tokens]
+
+            # 获取 接收 Token 对应的 rank 索引 和 rank 上的 token 索引， 用于获取 当前token 来自 哪个 Rank 上的哪个专家
+            src_info_long = recv_src_info.to(torch.int64)
+            recv_src_rank = torch.div(src_info_long, num_tokens, rounding_mode='floor')
+            recv_src_token_idx = src_info_long % num_tokens
+
+            # 根据  rank 索引 和 rank 上的 token 索引 获取 期望的 token 数据和 scale 数据
+            expect_x_quant = all_token_quant[recv_src_rank, recv_src_token_idx, :].contiguous()
+            expect_x_scale = all_token_scale[recv_src_rank, recv_src_token_idx, :].contiguous()
+            # 确保接收到的数据 是 连续状态
+            recv_x_quant = recv_x_quant.contiguous()
+            recv_x_scale = recv_x_scale.contiguous()
+
+            # 校验 1：量化特征矩阵比对
+            if recv_x_quant.shape != expect_x_quant.shape:
+                print(f"❌ [Rank {rank}] Shape mismatch on expert {expert_id}! Recv {recv_x_quant.shape}, Expect {expect_x_quant.shape}", flush=True)
+                local_errors += 1
+            elif not torch.equal(recv_x_quant, expect_x_quant):
+                # 如果形状一样但内容还错，计算最大绝对差值
+                max_diff = (recv_x_quant.float() - expect_x_quant.float()).abs().max().item()
+                print(f"❌ [Rank {rank}] Feature data mismatch on expert {expert_id}! Max diff: {max_diff}", flush=True)
+                local_errors += 1
+
+            # 校验 2：Scale 缩放因子比对
+            if recv_x_scale.shape != expect_x_scale.shape:
+                print(f"❌ [Rank {rank}] Scale shape mismatch on expert {expert_id}! Recv {recv_x_scale.shape}, Expect {expect_x_scale.shape}", flush=True)
+                local_errors += 1
+            elif not torch.equal(recv_x_scale, expect_x_scale):
+                max_diff = (recv_x_scale - expect_x_scale).abs().max().item()
+                print(f"❌ [Rank {rank}] Scale data mismatch on expert {expert_id}! Max diff: {max_diff}", flush=True)
+                local_errors += 1
+
+    else:
+        # =================================== 采用 主数据对比的方式确保分发的 Token 数据 及 Scale 数据 正确
+        # 收集 全Rank 全量的  token 数据
+        all_token_bf16 = torch.empty((num_ranks, num_tokens, hidden), dtype=x_quant.dtype, device='cuda')
+        dist.all_gather_into_tensor(all_token_bf16, x_quant, group=group)
+
+        for i in range(num_local_experts):
+            expert_id = rank * num_local_experts + i
+
+            # 获取 当前本地专家 Dispatch 接收到的 token 数据
+            recv_x_bf16 = packed_recv_x[i].contiguous()
+            # 获取 当前本地专家 Dispatch 接收到的 token 总数 及 每个token 的 源索引
+            recv_count, recv_src_info = packed_recv_count[i], handle[0][i]
+
+            # 判断 当前本地专家 接收 的Token 总数 是否和 全局 topk_ids 对的上
+            num_valid_tokens = recv_count.item()
+            expected_tokens = (all_topk_idx == expert_id).sum().item()
+            if num_valid_tokens != expected_tokens:
+                print(f"❌ [Rank {rank}] token count mismatch! expert_id={expert_id} "
+                    f"recv={num_valid_tokens} expect={expected_tokens}", flush=True)
+            assert num_valid_tokens == expected_tokens, f'{num_valid_tokens} != {expected_tokens}'
+
+            # 当前本地专家 不接收token 则不需要验证 token 和 scale 数据是否正确
+            if num_valid_tokens == 0:
+                continue
+
+            # 截取有效区间
+            recv_x_bf16 = recv_x_bf16[:num_valid_tokens]
+            recv_src_info = recv_src_info[:num_valid_tokens]
+
+            # 获取 接收 Token 对应的 rank 索引 和 rank 上的 token 索引， 用于获取 当前token 来自 哪个 Rank 上的哪个专家
+            src_info_long = recv_src_info.to(torch.int64)
+            recv_src_rank = torch.div(src_info_long, num_tokens, rounding_mode='floor')
+            recv_src_token_idx = src_info_long % num_tokens
+
+            # 根据  rank 索引 和 rank 上的 token 索引 获取 期望的 token 数据和 scale 数据
+            expect_x_bf16 = all_token_bf16[recv_src_rank, recv_src_token_idx, :].contiguous()
+            # 确保接收到的数据 是 连续状态
+            recv_x_bf16 = recv_x_bf16.contiguous()
+
+            # 校验 1：全量 比对
+            if recv_x_bf16.shape != expect_x_bf16.shape:
+                print(f"❌ [Rank {rank}] Shape mismatch on expert {expert_id}! Recv {recv_x_quant.shape}, Expect {expect_x_quant.shape}", flush=True)
+                local_errors += 1
+            elif not torch.equal(recv_x_bf16, expect_x_bf16):
+                # 如果形状一样但内容还错，计算最大绝对差值
+                max_diff = (recv_x_bf16.float() - expect_x_bf16.float()).abs().max().item()
+                print(f"❌ [Rank {rank}] Feature data mismatch on expert {expert_id}! Max diff: {max_diff}", flush=True)
+                local_errors += 1
+
+    # 聚合全网错误计数，避免单个 Rank 挂掉导致整体全局断言静默 Hang 死
+    total_errors = torch.tensor([local_errors], dtype=torch.int32, device='cuda')
+    dist.all_reduce(total_errors, op=dist.ReduceOp.SUM, group=group)
+
+    if total_errors.item() == 0:
+        if rank == 0:
+            print("✅ 全网 Dispatch 正确性验证成功！！！", flush=True)
+    else:
+        if rank == 0:
+            print(f"❌ 全网验证失败，累计发现错误次数: {total_errors.item()}", flush=True)
+        sys.exit(1) # 发现错误主动退出，不带病运行后续代码
 
     torch.cuda.synchronize()
-    print(f"[rank {rank}] enable_lowlatency_layered dispatch correctness passed", flush=True)
-    dist.barrier(group=group)
+    dist.barrier()
 
-    simulated_gemm_x = packed_recv_x.clone()
-    combined_x, event, _ = buffer.low_latency_combine(
-        simulated_gemm_x, topk_idx, topk_weights, handle,
-        async_finish=True, return_recv_hook=False)
-    event.current_stream_wait()
+    print(f"✅ {quant_type} Dispatch 正确性验证成功！！！", flush=True)
+    # ==========================================
+    # 执行 combine 阶段
+    # ==========================================
+    if isinstance(packed_recv_x, tuple):
+        flat_recv_x = packed_recv_x[0].view(-1, hidden)
+        flat_recv_scales = packed_recv_x[1].view(-1, x_scales.size(-1) if x_scales is not None else 1) if packed_recv_x[1] is not None else None
+    else:
+        flat_recv_x = packed_recv_x.view(-1, hidden)
+        flat_recv_scales = None
+
+    simulated_gemm_x = per_token_cast_back_generic(
+        flat_recv_x,
+        flat_recv_scales,
+        quant_type,
+        group_size
+    ).view(packed_recv_x[0].shape if isinstance(packed_recv_x, tuple) else packed_recv_x.shape)
+
+    combined_x, event, hook = buffer.low_latency_combine(
+                                                        simulated_gemm_x,
+                                                        topk_idx,
+                                                        topk_weights,
+                                                        handle
+                                                        )
     torch.cuda.synchronize()
 
     diff = calc_diff(x * topk_weights.masked_fill(topk_idx == -1, 0).sum(dim=1).view(-1, 1), combined_x)
-    # expected = x * topk_weights.sum(dim=1).view(-1, 1)
-    # diff = calc_diff(expected, combined_x)
     assert torch.isnan(combined_x).sum().item() == 0
-    assert diff < 1e-5, f'Error: diff={diff}'
-    hash_value ^= hash_tensor(combined_x)
-    print(f"[rank {rank}] enable_lowlatency_layered combine correctness passed", flush=True)
 
-    def test_func():
-        recv_x, _, handle, _, _ = buffer.low_latency_dispatch(
-            x, topk_idx, topk_weights, num_tokens, num_experts,
-            quant_type=0, quant_group_size=0,
-            async_finish=False, return_recv_hook=False)
-        combined_x, _, _ = buffer.low_latency_combine(
-            simulated_gemm_x, topk_idx, topk_weights, handle,
-            async_finish=False, return_recv_hook=False)
+    # 动态设定精度误差阈值
+    if quant_type == 2:
+        threshold = 1e-2
+    elif quant_type == 4:
+        threshold = 3e-2
+    elif quant_type == 1:
+        threshold = 9e-4
+    else:
+        threshold = 1e-5
 
-    num_bf16_bytes = hidden * 2
+    assert diff < threshold, f'Error: rank={rank} diff={diff} exceeds threshold {threshold}'
+
+    # 让每个 rank 都输出自己的 diff 信息
+    print(f"[Rank {rank}] ✅ {quant_type} Combine 验证成功! 局部 diff: {diff:.6f}", flush=True)
+
+    # 带宽测试
+    def test_func(zero_copy: bool, use_fp8: bool, return_recv_hook: bool):
+        recv_x, recv_count, handle, event, hook = \
+                        buffer.low_latency_dispatch(
+                            x=x_quant,
+                            topk_idx=topk_idx,
+                            topk_weight=topk_weights,
+                            num_max_dispatch_tokens_per_rank=num_tokens,
+                            num_experts=num_experts,
+                            quant_type=quant_type, quant_group_size=0,
+                            async_finish=False,
+                            return_recv_hook=False,
+                            x_scales=x_scales  # 量化因子，BF16下传入 None
+                        )
+
+        combined_x, event, hook = buffer.low_latency_combine(
+                                                            simulated_gemm_x,
+                                                            topk_idx,
+                                                            topk_weights,
+                                                            handle
+                                                            )
+    # FP8 quantization is not yet supported.
+    bench_use_fp8 = False
+    if quant_type != 0:
+        bench_use_fp8 = True
+
+    # Calculate bandwidth
+    num_fp8_bytes, num_bf16_bytes = (hidden + hidden / 128 * 4 + 16), hidden * 2
     num_dispatch_comm_bytes, num_combine_comm_bytes = 0, 0
     for i in range(num_tokens):
-        num_selections = topk_idx[i].numel()
-        num_dispatch_comm_bytes += num_bf16_bytes * num_selections
+        num_selections = (topk_idx[i] != -1).sum().item()
+        num_dispatch_comm_bytes += (num_fp8_bytes if bench_use_fp8 else num_bf16_bytes) * num_selections
         num_combine_comm_bytes += num_bf16_bytes * num_selections
+    print(f'[rank {rank}] num_dispatch_comm_bytes {num_dispatch_comm_bytes} num_combine_comm_bytes {num_combine_comm_bytes}')
 
-    avg_t, min_t, max_t = bench(test_func)
-    print(f'[rank {rank}] Dispatch + combine bandwidth: '
-          f'{(num_dispatch_comm_bytes + num_combine_comm_bytes) / 1e9 / avg_t:.2f} GB/s, '
-          f'avg_t={avg_t * 1e6:.2f} us, min_t={min_t * 1e6:.2f} us, '
-          f'max_t={max_t * 1e6:.2f} us',
-          flush=True)
+    # Dispatch + combine testing
+    avg_t, min_t, max_t = bench(partial(test_func, zero_copy=False, use_fp8=bench_use_fp8, return_recv_hook=False))
+    print(
+        f'[rank {rank}] Dispatch + combine bandwidth: {(num_dispatch_comm_bytes + num_combine_comm_bytes) / 1e9 / avg_t:.2f} GB/s, '
+        f'avg_t={avg_t * 1e6:.2f} us, min_t={min_t * 1e6:.2f} us, max_t={max_t * 1e6:.2f} us',
+        flush=True)
 
-    kernel_names = (
-        "EpDispatchCopyToStaging",
-        "EpDispatchInterNodeV1KernelLowLatency",
-        "EpDispatchConvertDispatchOutput",
-        "CombineConvertCombineInput",
-        "CombineSyncBarrier",
-        "EpCombineInterNodeV1KernelLowLatency",
-        "CombineAll",
-    )
+    # Separate profiling
     group.barrier()
-    timings = list(bench_kineto(test_func,
-                                kernel_names=kernel_names,
-                                barrier_comm_profiling=True,
-                                suppress_kineto_output=True))
-    dispatch_t = sum(timings[:3])
-    combine_t = sum(timings[3:])
-    print(f'[rank {rank}] Dispatch bandwidth: {num_dispatch_comm_bytes / 1e9 / dispatch_t:.2f} GB/s, '
-          f'avg_t={dispatch_t * 1e6:.2f} us | '
-          f'Combine bandwidth: {num_combine_comm_bytes / 1e9 / combine_t:.2f} GB/s, '
-          f'avg_t={combine_t * 1e6:.2f} us',
-          flush=True)
-    return hash_value
+
+    kernel_dispatch = ["EpDispatchCopyToStaging", "EpDispatchInterNodeV1KernelLowLatency", "EpDispatchConvertDispatchOutput"]
+    kernel_combine =  ["CombineConvertCombineInput", "CombineSyncBarrier", "EpCombineInterNodeV1KernelLowLatency", "CombineAll"]
+
+    kernel_names = kernel_dispatch + kernel_combine
+
+
+    timings = list(
+        bench_kineto(
+            partial(test_func, zero_copy=False, use_fp8=False, return_recv_hook=False),
+            kernel_names=tuple(kernel_names),
+            barrier_comm_profiling=True,
+            suppress_kineto_output=True
+        ))
+    dispatch_copy = timings[0]
+    dispatch_rdma_ipc = timings[1]
+    dispatch_covert = timings[2]
+
+    dispatch_total = dispatch_copy + dispatch_rdma_ipc + dispatch_covert
+
+    combine_convert = timings[3]
+    combine_barry = timings[4]
+    combine_rdma_ipc = timings[5]
+    combine_last_reduce = timings[6]
+
+    combine_total = combine_convert + combine_barry + combine_rdma_ipc + combine_last_reduce
+
+    print(
+        f'[rank {rank}] Dispatch bandwidth (total): {num_dispatch_comm_bytes / 1e9 / dispatch_total:.2f} GB/s, '
+        f'avg_t={dispatch_total * 1e6:.2f} us | '
+        f'Combine bandwidth (total): {num_combine_comm_bytes / 1e9 / combine_total:.2f} GB/s, '
+        f'avg_t={combine_total * 1e6:.2f} us',
+        flush=True)
 
 def test_main(num_tokens: int,
               hidden: int,
@@ -235,10 +406,6 @@ def test_main(num_tokens: int,
     # For failure simulation and shrink testing
     mask_status = torch.zeros((num_ranks,), dtype=torch.int, device='cuda')
     expected_masked_ranks = set()
-
-    if enable_ll_layered:
-        return test_main_moriep_layered(num_tokens, hidden, num_experts, num_topk,
-                    rank, num_ranks, group, buffer, x, topk_idx, topk_weights)
 
     # Check dispatch correctness
     do_check = True
@@ -457,6 +624,46 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                             enable_combine_overlap=enable_combine_overlap,
                             )
     print("deep_ep 初始化完成")
+
+    if (deep_ep.Buffer.is_ll_layered_enabled(num_ranks)):
+        quant_type = args.quant_type
+        group_size = hidden if args.group_size == 0 else args.group_size
+
+        # 根据不同的量化格式类型映射 C++ 后端配置
+        if quant_type == 0:
+            torch_type = torch.bfloat16
+            token_size = 2
+            scale_dim = 0
+            scale_type_size = 0
+        elif quant_type == 1:
+            torch_type = torch.int8
+            token_size = 1
+            scale_dim = hidden // group_size
+            scale_type_size = 4
+        elif quant_type == 2:
+            torch_type = torch.float8_e4m3fn
+            token_size = 1
+            scale_dim = hidden // group_size
+            scale_type_size = 4
+        elif quant_type == 4:
+            torch_type = torch.float8_e5m2
+            token_size = 1
+            scale_dim = hidden // group_size
+            scale_type_size = 4
+        else:
+            raise ValueError(f"Unknown quant type: {quant_type}")
+
+        if rank == 0:
+            print(f"[Rank {rank}] OP 实例化完成，量化模式配置为: {quant_type}", flush=True)
+
+        test_main_moriep_layered(num_tokens, hidden, num_experts, num_topk, rank, num_ranks, group, buffer, quant_type, group_size, seed=1)
+
+        # Destroy the buffer runtime and communication group
+        buffer.destroy()
+        dist.barrier()
+        dist.destroy_process_group()
+        return
+
     test_main(num_tokens,
               hidden,
               num_experts,
@@ -518,6 +725,8 @@ if __name__ == '__main__':
     parser.add_argument("--shrink-test", action='store_true', help='Whether to simulate failure and test shrink mode')
     parser.add_argument('--use-logfmt', action='store_true', help='Whether to test LogFMT combine')
     parser.add_argument("--enable-combine-overlap", action='store_true', help='Enable GEMM-compute/communication overlap in the combine phase')
+    parser.add_argument('--quant-type', type=int, default=0, choices=[0, 1, 2, 4], help="'0 -> bf16', '1->int8', '2->fp8_e4m3', '3->fp8_e8m0', '4->fp8_e5m2'")
+    parser.add_argument('--group-size', type=int, default=0, help='Group size for quantization. Set to 0 to auto-match hidden_dim (Per-Token layout)')
 
     args = parser.parse_args()
 
