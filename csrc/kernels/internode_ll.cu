@@ -1588,6 +1588,27 @@ LOW_LATENCY_DISPATCH_RECV:
             st_na_release(reinterpret_cast<int *>(rdma_node_recv_flag + warp_id), 0); // Reuse next time
         }
     }
+    if (sm_id == 1) {
+        if (thread_id == 0) {
+            *recv_token_unique_counter = 0;
+        }
+        unsigned int* recv_weights_expert_mask = reinterpret_cast<unsigned int*>(packed_recv_src_info + num_local_experts * num_ranks * num_max_dispatch_tokens_per_rank);
+        for (int i = thread_id; i < num_ranks * num_max_dispatch_tokens_per_rank; i += num_threads) {
+            recv_weights_expert_mask[i] = 0;
+        }
+    }
+    if (sm_id == 2) {
+        for (int i = thread_id; i < num_ranks * num_max_dispatch_tokens_per_rank; i += num_threads) {
+            recv_token_unique_map[i] = -1;
+        }
+    }
+    // then no need to call grid_barrier(global_atomic_counter, num_sms * 2 + grouped_sms);
+    // if (sm_id == 3) {
+    //     for (int i = thread_id; i < num_local_experts; i += num_threads) {
+    //         packed_recv_count[i] = 0;
+    //     }
+    // }
+    __threadfence_system();
     // grid barrier, Waiting for all SMs to finish wait for other nodes to receive the token and top-k index from the same rank in in other nodes
     grid_barrier(global_atomic_counter, num_sms * 2);
 
@@ -2089,6 +2110,12 @@ combine_ll_layered_opt(void* combined_x,
         }
     }
 
+    if (sm_id == 8) {
+        for (int i = thread_id; i < nodes_nums; i += num_threads) {
+            atomic_counter_per_node[i] = 0;
+        }
+    }
+    __threadfence_system();
     grid_barrier(global_atomic_counter, 2 * num_sms);
 
     if (sm_id < num_local_blocks) {

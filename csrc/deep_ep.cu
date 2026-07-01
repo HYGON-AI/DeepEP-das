@@ -1615,7 +1615,7 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
     if (enable_ll_layered_opt && num_tokens >= ll_layered_opt_token_nums_threshold) {
         recv_src_info_line_nums += 1; // use to record expert_mask
     }
-    auto packed_recv_src_info = torch::zeros(
+    auto packed_recv_src_info = torch::empty(
         {recv_src_info_line_nums, num_ranks * num_max_dispatch_tokens_per_rank},
         torch::dtype(dtype).device(torch::kCUDA)
     );
@@ -1658,13 +1658,13 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
         packed_recv_x_scales_ptr = packed_recv_x_scales->data_ptr();
     }
     if (enable_ll_layered_opt && num_tokens >= ll_layered_opt_token_nums_threshold) {
-        packed_recv_weights_info = torch::zeros({recv_src_info_line_nums, num_ranks * num_max_dispatch_tokens_per_rank}, torch::dtype(torch::kFloat).device(torch::kCUDA)); // The last line is used to record the meaningful location of local experts.
+        packed_recv_weights_info = torch::empty({recv_src_info_line_nums, num_ranks * num_max_dispatch_tokens_per_rank}, torch::dtype(torch::kFloat).device(torch::kCUDA)); // The last line is used to record the meaningful location of local experts.
         packed_recv_weights_info_ptr = packed_recv_weights_info->data_ptr<float>();
-        recv_token_unique_map = torch::full({num_ranks * num_max_dispatch_tokens_per_rank}, -1, torch::dtype(torch::kInt32).device(torch::kCUDA));
+        recv_token_unique_map = torch::empty({num_ranks * num_max_dispatch_tokens_per_rank}, torch::dtype(torch::kInt32).device(torch::kCUDA));
         recv_token_unique_map_ptr = recv_token_unique_map->data_ptr<int>();
-        recv_token_unique_counter = torch::zeros({1}, torch::dtype(torch::kInt32).device(torch::kCUDA)); // only one
+        recv_token_unique_counter = torch::empty({1}, torch::dtype(torch::kInt32).device(torch::kCUDA)); // only one
         recv_token_unique_counter_ptr = recv_token_unique_counter->data_ptr<int>();
-        recv_token_meta = torch::zeros({num_ranks * num_max_dispatch_tokens_per_rank}, torch::dtype(torch::kInt64).device(torch::kCUDA));
+        recv_token_meta = torch::empty({num_ranks * num_max_dispatch_tokens_per_rank}, torch::dtype(torch::kInt64).device(torch::kCUDA));
         recv_token_meta_ptr = recv_token_meta->data_ptr<int64_t>();
 
         // Kernel launch
@@ -1897,7 +1897,7 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
     // Kernel launch
     auto next_clean_meta = next_buffer.clean_meta();
     if (enable_ll_layered_opt && num_combined_tokens >= ll_layered_opt_token_nums_threshold) {
-        atomic_counter_per_node = torch::zeros({num_ranks}, torch::dtype(torch::kInt32).device(torch::kCUDA));
+        atomic_counter_per_node = torch::empty({num_ranks}, torch::dtype(torch::kInt32).device(torch::kCUDA));
         atomic_counter_per_node_ptr = atomic_counter_per_node->data_ptr<int>();
 
         auto launcher = [=](int phases) {
