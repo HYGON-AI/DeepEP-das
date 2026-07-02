@@ -1897,7 +1897,7 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
     // Kernel launch
     auto next_clean_meta = next_buffer.clean_meta();
     if (enable_ll_layered_opt && num_combined_tokens >= ll_layered_opt_token_nums_threshold) {
-        atomic_counter_per_node = torch::empty({num_ranks}, torch::dtype(torch::kInt32).device(torch::kCUDA));
+        atomic_counter_per_node = torch::empty({num_ranks / 8}, torch::dtype(torch::kInt32).device(torch::kCUDA));
         atomic_counter_per_node_ptr = atomic_counter_per_node->data_ptr<int>();
 
         auto launcher = [=](int phases) {
