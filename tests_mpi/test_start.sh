@@ -10,9 +10,6 @@ num_topk=""
 
 for para in "${@:3}"; do
     case "$para" in
-        --launch_with_binding=*)
-            launch_with_binding=${para#*=}
-            ;;
         --testmode=*)
             testmode=${para#*=}
             ;;
@@ -129,13 +126,9 @@ if [ "$RANK" -eq 0 ]; then
 fi
 
 if [[ "${DEEPEP_TEST_VERBOSE:-0}" != "0" ]]; then
-    echo "launch_with_binding=${launch_with_binding}, APP=${APP}"
+    echo "APP=${APP}"
 elif [ "$RANK" -eq 0 ]; then
     echo "Launching ${testmode:-internode} test on ${WORLD_SIZE} ranks"
 fi
 
-if [[ -n "${launch_with_binding}" ]]; then
-    exec "${launch_with_binding}" "${LOCAL_RANK}" ${APP}
-else
-    exec ${APP}
-fi
+exec ${APP}
