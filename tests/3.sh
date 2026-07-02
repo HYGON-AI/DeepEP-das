@@ -7,8 +7,7 @@ export ROCSHMEM_GDA_NUM_QPS_DEFAULT_CTX=288
 export ROCSHMEM_MAX_NUM_CONTEXTS=60
 export ROCSHMEM_ALLOWED_IBV_DEVICES=shca_0,shca_1,shca_2,shca_3
 export ROCSHMEM_HEAP_SIZE=3737418240
-export ROCSHMEM_TOPO_FILE_FORCE=./topo1.config
-#export ROCSHMEM_TOPO_FILE_FORCE=./topo2.config
+export ROCSHMEM_TOPO_FILE_FORCE=topo.config
 
 # NMZ使用
 # export ROCSHMEM_DISABLE_HDP_FLUSH=1
@@ -20,19 +19,17 @@ export PYTHONPATH=$(pwd)/../
 
 # test
 # 单测高吞吐
-#torchrun --nproc-per-node=1 --nnodes=2 --node-rank=0 --master-addr="127.0.0.1" --master-port=1234 ./test_internode.py
+#torchrun --nproc-per-node=1 --nnodes=2 --node-rank=$1 --master-addr="127.0.0.1" --master-port=1234 ./test_internode.py
 
-# 单测低延迟正常kernel
-#export ROCSHMEM_TOPO_FILE_FORCE=./topo2.config
-#torchrun --nproc-per-node=1 --nnodes=2 --node-rank=0 --master-addr="127.0.0.1" --master-port=1234 ./test_low_latency.py # --pressure-test
+# 单测低延迟正常kernel, 需要设置shca_0，shca_3 2张网卡
+#torchrun --nproc-per-node=1 --nnodes=2 --node-rank=$1 --master-addr="127.0.0.1" --master-port=1234 ./test_low_latency.py # --pressure-test
 
 # 单测低延迟分层kernel
-#export ROCSHMEM_TOPO_FILE_FORCE=./topo1.config
 #export DEEPEP_ENABLE_LL_LAYERED_OPT=1
-#torchrun --nproc-per-node=1 --nnodes=2 --node-rank=0 --master-addr="127.0.0.1" --master-port=1234 ./test_low_latency.py # --pressure-test
+#torchrun --nproc-per-node=1 --nnodes=2 --node-rank=$1 --master-addr="127.0.0.1" --master-port=1234 ./test_low_latency.py # --pressure-test
 
-# 单测低延迟mori-ep 分层kernel
+# 单测低延迟 mori-ep 分层kernel
 unset DEEPEP_ENABLE_LL_LAYERED_OPT
 export DEEPEP_ENABLE_MORI_EP_LL_LAYERED=1
-torchrun --nproc-per-node=1 --nnodes=2 --node-rank=0 --master-addr="127.0.0.1" --master-port=1234 ./test_low_latency.py --quant-type 0
-torchrun --nproc-per-node=1 --nnodes=2 --node-rank=0 --master-addr="127.0.0.1" --master-port=1234 ./test_low_latency.py --quant-type 1
+torchrun --nproc-per-node=1 --nnodes=2 --node-rank=$1 --master-addr="127.0.0.1" --master-port=1234 ./test_low_latency.py --quant-type 0 # bf16
+torchrun --nproc-per-node=1 --nnodes=2 --node-rank=$1 --master-addr="127.0.0.1" --master-port=1234 ./test_low_latency.py --quant-type 1 # int8

@@ -1,0 +1,63 @@
+# DeepEP 测试说明
+
+测试脚本都在 tests/ 目录下，分「节点内（单机）」和「节点间（多机）」两类。
+
+## 一、节点内测试（单机）
+
+直接用 python 跑，不需要多机：
+
+```bash
+# 高吞吐
+python test_intranode.py
+
+# 低延迟
+ROCSHMEM_HEAP_SIZE=3737418240 python test_low_latency.py
+```
+
+## 二、节点间测试（多机）
+
+机间测试需要先修改 topo 环境变量和主节点ip。
+用 run_test.sh 在两台机器上分别启动，用 lowl / norm 选择模式：
+
+```bash
+# 机器 A（rank 0）跑低延迟
+bash run_test.sh 0 lowl
+
+# 机器 B（rank 1）跑低延迟
+bash run_test.sh 1 lowl
+```
+
+想跑高吞吐，把 lowl 换成 norm 即可：
+
+```bash
+bash run_test.sh 0 norm   # 机器 A
+bash run_test.sh 1 norm   # 机器 B
+```
+
+### run_test.sh 参数说明
+
+```bash
+bash run_test.sh <node-rank> <lowl|norm>
+```
+
+- `node-rank`：节点编号，0 或 1
+- `lowl`：低延迟（test_low_latency.py）
+- `norm`：高吞吐（test_internode.py）
+
+如需指定节点数（默认 2），可传三个参数：
+
+```bash
+bash run_test.sh <nnodes> <node-rank> <lowl|norm>
+```
+
+如测试4机：
+```bash
+bash run_test.sh 4 0 <lowl|norm>    # 机器 A
+bash run_test.sh 4 1 <lowl|norm>    # 机器 B
+bash run_test.sh 4 2 <lowl|norm>    # 机器 C
+bash run_test.sh 4 3 <lowl|norm>    # 机器 D
+```
+
+### 低延迟压测
+
+低延迟模式可加 `--pressure-test` 参数压测（在 test_low_latency.py 里）。
