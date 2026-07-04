@@ -110,6 +110,8 @@ private:
     volatile int *moe_recv_rdma_counter        = nullptr;
     int          *moe_recv_rdma_counter_mapped = nullptr;
 
+    volatile uint32_t* curr_xdp_reg = nullptr;
+
 public:
     Buffer(int rank, int num_ranks, int64_t num_nvl_bytes, int64_t num_rdma_bytes,
            bool low_latency_mode, bool explicitly_destroy, bool enable_shrink, 
@@ -210,7 +212,7 @@ public:
     void clean_low_latency_buffer(int num_max_dispatch_tokens_per_rank, int hidden,
                                   int num_experts, int quant_group_size=0);
 
-    std::tuple<torch::Tensor, std::optional<torch::Tensor>, torch::Tensor, torch::Tensor, std::optional<torch::Tensor>, std::optional<torch::Tensor>, std::optional<torch::Tensor>, torch::Tensor, std::optional<EventHandle>, std::optional<std::function<void()>>>
+    std::tuple<torch::Tensor, std::optional<torch::Tensor>, torch::Tensor, torch::Tensor, std::optional<torch::Tensor>, std::optional<torch::Tensor>, std::optional<torch::Tensor>, std::optional<torch::Tensor>, std::optional<torch::Tensor>, torch::Tensor, std::optional<EventHandle>, std::optional<std::function<void()>>>
     low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_idx, const torch::Tensor& topk_weights,
                          int num_max_dispatch_tokens_per_rank, int num_experts,
                          int quant_type, int quant_group_size, bool fp8_round_scale,
@@ -218,7 +220,9 @@ public:
 
     std::tuple<torch::Tensor, std::optional<EventHandle>, std::optional<std::function<void()>>>
     low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_idx, const torch::Tensor& topk_weights,
-                        const torch::Tensor& src_info, const std::optional<torch::Tensor>& weight_info, const std::optional<torch::Tensor>& token_unique_counter, const std::optional<torch::Tensor>& token_meta, const torch::Tensor& layout_range,
+                        const torch::Tensor& src_info, const std::optional<torch::Tensor>& weight_info, const std::optional<torch::Tensor>& token_unique_counter, const std::optional<torch::Tensor>& token_meta,
+                        const std::optional<torch::Tensor>& other_node_topk_idx, const std::optional<torch::Tensor>& node_tokens,
+                        const torch::Tensor& layout_range,
                         const std::optional<torch::Tensor>& packed_recv_count,
                         const std::optional<torch::Tensor>& comp_signal,
                         int block_m, int threshold, int num_sms,

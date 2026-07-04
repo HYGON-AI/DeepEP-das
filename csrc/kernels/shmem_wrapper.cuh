@@ -123,6 +123,11 @@ __device__ inline uint64_t shmem_get_p2p_ptr(void *dest, int rank, int dst_rank)
     return rocshmem::rocshmem_get_p2p_ptr(dest, rank, dst_rank);
 }
 
+__device__ inline void shmem_int_get(
+    int *dest, const int *source, size_t nelems, int pe) {
+    rocshmem::rocshmem_int_get(dest, source, nelems, pe);
+}
+
 #if !defined(ROCM_DISABLE_MULTIQP)
 __device__ inline void shmem_qp_quiet(int idx_qp) {
     rocshmem::rocshmem_quiet_dp(idx_qp);

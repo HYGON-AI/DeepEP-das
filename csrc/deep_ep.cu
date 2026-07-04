@@ -137,6 +137,8 @@ Buffer::Buffer(int rank, int num_ranks, int64_t num_nvl_bytes, int64_t num_rdma_
                                     const_cast<int *>(moe_recv_rdma_counter), 0));
         *moe_recv_rdma_counter = -1;
     }
+
+    CUDA_CHECK(hipDeviceGetAttribute((int*)&curr_xdp_reg, hipDeviceAttributeXdpMemFlushCntl, device_id));
 }
 
 Buffer::~Buffer() noexcept(false) {
@@ -1457,7 +1459,7 @@ void Buffer::clean_low_latency_buffer(int num_max_dispatch_tokens_per_rank, int 
                                            at::hip::getCurrentHIPStreamMasqueradingAsCUDA());
 }
 
-std::tuple<torch::Tensor, std::optional<torch::Tensor>, torch::Tensor, torch::Tensor, std::optional<torch::Tensor>, std::optional<torch::Tensor>, std::optional<torch::Tensor>, torch::Tensor, std::optional<EventHandle>, std::optional<std::function<void()>>>
+std::tuple<torch::Tensor, std::optional<torch::Tensor>, torch::Tensor, torch::Tensor, std::optional<torch::Tensor>, std::optional<torch::Tensor>, std::optional<torch::Tensor>, std::optional<torch::Tensor>, std::optional<torch::Tensor>, torch::Tensor, std::optional<EventHandle>, std::optional<std::function<void()>>>
 Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_idx, const torch::Tensor& topk_weights,
                              int num_max_dispatch_tokens_per_rank, int num_experts,
                              int quant_type, int quant_group_size, bool fp8_round_scale,
@@ -1628,6 +1630,10 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
     int* recv_token_unique_map_ptr = nullptr;
     int* recv_token_unique_counter_ptr = nullptr;
     int64_t* recv_token_meta_ptr = nullptr;
+    auto combine_other_node_topk_idx = std::optional<torch::Tensor>();
+    int64_t* combine_other_node_topk_idx_ptr = nullptr;
+    auto node_tokens = std::optional<torch::Tensor>(); // only one
+    int* node_tokens_ptr = nullptr;
 
     // Allocate column-majored scales
     auto packed_recv_x_scales = std::optional<torch::Tensor>();
@@ -1666,9 +1672,14 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
         recv_token_unique_counter_ptr = recv_token_unique_counter->data_ptr<int>();
         recv_token_meta = torch::empty({num_ranks * num_max_dispatch_tokens_per_rank}, torch::dtype(torch::kInt64).device(torch::kCUDA));
         recv_token_meta_ptr = recv_token_meta->data_ptr<int64_t>();
+        combine_other_node_topk_idx = torch::empty({(num_rdma_ranks - 1) * num_max_dispatch_tokens_per_rank * num_topk}, torch::dtype(torch::kInt64).device(torch::kCUDA));
+        combine_other_node_topk_idx_ptr = combine_other_node_topk_idx->data_ptr<int64_t>();
+        node_tokens = torch::empty({num_rdma_ranks}, torch::dtype(torch::kInt32).device(torch::kCUDA));
+        node_tokens_ptr = node_tokens->data_ptr<int>();
 
         // Kernel launch
         auto next_clean_meta = next_buffer.clean_meta();
+        auto next_clean_node_meta = next_buffer.clean_node_meta();
         auto launcher = [=](int phases) {
             internode_ll::dispatch_ll_layered_opt(packed_recv_x.data_ptr(), packed_recv_x_scales_ptr,
                                 packed_recv_src_info.data_ptr<int64_t>(), packed_recv_weights_info_ptr, packed_recv_layout_range.data_ptr<int64_t>(),
@@ -1679,10 +1690,10 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
                                 recv_token_meta_ptr,        // [num_ranks * num_max_dispatch_tokens_per_rank]
                                 buffer.dispatch_rdma_recv_data_buffer, buffer.dispatch_rdma_recv_count_buffer, buffer.dispatch_rdma_node_recv_flag_buffer,
                                 buffer.dispatch_rdma_send_buffer,
-                                x.data_ptr(), topk_idx.data_ptr<int64_t>(), topk_weights.data_ptr<float>(), next_buffer.combine_other_node_topk_idx,
-                                next_clean_meta.first, next_clean_meta.second,
+                                x.data_ptr(), topk_idx.data_ptr<int64_t>(), topk_weights.data_ptr<float>(), combine_other_node_topk_idx_ptr, node_tokens_ptr,
+                                next_clean_meta.first, next_clean_meta.second, next_clean_node_meta.first, next_clean_node_meta.second,
                                 num_tokens, hidden, num_max_dispatch_tokens_per_rank,
-                                num_topk, num_experts, rank, num_ranks,
+                                num_topk, num_experts, rank, num_ranks, curr_xdp_reg,
                                 quant_type, quant_group_size, fp8_round_scale,
                                 workspace, num_device_sms, launch_stream, phases);
         };
@@ -1704,7 +1715,7 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
             recv_hook = [=]() { launcher(LOW_LATENCY_RECV_PHASE); };
 
         // Return values
-        return {packed_recv_x, packed_recv_x_scales, packed_recv_count, packed_recv_src_info, packed_recv_weights_info, recv_token_unique_counter, recv_token_meta, packed_recv_layout_range, event, recv_hook};
+        return {packed_recv_x, packed_recv_x_scales, packed_recv_count, packed_recv_src_info, packed_recv_weights_info, recv_token_unique_counter, recv_token_meta, combine_other_node_topk_idx, node_tokens, packed_recv_layout_range, event, recv_hook};
     } else {
         // Kernel launch
         auto next_clean_meta = next_buffer.clean_meta();
@@ -1741,14 +1752,16 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
             recv_hook = [=]() { launcher(LOW_LATENCY_RECV_PHASE); };
 
         // Return values
-        return {packed_recv_x, packed_recv_x_scales, packed_recv_count, packed_recv_src_info, packed_recv_weights_info, recv_token_unique_counter, recv_token_meta, packed_recv_layout_range, event, recv_hook};
+        return {packed_recv_x, packed_recv_x_scales, packed_recv_count, packed_recv_src_info, packed_recv_weights_info, recv_token_unique_counter, recv_token_meta, combine_other_node_topk_idx, node_tokens, packed_recv_layout_range, event, recv_hook};
     }
 
 }
 
 std::tuple<torch::Tensor, std::optional<EventHandle>, std::optional<std::function<void()>>>
 Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_idx, const torch::Tensor& topk_weights,
-                            const torch::Tensor& src_info, const std::optional<torch::Tensor>& weight_info, const std::optional<torch::Tensor>& token_unique_counter, const std::optional<torch::Tensor>& token_meta, const torch::Tensor& layout_range,
+                            const torch::Tensor& src_info, const std::optional<torch::Tensor>& weight_info, const std::optional<torch::Tensor>& token_unique_counter, const std::optional<torch::Tensor>& token_meta,
+                             const std::optional<torch::Tensor>& other_node_topk_idx, const std::optional<torch::Tensor>& node_tokens,
+                             const torch::Tensor& layout_range,
                             const std::optional<torch::Tensor>& packed_recv_count,
                             const std::optional<torch::Tensor>& comp_signal,
                             int block_m, int threshold, int num_sms,
@@ -1769,6 +1782,8 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
     EP_HOST_ASSERT((!(enable_ll_layered_opt && num_combined_tokens >= ll_layered_opt_token_nums_threshold) || weight_info.has_value()) && "enable_ll_layered_opt mode requires weight_info");
     EP_HOST_ASSERT((!(enable_ll_layered_opt && num_combined_tokens >= ll_layered_opt_token_nums_threshold) || token_unique_counter.has_value()) && "enable_ll_layered_opt mode requires token_unique_counter");
     EP_HOST_ASSERT((!(enable_ll_layered_opt && num_combined_tokens >= ll_layered_opt_token_nums_threshold) || token_meta.has_value()) && "enable_ll_layered_opt mode requires token_meta");
+    EP_HOST_ASSERT((!(enable_ll_layered_opt && num_combined_tokens >= ll_layered_opt_token_nums_threshold) || other_node_topk_idx.has_value()) && "enable_ll_layered_opt mode requires other_node_topk_idx");
+    EP_HOST_ASSERT((!(enable_ll_layered_opt && num_combined_tokens >= ll_layered_opt_token_nums_threshold) || node_tokens.has_value()) && "enable_ll_layered_opt mode requires node_tokens");
     EP_HOST_ASSERT((!enable_ll_layered || !return_recv_hook) && "MoriEP layered combine does not support return_recv_hook=True");
     EP_HOST_ASSERT((!enable_ll_layered || !zero_copy) && "MoriEP layered combine does not support zero_copy=True");
     if (comp_signal.has_value()) {
@@ -1896,20 +1911,21 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
 
     // Kernel launch
     auto next_clean_meta = next_buffer.clean_meta();
+    auto next_clean_node_meta = next_buffer.clean_node_meta();
     if (enable_ll_layered_opt && num_combined_tokens >= ll_layered_opt_token_nums_threshold) {
-        atomic_counter_per_node = torch::empty({num_ranks / 8}, torch::dtype(torch::kInt32).device(torch::kCUDA));
+        atomic_counter_per_node = torch::empty({num_rdma_ranks}, torch::dtype(torch::kInt32).device(torch::kCUDA));
         atomic_counter_per_node_ptr = atomic_counter_per_node->data_ptr<int>();
 
         auto launcher = [=](int phases) {
             internode_ll::combine_ll_layered_opt(combined_x.data_ptr(),
                                   buffer.combine_rdma_recv_data_buffer, buffer.combine_rdma_recv_flag_buffer, buffer.combine_rdma_node_recv_flag_buffer,
                                   buffer.combine_rdma_send_buffer,
-                                  x.data_ptr(), topk_idx.data_ptr<int64_t>(), topk_weights.data_ptr<float>(), buffer.combine_other_node_topk_idx,
+                                  x.data_ptr(), topk_idx.data_ptr<int64_t>(), topk_weights.data_ptr<float>(), other_node_topk_idx->data_ptr<int64_t>(), node_tokens->data_ptr<int>(),
                                   src_info.data_ptr<int64_t>(), weight_info->data_ptr<float>(), token_unique_counter->data_ptr<int>(), token_meta->data_ptr<int64_t>(), layout_range.data_ptr<int64_t>(),
                                   global_atomic_counter.data_ptr<int>(), atomic_counter_per_node_ptr,
-                                  next_clean_meta.first, next_clean_meta.second,
+                                  next_clean_meta.first, next_clean_meta.second, next_clean_node_meta.first, next_clean_node_meta.second,
                                   num_combined_tokens, hidden, num_max_dispatch_tokens_per_rank,
-                                  num_topk, num_experts, rank, num_ranks,
+                                  num_topk, num_experts, rank, num_ranks, curr_xdp_reg,
                                   workspace, num_device_sms, num_sms, launch_stream,
                                   phases);
         };

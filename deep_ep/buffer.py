@@ -24,7 +24,7 @@ def _get_env_bool(name: str, default: bool = False) -> bool:
         return False
     raise ValueError(f"Invalid boolean value for {name}: {value!r}")
 
-def _get_env_int(name: str, default: int = 32) -> int:
+def _get_env_int(name: str, default: int = 0) -> int:
     value = os.getenv(name)
     if value is None:
         return default
@@ -284,7 +284,7 @@ class Buffer:
         is set to be greater than or equal to that value.
         A value of 0 means all are enabled by default.
         """
-        return _get_env_int("DEEPEP_LL_LAYERED_OPT_TOKEN_NUMS_THRESHOLD", 32)
+        return _get_env_int("DEEPEP_LL_LAYERED_OPT_TOKEN_NUMS_THRESHOLD", 0)
 
     @staticmethod
     def set_num_sms(new_num_sms: int) -> None:
@@ -1025,12 +1025,12 @@ class Buffer:
             else:
                 runtime_x = x
 
-        packed_recv_x, packed_recv_x_scales, packed_recv_count, packed_recv_src_info, packed_recv_weights_info, recv_token_unique_counter, recv_token_meta, packed_recv_layout_range, event, hook = \
+        packed_recv_x, packed_recv_x_scales, packed_recv_count, packed_recv_src_info, packed_recv_weights_info, recv_token_unique_counter, recv_token_meta, recv_combine_other_node_topk_idx, recv_node_tokens, packed_recv_layout_range, event, hook = \
             self.runtime.low_latency_dispatch(runtime_x, topk_idx, topk_weight,
                                               num_max_dispatch_tokens_per_rank, num_experts,
                                               quant_type, quant_group_size, fp8_round_scale,
                                               async_finish, return_recv_hook, runtime_x_scales)
-        handle = (packed_recv_src_info, packed_recv_weights_info, recv_token_unique_counter, recv_token_meta, packed_recv_layout_range, num_max_dispatch_tokens_per_rank, x.size(1), num_experts)
+        handle = (packed_recv_src_info, packed_recv_weights_info, recv_token_unique_counter, recv_token_meta, recv_combine_other_node_topk_idx, recv_node_tokens, packed_recv_layout_range, num_max_dispatch_tokens_per_rank, x.size(1), num_experts)
         tensors_to_record = (runtime_x, runtime_x_scales, topk_idx, topk_weight,
                              packed_recv_x, packed_recv_x_scales, packed_recv_count,
                              packed_recv_src_info, packed_recv_layout_range)
@@ -1081,8 +1081,8 @@ class Buffer:
             event: the event after executing the kernel (valid only if `async_finish` is set).
             hook: the receiving hook function (valid only if `return_recv_hook` is set).
         """
-        src_info, weight_info, recv_token_unique_counter, recv_token_meta, layout_range, num_max_dispatch_tokens_per_rank, hidden, num_experts = handle
-        combined_x, event, hook = self.runtime.low_latency_combine(x, topk_idx, topk_weights, src_info,  weight_info, recv_token_unique_counter, recv_token_meta, layout_range,
+        src_info, weight_info, recv_token_unique_counter, recv_token_meta, recv_combine_other_node_topk_idx, recv_node_tokens, layout_range, num_max_dispatch_tokens_per_rank, hidden, num_experts = handle
+        combined_x, event, hook = self.runtime.low_latency_combine(x, topk_idx, topk_weights, src_info,  weight_info, recv_token_unique_counter, recv_token_meta, recv_combine_other_node_topk_idx, recv_node_tokens, layout_range,
                                                                    packed_recv_count, comp_signal, block_m, threshold, num_sms,
                                                                    combine_wait_recv_cost_stats, 
                                                                    num_max_dispatch_tokens_per_rank, num_experts,
@@ -1102,5 +1102,5 @@ class Buffer:
                 `[num_local_experts, num_ranks * num_max_dispatch_tokens_per_rank, hidden]`, you should fill this buffer
                 by yourself.
         """
-        src_info,  weight_info, recv_token_unique_counter, recv_token_meta, layout_range, num_max_dispatch_tokens_per_rank, hidden, num_experts = handle
+        src_info,  weight_info, recv_token_unique_counter, recv_token_meta, recv_combine_other_node_topk_idx, recv_node_tokens, layout_range, num_max_dispatch_tokens_per_rank, hidden, num_experts = handle
         return self.runtime.get_next_low_latency_combine_buffer(num_max_dispatch_tokens_per_rank, hidden, num_experts)

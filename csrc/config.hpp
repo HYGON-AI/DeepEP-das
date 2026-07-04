@@ -108,6 +108,7 @@ struct Config {
 
 struct LowLatencyBuffer {
     int num_clean_int = 0;
+    int num_clean_node_int = 0;
 
     void* dispatch_rdma_send_buffer = nullptr;
     void* dispatch_rdma_recv_data_buffer = nullptr;
@@ -121,13 +122,17 @@ struct LowLatencyBuffer {
 
     int64_t* dispatch_rdma_node_recv_flag_buffer = nullptr;
     int64_t* combine_rdma_node_recv_flag_buffer = nullptr;
-    int64_t* combine_other_node_topk_idx = nullptr;
 
     size_t num_bytes_per_combine_msg = 0;
 
     std::pair<int64_t*, int> clean_meta() {
         EP_HOST_ASSERT(dispatch_rdma_recv_count_buffer == combine_rdma_recv_flag_buffer);
         return {dispatch_rdma_recv_count_buffer, num_clean_int};
+    }
+
+    std::pair<int64_t*, int> clean_node_meta() {
+        EP_HOST_ASSERT(dispatch_rdma_node_recv_flag_buffer == combine_rdma_node_recv_flag_buffer);
+        return {dispatch_rdma_node_recv_flag_buffer, num_clean_node_int};
     }
 };
 
@@ -206,18 +211,14 @@ struct LowLatencyLayout {
         size_t signaling_buffer_bytes_aligned = ALIGN<size_t>(signaling_buffer_bytes, 128);
         total_bytes += signaling_buffer_bytes_aligned * 2;
 
-
-        size_t combine_other_node_topk_idx_bytes = 0;
         size_t signaling_node_buffer_bytes_aligned = 0;
 
         if (enable_ll_layered_opt) {
-            size_t dispatch_node_recv_flag_buffer_bytes = num_nodes * sizeof(int64_t);
-            size_t combine_node_recv_flag_buffer_bytes = num_nodes * sizeof(int64_t);
+            size_t dispatch_node_recv_flag_buffer_bytes = num_nodes * sizeof(int64_t) + sizeof(int);
+            size_t combine_node_recv_flag_buffer_bytes = num_nodes * sizeof(int64_t) + sizeof(int);
             size_t signaling_node_buffer_bytes = std::max(dispatch_node_recv_flag_buffer_bytes, combine_node_recv_flag_buffer_bytes);
             signaling_node_buffer_bytes_aligned = ALIGN<size_t>(signaling_node_buffer_bytes, 128);
-            combine_other_node_topk_idx_bytes = (num_nodes - 1) * num_max_dispatch_tokens_per_rank * num_topk * sizeof(int64_t);
             total_bytes += signaling_node_buffer_bytes_aligned * 2;
-            total_bytes += combine_other_node_topk_idx_bytes * 2;
         }
 
         // Assign pointers
@@ -226,6 +227,7 @@ struct LowLatencyLayout {
         for (int i = 0; i < 2; ++i) {
             buffers[i] = {
                 static_cast<int>(signaling_buffer_bytes / sizeof(int64_t)),
+                num_nodes,
                 // dispatch：send_buffer + recv_buffer + recv_count
                 advance(rdma_buffer, signaling_buffer_bytes_aligned * 2 + send_buffer_bytes * i),
                 advance(rdma_buffer, signaling_buffer_bytes_aligned * 2 + send_buffer_bytes * 2 + recv_buffer_bytes * i),
@@ -239,7 +241,6 @@ struct LowLatencyLayout {
                 //
                 advance<int64_t*>(rdma_buffer, signaling_buffer_bytes_aligned * 2 + send_buffer_bytes * 2 + recv_buffer_bytes * 2 + signaling_node_buffer_bytes_aligned * i),
                 advance<int64_t*>(rdma_buffer, signaling_buffer_bytes_aligned * 2 + send_buffer_bytes * 2 + recv_buffer_bytes * 2 + signaling_node_buffer_bytes_aligned * i),
-                advance<int64_t*>(rdma_buffer, signaling_buffer_bytes_aligned * 2 + send_buffer_bytes * 2 + recv_buffer_bytes * 2 + signaling_node_buffer_bytes_aligned * 2 + combine_other_node_topk_idx_bytes * i),
 
                 num_bytes_per_combine_msg
             };
