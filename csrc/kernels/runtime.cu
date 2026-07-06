@@ -76,7 +76,7 @@ int init(const std::vector<uint8_t> &root_unique_id_val, int rank, int num_ranks
     return shmem_my_pe();
 }
 
-void *alloc(size_t size, size_t alignment) {
+std::pair<void*, void*> alloc(size_t size, size_t alignment) {
     return shmem_align(size, alignment);
 }
 
@@ -84,8 +84,8 @@ void *ptr(const void *dest, int pe) {
     return shmem_ptr(dest, pe);
 }
 
-void free(void *ptr) {
-    shmem_free(ptr);
+void free(void *ptr_xdp, void *ptr_hdp) {
+    shmem_free(ptr_xdp, ptr_hdp);
 }
 
 void barrier() {

@@ -367,11 +367,7 @@ void Buffer::destroy() {
     if (is_available() and num_rdma_bytes > 0) {
         CUDA_CHECK(hipDeviceSynchronize());
         internode::barrier();
-        internode::free(rdma_buffer_ptr);
-        if (enable_shrink) {
-            internode::free(mask_buffer_ptr);
-            internode::free(sync_buffer_ptr);
-        }
+        internode::free(rdma_buffer_ptr, rdma_buffer_ptr_hdp);
         internode::finalize();
     }
 #endif
@@ -436,9 +432,16 @@ void Buffer::sync(const std::vector<int>                                &device_
         internode::barrier();
 
         // Allocate
-        rdma_buffer_ptr = internode::alloc(num_rdma_bytes, NUM_BUFFER_ALIGNMENT_BYTES);
+        std::pair<void*, void*> result = internode::alloc(num_rdma_bytes, NUM_BUFFER_ALIGNMENT_BYTES);
+        rdma_buffer_ptr = result.first;
+        rdma_buffer_ptr_hdp = result.second;
 
         auto hip_check = hipMemset(rdma_buffer_ptr, 0, num_rdma_bytes);
+        if(hip_check != hipSuccess) {
+            printf("Error in hipMemset. Perhaps the value of ROCSHMEM_HEAP_SIZE needs to be greater than num_rdma_bytes(%ld)\n", num_rdma_bytes);
+            CUDA_CHECK(hip_check);
+        }
+        hip_check = hipMemset(rdma_buffer_ptr_hdp, 0, num_rdma_bytes);
         if(hip_check != hipSuccess) {
             printf("Error in hipMemset. Perhaps the value of ROCSHMEM_HEAP_SIZE needs to be greater than num_rdma_bytes(%ld)\n", num_rdma_bytes);
             CUDA_CHECK(hip_check);
@@ -454,16 +457,6 @@ void Buffer::sync(const std::vector<int>                                &device_
                                  sizeof(void*) * NUM_MAX_NVL_PEERS));
             CUDA_CHECK(hipMemcpy(nvl_buffer_ptrs_gpu, nvl_buffer_ptrs,
                                  sizeof(void*) * NUM_MAX_NVL_PEERS, hipMemcpyHostToDevice));
-        }
-
-        // Allocate and clean shrink buffer
-        if (enable_shrink) {
-            int num_mask_buffer_bytes = num_ranks * sizeof(int);
-            int num_sync_buffer_bytes = num_ranks * sizeof(int);
-            mask_buffer_ptr = reinterpret_cast<int*>(internode::alloc(num_mask_buffer_bytes, NUM_BUFFER_ALIGNMENT_BYTES));
-            sync_buffer_ptr = reinterpret_cast<int*>(internode::alloc(num_sync_buffer_bytes, NUM_BUFFER_ALIGNMENT_BYTES));
-            CUDA_CHECK(hipMemset(mask_buffer_ptr, 0, num_mask_buffer_bytes));
-            CUDA_CHECK(hipMemset(sync_buffer_ptr, 0, num_sync_buffer_bytes));
         }
 
         // Barrier
@@ -1458,7 +1451,7 @@ Buffer::internode_combine(
 void Buffer::clean_low_latency_buffer(int num_max_dispatch_tokens_per_rank, int hidden, int num_experts, int quant_group_size) {
     EP_HOST_ASSERT(low_latency_mode);
 
-    auto layout = LowLatencyLayout(rdma_buffer_ptr, num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts, 
+    auto layout = LowLatencyLayout(rdma_buffer_ptr, rdma_buffer_ptr_hdp, num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts,
                                    quant_group_size, enable_ll_layered_opt, ll_layered_opt_token_nums_threshold);
     auto clean_meta_0 = layout.buffers[0].clean_meta();
     auto clean_meta_1 = layout.buffers[1].clean_meta();
@@ -1602,7 +1595,7 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
     }
 
     // Buffer control
-    LowLatencyLayout layout(rdma_buffer_ptr, num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts, quant_group_size, enable_ll_layered_opt, ll_layered_opt_token_nums_threshold, num_topk);
+    LowLatencyLayout layout(rdma_buffer_ptr, rdma_buffer_ptr_hdp, num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts, quant_group_size, enable_ll_layered_opt, ll_layered_opt_token_nums_threshold, num_topk);
     EP_HOST_ASSERT(layout.total_bytes <= num_rdma_bytes);
     auto buffer_idx = low_latency_buffer_idx;
     auto buffer = layout.buffers[buffer_idx];
@@ -1903,7 +1896,7 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
     }
 
     // Buffer control
-    LowLatencyLayout layout(rdma_buffer_ptr, num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts, 0, enable_ll_layered_opt, ll_layered_opt_token_nums_threshold, num_topk);
+    LowLatencyLayout layout(rdma_buffer_ptr, rdma_buffer_ptr_hdp, num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts, 0, enable_ll_layered_opt, ll_layered_opt_token_nums_threshold, num_topk);
     EP_HOST_ASSERT(layout.total_bytes <= num_rdma_bytes);
     auto buffer_idx = low_latency_buffer_idx;
     auto buffer = layout.buffers[buffer_idx];
@@ -2057,7 +2050,7 @@ torch::Tensor Buffer::get_next_low_latency_combine_buffer(int num_max_dispatch_t
                             torch::TensorOptions().dtype(torch::kBFloat16).device(torch::kCUDA));
     }
 
-    LowLatencyLayout layout(rdma_buffer_ptr, num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts);
+    LowLatencyLayout layout(rdma_buffer_ptr, rdma_buffer_ptr_hdp, num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts);
     auto buffer = layout.buffers[low_latency_buffer_idx];
     auto dtype = torch::kBFloat16;
     auto num_msg_elems = static_cast<int>(buffer.num_bytes_per_combine_msg / elementSize(torch::kBFloat16));

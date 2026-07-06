@@ -22,6 +22,7 @@ struct Buffer {
 private:
     // Low-latency mode buffer
     int  low_latency_buffer_idx = 0;
+    int  low_latency_buffer_idx_hdp = 0;
     bool low_latency_mode       = false;
 
     // MoriEP low-latency layered runtime state
@@ -63,6 +64,7 @@ private:
     // DUSHMEM Buffer
     int64_t num_rdma_bytes;
     void   *rdma_buffer_ptr = nullptr;
+    void   *rdma_buffer_ptr_hdp = nullptr;
 
     // Shrink mode buffer
     bool enable_shrink = false;

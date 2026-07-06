@@ -26,11 +26,11 @@ std::vector<uint8_t> get_unique_id();
 int init(const std::vector<uint8_t> &root_unique_id_val, int rank, int num_ranks,
          bool low_latency_mode);
 
-void *alloc(size_t size, size_t alignment);
+std::pair<void*, void*> alloc(size_t size, size_t alignment);
 
 void *ptr(const void *dest, int pe);
 
-void free(void *ptr);
+void free(void *ptr_xdp, void *ptr_hdp);
 
 void barrier();
 
