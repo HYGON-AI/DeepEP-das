@@ -1649,6 +1649,77 @@ dispatch_ll_layered_opt(void* packed_recv_x, void* packed_recv_x_scales,
 LOW_LATENCY_DISPATCH_RECV:
     if ((phases & LOW_LATENCY_RECV_PHASE) == 0)
         return;
+    // After local token quantification, it can be forwarded to the local node first, achieving overlap between P2P and IB transmission.
+    {
+        const int total_warps = num_sms * num_warps;
+        const int global_warp_id = sm_id * num_warps + warp_id;
+        // Process the local node's tokens first.
+        {
+            const auto node = local_node;
+            const auto process_tokens = num_tokens;
+            // work items: process_tokens * num_topk
+            // global_warp_id step; total_warps iterate through all warps.
+            const int total_work = process_tokens * num_topk;
+            const auto rdma_x_topk = topk_idx;
+            const auto rdma_x_topk_weights = topk_weights;
+
+            for (int work_idx = global_warp_id; work_idx < total_work; work_idx += total_warps) {
+                const int token_idx = work_idx / num_topk;
+                const int topk_slot = work_idx % num_topk;
+
+                const auto rdma_x_src_idx = reinterpret_cast<int*>(
+                    reinterpret_cast<uint8_t*>(rdma_x)
+                    + node * max_num_bytes_per_msg_per_rank
+                    + token_idx * num_bytes_per_msg);
+
+                auto dst_expert_idx = static_cast<int>(
+                    __ldg(rdma_x_topk + token_idx * num_topk + topk_slot));
+                auto dst_expert_weights =
+                    __ldg(rdma_x_topk_weights + token_idx * num_topk + topk_slot);
+
+                if (dst_expert_idx >= local_node_expert_begin_idx && dst_expert_idx <= local_node_expert_end_idx) {
+                    int slot_idx = (lane_id == 0) ? atomicAdd(atomic_counter_per_expert + dst_expert_idx, 1) : 0;
+                    slot_idx = shfl_sync(slot_idx, 0);
+    #ifdef DEEPEP_DEVICE_DEBUG
+                    if (slot_idx >= process_tokens && lane_id == 0) {
+                        printf("rank %d topk recv error: node %d token_idx %d topk_slot %d "
+                                "dst_expert_idx %d slot_idx %d process_tokens %d\n",
+                                rank, node, token_idx, topk_slot,
+                                dst_expert_idx, slot_idx, process_tokens);
+                        assert(0);
+                    }
+    #endif
+
+                    const auto dst_rank            = dst_expert_idx / num_local_experts;
+                    const auto dst_expert_local_idx = dst_expert_idx % num_local_experts;
+
+                    const auto src_ptr = reinterpret_cast<uint64_t>(rdma_x_src_idx);
+                    const auto dst_ptr = reinterpret_cast<uint64_t>(rdma_recv_x)
+                        + dst_expert_local_idx * num_ranks * num_max_dispatch_tokens_per_rank * num_bytes_per_msg
+                        + rank * num_max_dispatch_tokens_per_rank * num_bytes_per_msg
+                        + slot_idx * num_bytes_per_msg;
+
+                    const auto dst_p2p_ptr = internode::shmem_get_p2p_ptr((void*)dst_ptr, rank, dst_rank);
+
+                    {
+                        const auto* src_int4_ptr = reinterpret_cast<const int4*>(src_ptr);
+                        const auto* dst_int4_ptr = reinterpret_cast<int4*>(dst_p2p_ptr);
+
+                        UNROLLED_WARP_COPY(1, lane_id, num_int4_per_msg, dst_int4_ptr, src_int4_ptr, ld_nc_global, st_na_global);
+
+                        if (lane_id == 0) {
+                            auto* dst_weights_ptr = reinterpret_cast<float*>(reinterpret_cast<int*>(dst_p2p_ptr) + 1);
+                            *dst_weights_ptr = dst_expert_weights;
+                        }
+                    }
+                    __threadfence_system();
+                    if (lane_id == 0)
+                        atomic_add_release_global(atomic_finish_counter_per_expert + dst_expert_idx, 1);
+                }
+            } // work_idx loop
+        }
+    }
+
     if (sm_id == 0 && warp_id < nodes_nums && local_node != warp_id) {
         if (lane_id == 0) {
             #ifdef DEEPEP_DEVICE_DEBUG
@@ -1735,75 +1806,90 @@ LOW_LATENCY_DISPATCH_RECV:
     __threadfence_system();
     // grid barrier, Waiting for all SMs to finish wait for other nodes to receive the token and top-k index from the same rank in in other nodes
     grid_barrier(global_atomic_counter, num_sms * 2, true, 1, magic, rank, num_tokens, num_max_dispatch_tokens_per_rank, num_experts, num_ranks, num_topk, kHidden);
-
+    // Once the rdma_node_recv_flag is received, cross-node tasks begin to be processed.
+    // TODO: blocks are split when the number of nodes is too large.
+    // For two-node tasks, no splitting is needed.
     {
-        int process_nodes_per_loop = num_warps / num_topk; // 16 / 8 = 2
-        int responsible_node = warp_id / num_topk; // 0~15 / 8 = 0 ~ 1
-        int loop_nums = (nodes_nums + process_nodes_per_loop - 1) / process_nodes_per_loop; // 2 / 2 = 1 or 4 / 2 = 2
-        int active_node_topk_warps = process_nodes_per_loop * num_topk;
-        int local_node_expert_begin_idx = (num_local_node_experts) * local_node;
-        int local_node_expert_end_idx = (num_local_node_experts) * (local_node + 1) - 1;
-        if (warp_id < active_node_topk_warps) {
-            for (int node_loop = 0; node_loop < loop_nums; ++node_loop) {
-                const auto node = node_loop * process_nodes_per_loop + responsible_node;
-                if (node >= nodes_nums) continue;
-                const auto process_tokens = (node == local_node) ? num_tokens : __ldg(reinterpret_cast<int*>(rdma_node_recv_flag + node));
-                for (int token_idx = sm_id; token_idx < process_tokens; token_idx += num_sms) {
-                    int expert_offset = (num_local_node_experts) * (node - local_node);
-                    int rank_offset = 8 * (node - local_node);
-                    const auto rdma_x_src_idx = reinterpret_cast<int*>(reinterpret_cast<uint8_t*>(rdma_x) + node * (max_num_bytes_per_msg_per_rank) + token_idx * num_bytes_per_msg);
-                    // const auto rdma_x_topk = reinterpret_cast<int64_t*>(reinterpret_cast<uint8_t*>(rdma_x_src_idx) + num_tokens * num_bytes_per_msg); // The first area stores the token, and then the topk.
-                    const auto rdma_x_topk = reinterpret_cast<int64_t*>(reinterpret_cast<uint8_t*>(rdma_x) + node * (max_num_bytes_per_msg_per_rank) + process_tokens * num_bytes_per_msg);
-                    const auto rdma_x_topk_weights = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(rdma_x) + node * (max_num_bytes_per_msg_per_rank) +
-                                            process_tokens * num_bytes_per_msg + process_tokens * num_topk * sizeof(int64_t));
-                    auto dst_expert_idx = static_cast<int>(__ldg(rdma_x_topk + token_idx * num_topk + warp_id % num_topk)); // warp id 0 ~7 for node 0, 8 ~ 15 for node 1
-                    auto dst_expert_weights = (__ldg(rdma_x_topk_weights + token_idx * num_topk + warp_id % num_topk)); // warp id 0 ~7 for node 0, 8 ~ 15 for node 1
-                    if (node != local_node && lane_id == 0) {
-                        int64_t* respon_node_topk = other_node_topk_idx + (node < local_node ? node : node - 1) * num_max_dispatch_tokens_per_rank * num_topk;
-                        respon_node_topk[token_idx * num_topk + warp_id % num_topk] = dst_expert_idx;
-                    }
-                    // todo: check Each warp has a different expert.
-                    if (dst_expert_idx >= local_node_expert_begin_idx and dst_expert_idx <= local_node_expert_end_idx) {
-                        int slot_idx = lane_id == 0 ? atomicAdd(atomic_counter_per_expert + dst_expert_idx + expert_offset, 1) : 0;
-                        slot_idx = shfl_sync(slot_idx, 0);
-                        #ifdef DEEPEP_DEVICE_DEBUG
-                        if (slot_idx >= process_tokens && lane_id == 0) {
-                            printf("rank %d topk recv error: respon node %d token idx %d dst_expert_idx %d (num_experts: %d) slot_idx %d, acual num_tokens is %d num_max_dispatch_tokens_per_rank %d, para: num_warps %d num_topk %d\n",
-                                rank, node, token_idx, dst_expert_idx, num_experts, slot_idx, process_tokens, num_max_dispatch_tokens_per_rank, num_warps, num_topk);
-                            assert(0);
-                        }
-                        #endif
-                        const auto dst_rank = dst_expert_idx / num_local_experts;
-                        const auto dst_expert_local_idx = dst_expert_idx % num_local_experts;
-                        const auto src_ptr = reinterpret_cast<uint64_t>(rdma_x_src_idx);
-                        const auto dst_ptr = reinterpret_cast<uint64_t>(rdma_recv_x) +
-                                             dst_expert_local_idx * num_ranks * num_max_dispatch_tokens_per_rank * num_bytes_per_msg +
-                                             (rank + rank_offset) * num_max_dispatch_tokens_per_rank * num_bytes_per_msg + // rank need to be amend
-                                             slot_idx * num_bytes_per_msg;
-                        const auto dst_p2p_ptr = internode::shmem_get_p2p_ptr((void*)dst_ptr, rank, dst_rank);
+        const int total_warps = num_sms * num_warps;
+        const int global_warp_id = sm_id * num_warps + warp_id;
+        // loop node
+        for (int node_loop = 0; node_loop < nodes_nums; ++node_loop) {
+            const auto node = node_loop;
+            if (node == local_node) continue;
+            const auto process_tokens = __ldg(reinterpret_cast<int*>(rdma_node_recv_flag + node));
+            // work items: process_tokens * num_topk
+            // global_warp_id step; total_warps iterate through all warps.
+            const int total_work = process_tokens * num_topk;
+            int expert_offset = (num_local_node_experts) * (node - local_node);
+            int rank_offset   = 8 * (node - local_node);
+            const auto rdma_x_topk = reinterpret_cast<int64_t*>(reinterpret_cast<uint8_t*>(rdma_x)
+                + node * max_num_bytes_per_msg_per_rank
+                + process_tokens * num_bytes_per_msg);
 
-                        {
-                            // NOTES: only 2 load iterations for 7K hidden with 8 unrolls
-                            const auto* src_int4_ptr = reinterpret_cast<const int4*>(src_ptr);
-                            const auto* dst_int4_ptr = reinterpret_cast<int4*>(dst_p2p_ptr);
+            const auto rdma_x_topk_weights = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(rdma_x)
+                + node * max_num_bytes_per_msg_per_rank
+                + process_tokens * num_bytes_per_msg
+                + process_tokens * num_topk * sizeof(int64_t));
 
-                            UNROLLED_WARP_COPY(1, lane_id, num_int4_per_msg, dst_int4_ptr, src_int4_ptr, ld_nc_global, st_na_global);
-                            // The first `int4` only contains the first `int`, storing `src_idx`; the other three bytes are 0.
-                            // Now, the second byte is used to store the weight.
-                            if (lane_id == 0) {
-                                auto* dst_weights_ptr = reinterpret_cast<float*>(reinterpret_cast<int*>(dst_p2p_ptr) + 1);
-                                *dst_weights_ptr = dst_expert_weights;
-                            }
-                        }
-                        // Increase counter after finishing
-                        // syncwarp();
-                        __threadfence_system();
-                        lane_id == 0 ? atomic_add_release_global(atomic_finish_counter_per_expert + dst_expert_idx + expert_offset, 1) : 0;
-                    }
+            for (int work_idx = global_warp_id; work_idx < total_work; work_idx += total_warps) {
+                const int token_idx = work_idx / num_topk;
+                const int topk_slot = work_idx % num_topk;
+
+                const auto rdma_x_src_idx = reinterpret_cast<int*>(reinterpret_cast<uint8_t*>(rdma_x)
+                    + node * max_num_bytes_per_msg_per_rank
+                    + token_idx * num_bytes_per_msg);
+
+                auto dst_expert_idx = static_cast<int>(__ldg(rdma_x_topk + token_idx * num_topk + topk_slot));
+
+                auto dst_expert_weights = __ldg(rdma_x_topk_weights + token_idx * num_topk + topk_slot);
+
+                if (lane_id == 0) {
+                    int64_t* respon_node_topk = other_node_topk_idx + (node < local_node ? node : node - 1) * num_max_dispatch_tokens_per_rank * num_topk;
+                    respon_node_topk[token_idx * num_topk + topk_slot] = dst_expert_idx;
                 }
-            }
-        }
+
+                if (dst_expert_idx >= local_node_expert_begin_idx && dst_expert_idx <= local_node_expert_end_idx) {
+                    int slot_idx = (lane_id == 0) ? atomicAdd(atomic_counter_per_expert + dst_expert_idx + expert_offset, 1) : 0;
+                    slot_idx = shfl_sync(slot_idx, 0);
+    #ifdef DEEPEP_DEVICE_DEBUG
+                    if (slot_idx >= process_tokens && lane_id == 0) {
+                        printf("rank %d topk recv error: node %d token_idx %d topk_slot %d "
+                               "dst_expert_idx %d slot_idx %d process_tokens %d\n",
+                               rank, node, token_idx, topk_slot,
+                               dst_expert_idx, slot_idx, process_tokens);
+                        assert(0);
+                    }
+    #endif
+                    const auto dst_rank            = dst_expert_idx / num_local_experts;
+                    const auto dst_expert_local_idx = dst_expert_idx % num_local_experts;
+
+                    const auto src_ptr = reinterpret_cast<uint64_t>(rdma_x_src_idx);
+                    const auto dst_ptr = reinterpret_cast<uint64_t>(rdma_recv_x)
+                        + dst_expert_local_idx * num_ranks * num_max_dispatch_tokens_per_rank * num_bytes_per_msg
+                        + (rank + rank_offset) * num_max_dispatch_tokens_per_rank * num_bytes_per_msg
+                        + slot_idx * num_bytes_per_msg;
+
+                    const auto dst_p2p_ptr = internode::shmem_get_p2p_ptr((void*)dst_ptr, rank, dst_rank);
+
+                    {
+                        const auto* src_int4_ptr = reinterpret_cast<const int4*>(src_ptr);
+                        const auto* dst_int4_ptr = reinterpret_cast<int4*>(dst_p2p_ptr);
+
+                        UNROLLED_WARP_COPY(1, lane_id, num_int4_per_msg, dst_int4_ptr, src_int4_ptr, ld_nc_global, st_na_global);
+
+                        if (lane_id == 0) {
+                            auto* dst_weights_ptr = reinterpret_cast<float*>(reinterpret_cast<int*>(dst_p2p_ptr) + 1);
+                            *dst_weights_ptr = dst_expert_weights;
+                        }
+                    }
+                    __threadfence_system();
+                    if (lane_id == 0)
+                        atomic_add_release_global(atomic_finish_counter_per_expert + dst_expert_idx + expert_offset, 1);
+                }
+            } // work_idx loop
+        } // node loop
     }
+
     if (sm_id >= grouped_sms) return;
     if (warp_id == num_warps - 1) {
         EP_DEVICE_ASSERT(num_sms > 1);
@@ -2314,62 +2400,12 @@ combine_ll_layered_opt(void* combined_x,
     __threadfence_system();
     grid_barrier(global_atomic_counter, 2 * num_sms, false, 1, magic, rank);
 
-    if (sm_id < num_local_blocks) {
-        // P2P read reads data for all ranks it is responsible for: rank and peer rank of all nodes
-        // Iterates through the local rank and all peer ranks, then iterates through all ranks of the local node and sums them directly.
-        for (int token_idx = sm_id; token_idx < num_combined_tokens; token_idx += num_local_blocks) { // 0~128 loop
-
-            {
-                const int loop_node = local_node;
-                const int responsible_rank = rank;
-                // const int topk_slot = (loop_node < local_node) ? loop_node : (loop_node - 1);
-                const int64_t* responsible_topk = topk_idx;
-                // Iterate through the top k ranks on the local node and sum them directly.
-                // Masks are also needed to avoid adding the same `dst_rank` repeatedly.
-                for (int hidden_idx = thread_id; hidden_idx < hidden_bf16_int4; hidden_idx += num_threads) {
-                    float combined_values[kNumElemsPerInt4] = {0.0f};
-                    uint mask_rank = 0;
-                    bool add_flag = 0;
-                    #pragma unroll
-                    for (int i = 0; i < num_topk; ++ i) {
-                        // todo: record dst rank mask in dispatch, then no need to loop num_topk
-                        // Therefore, there's no need to read the topk from the device memory num_topk times.
-                        // This optimization should primarily be implemented in the cross-node part,
-                        //  as it takes longer to send data and wait for the flag, leading to a bottleneck effect.
-                        auto reg_topk_idx = static_cast<int>(__ldg(responsible_topk + token_idx * num_topk + i));
-                        if (reg_topk_idx < 0) continue;
-                        const int dst_rank = reg_topk_idx / num_local_experts;
-
-                        if ((mask_rank & (1 << dst_rank)) || (dst_rank < local_low_rank) || (dst_rank >= local_high_rank)) continue;
-                        mask_rank |= 1 << dst_rank;
-                        add_flag = 1;
-                        const uint64_t rdma_buffer_row_ptr = reinterpret_cast<uint64_t>(reinterpret_cast<uint8_t*>(rdma_send_x_vec) + (responsible_rank * num_max_dispatch_tokens_per_rank + token_idx) * num_bytes_per_slot);
-                        // Can the Rocshmem layer call the IPC interface to obtain P2P addresses? This would reduce the number of if branches.
-                        auto read_dst_p2p_ptr = internode::shmem_get_p2p_ptr((void*)rdma_buffer_row_ptr, rank, dst_rank);
-                        auto rdma_buffer_row = reinterpret_cast<int4*>(read_dst_p2p_ptr);
-                        auto x_vec = ld_nc_global(rdma_buffer_row + hidden_idx);
-                        const auto x_bf16 = reinterpret_cast<hip_bfloat16*>(&x_vec);
-
-                        #pragma unroll
-                        for (int j = 0; j < kNumElemsPerInt4; ++ j)
-                            combined_values[j] += static_cast<float>(x_bf16[j]);
-                    }
-                    if (add_flag) {
-                        auto combined_bf16 = reinterpret_cast<hip_bfloat16*>(combined_values);
-                        #pragma unroll
-                        for (int k = 0; k < kNumElemsPerInt4; ++k)
-                            combined_bf16[k] = static_cast<hip_bfloat16>(combined_values[k]);
-                        const int4 combined_int4 = *reinterpret_cast<int4*>(combined_values);
-                        auto rdma_buffer_row = reinterpret_cast<int4*>(reinterpret_cast<uint8_t*>(rdma_recv_x_vec) + (loop_node * num_max_dispatch_tokens_per_rank + token_idx) * num_bytes_per_slot);
-                        rdma_buffer_row[hidden_idx] = combined_int4;
-                    }
-                }
-            }
-        }
-    } else {
-        const int inter_block_id = sm_id - num_local_blocks; // 0 ~ 36
-        const int base_blocks_per_remote = num_inter_blocks / remote_node_count; // 36 / 1 = 36
-        const int extra_blocks = num_inter_blocks % remote_node_count; // 0
+    // All CUs process the cross-node tokens first, initiating IB transmissions in advance,
+    // and then processing the intra-node implementations to address the overlap between P2P and IB transmissions.
+    {
+        const int inter_block_id = sm_id;
+        const int base_blocks_per_remote = num_sms / remote_node_count; // 36 / 1 = 36
+        const int extra_blocks = num_sms % remote_node_count; // 0
         int remote_node = -1;
         int inter_block_rank = 0;
         int inter_blocks_for_node = 0;
@@ -2386,7 +2422,6 @@ combine_ll_layered_opt(void* combined_x,
         }
         const auto process_tokens = __ldg(node_tokens + remote_node);
         for (int token_idx = inter_block_rank; token_idx < process_tokens; token_idx += inter_blocks_for_node) { // 0~128 loop
-
             {
                 const int loop_node = remote_node;
                 const int responsible_rank = (loop_node - local_node) * 8 + rank;
@@ -2448,6 +2483,59 @@ combine_ll_layered_opt(void* combined_x,
             if (lane_id == 0) {
                 internode_ll_long_atomic_add(dst_flag_ptr, 1, num_ranks, dst_rank, remote_node); // use first qp
 
+            }
+        }
+    }
+    // After all CUs have processed the cross-node tokens, they then process the intra-node tokens.
+    {
+        // P2P read reads data for all ranks it is responsible for: rank and peer rank of all nodes
+        // Iterates through the local rank and all peer ranks, then iterates through all ranks of the local node and sums them directly.
+        for (int token_idx = sm_id; token_idx < num_combined_tokens; token_idx += num_local_blocks) { // 0~128 loop
+
+            {
+                const int loop_node = local_node;
+                const int responsible_rank = rank;
+                const int64_t* responsible_topk = topk_idx;
+                // Iterate through the top k ranks on the local node and sum them directly.
+                // Masks are also needed to avoid adding the same `dst_rank` repeatedly.
+                for (int hidden_idx = thread_id; hidden_idx < hidden_bf16_int4; hidden_idx += num_threads) {
+                    float combined_values[kNumElemsPerInt4] = {0.0f};
+                    uint mask_rank = 0;
+                    bool add_flag = 0;
+                    #pragma unroll
+                    for (int i = 0; i < num_topk; ++ i) {
+                        // todo: record dst rank mask in dispatch, then no need to loop num_topk
+                        // Therefore, there's no need to read the topk from the device memory num_topk times.
+                        // This optimization should primarily be implemented in the cross-node part,
+                        //  as it takes longer to send data and wait for the flag, leading to a bottleneck effect.
+                        auto reg_topk_idx = static_cast<int>(__ldg(responsible_topk + token_idx * num_topk + i));
+                        if (reg_topk_idx < 0) continue;
+                        const int dst_rank = reg_topk_idx / num_local_experts;
+
+                        if ((mask_rank & (1 << dst_rank)) || (dst_rank < local_low_rank) || (dst_rank >= local_high_rank)) continue;
+                        mask_rank |= 1 << dst_rank;
+                        add_flag = 1;
+                        const uint64_t rdma_buffer_row_ptr = reinterpret_cast<uint64_t>(reinterpret_cast<uint8_t*>(rdma_send_x_vec) + (responsible_rank * num_max_dispatch_tokens_per_rank + token_idx) * num_bytes_per_slot);
+                        // Can the Rocshmem layer call the IPC interface to obtain P2P addresses? This would reduce the number of if branches.
+                        auto read_dst_p2p_ptr = internode::shmem_get_p2p_ptr((void*)rdma_buffer_row_ptr, rank, dst_rank);
+                        auto rdma_buffer_row = reinterpret_cast<int4*>(read_dst_p2p_ptr);
+                        auto x_vec = ld_nc_global(rdma_buffer_row + hidden_idx);
+                        const auto x_bf16 = reinterpret_cast<hip_bfloat16*>(&x_vec);
+
+                        #pragma unroll
+                        for (int j = 0; j < kNumElemsPerInt4; ++ j)
+                            combined_values[j] += static_cast<float>(x_bf16[j]);
+                    }
+                    if (add_flag) {
+                        auto combined_bf16 = reinterpret_cast<hip_bfloat16*>(combined_values);
+                        #pragma unroll
+                        for (int k = 0; k < kNumElemsPerInt4; ++k)
+                            combined_bf16[k] = static_cast<hip_bfloat16>(combined_values[k]);
+                        const int4 combined_int4 = *reinterpret_cast<int4*>(combined_values);
+                        auto rdma_buffer_row = reinterpret_cast<int4*>(reinterpret_cast<uint8_t*>(rdma_recv_x_vec) + (loop_node * num_max_dispatch_tokens_per_rank + token_idx) * num_bytes_per_slot);
+                        rdma_buffer_row[hidden_idx] = combined_int4;
+                    }
+                }
             }
         }
     }
