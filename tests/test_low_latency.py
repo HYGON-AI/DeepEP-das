@@ -445,7 +445,7 @@ def test_main(num_tokens: int,
                             elif quant_group_size == 128:
                                 recv_x = per_token_cast_pg_back(packed_recv_x[0][i], packed_recv_x[1][i])
 
-                            recv_count, recv_src_info, recv_layout_range = packed_recv_count[i], handle[0][i], handle[4][i]
+                            recv_count, recv_src_info, recv_layout_range = packed_recv_count[i], handle[0][i], handle[6][i]
 
                             # Check expert indices
                             int_mask = (2 ** 32) - 1

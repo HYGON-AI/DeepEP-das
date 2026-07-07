@@ -16,6 +16,7 @@
 
 #define XDP_FLUSH_VAL 0x10000
 // #define DEEPEP_DEVICE_DEBUG
+#define MAX_NODES 8
 #define TIMEOUT_NCYCLES 5e10
 
 namespace deep_ep {
@@ -620,7 +621,7 @@ void dispatch(void* packed_recv_x, void* packed_recv_x_scales,
 
     int magic = call_nums;
     #ifdef DEEPEP_DEVICE_DEBUG
-    if (magic > 31000) {
+    if (magic > 0) {
         printf("rank %d ori dispatch launch config num_sms %d num_warps %d, num_tokens %d (num_max_dispatch_tokens_per_rank %d) num_experts %d num_ranks %d num_topk %d hidden %d magic %d\n",
             rank, num_sms, num_warps, num_tokens, num_max_dispatch_tokens_per_rank, num_experts, num_ranks, num_topk, hidden, magic);
             fflush(stdout);
@@ -1074,7 +1075,7 @@ void combine(void* combined_x,
     int magic = call_nums;
     #ifdef DEEPEP_DEVICE_DEBUG
     call_nums++;
-    if (magic > 31000) {
+    if (magic > 0) {
         printf("rank %d ori combine launch config num_sms %d num_warps %d, num_tokens %d (num_max_dispatch_tokens_per_rank %d) num_experts %d num_ranks %d num_topk %d hidden %d magic %d\n",
             rank, num_sms, num_warps, num_combined_tokens, num_max_dispatch_tokens_per_rank, num_experts, num_ranks, num_topk, hidden, magic);
             fflush(stdout);
@@ -1720,7 +1721,7 @@ LOW_LATENCY_DISPATCH_RECV:
         }
     }
 
-    if (sm_id == 0 && warp_id < nodes_nums && local_node != warp_id) {
+    if (sm_id == num_sms - 1 && warp_id < nodes_nums && local_node != warp_id) {
         if (lane_id == 0) {
             #ifdef DEEPEP_DEVICE_DEBUG
                 long long int start;
@@ -1748,12 +1749,12 @@ LOW_LATENCY_DISPATCH_RECV:
             };
 
             st_na_release((node_tokens + warp_id), this_node_tokens);
-            __hip_atomic_store((curr_xdp_reg), (uint32_t)XDP_FLUSH_VAL, __ATOMIC_SEQ_CST, __HIP_MEMORY_SCOPE_SYSTEM);
-            __threadfence_system();
-            int* read_value_ptr = reinterpret_cast<int*>(rdma_node_recv_flag + nodes_nums);
-            *read_value_ptr = 0XEFEAABBC;
-            const auto write_dst_ptr = reinterpret_cast<int*>(reinterpret_cast<uint8_t*>(rdma_x) + warp_id * max_num_bytes_per_msg_per_rank + num_bytes_per_msg_per_rank - sizeof(int));
-            internode::shmem_int_get(read_value_ptr, write_dst_ptr, 1, rank); // use warp_id qp
+            // __hip_atomic_store((curr_xdp_reg), (uint32_t)XDP_FLUSH_VAL, __ATOMIC_SEQ_CST, __HIP_MEMORY_SCOPE_SYSTEM);
+            // __threadfence_system();
+            // int* read_value_ptr = reinterpret_cast<int*>(rdma_node_recv_flag + nodes_nums);
+            // *read_value_ptr = 0XEFEAABBC;
+            // const auto write_dst_ptr = reinterpret_cast<int*>(reinterpret_cast<uint8_t*>(rdma_x) + warp_id * max_num_bytes_per_msg_per_rank + num_bytes_per_msg_per_rank - sizeof(int));
+            // internode::shmem_int_get(read_value_ptr, write_dst_ptr, 1, rank); // use warp_id qp
             // {
             //     #ifdef DEEPEP_DEVICE_DEBUG
             //         long long int start;
@@ -1783,7 +1784,7 @@ LOW_LATENCY_DISPATCH_RECV:
 
         }
     }
-    if (sm_id == 1) {
+    if (sm_id == num_sms - 2) {
         if (thread_id == 0) {
             *recv_token_unique_counter = 0;
         }
@@ -1792,13 +1793,13 @@ LOW_LATENCY_DISPATCH_RECV:
             recv_weights_expert_mask[i] = 0;
         }
     }
-    if (sm_id == 2) {
+    if (sm_id == num_sms - 3) {
         for (int i = thread_id; i < num_ranks * num_max_dispatch_tokens_per_rank; i += num_threads) {
             recv_token_unique_map[i] = -1;
         }
     }
     // then no need to call grid_barrier(global_atomic_counter, num_sms * 2 + grouped_sms); for making `packed_recv_count` visible
-    if (sm_id == 3) {
+    if (sm_id == num_sms - 4) {
         for (int i = thread_id; i < num_local_experts; i += num_threads) {
             packed_recv_count[i] = 0;
         }
@@ -2180,7 +2181,7 @@ void dispatch_ll_layered_opt(void* packed_recv_x, void* packed_recv_x_scales,
     EP_HOST_ASSERT(num_experts * sizeof(int) * 2 <= NUM_WORKSPACE_BYTES);
     int magic = call_nums;
     #ifdef DEEPEP_DEVICE_DEBUG
-    if (magic > 31000) {
+    if (magic > 0) {
         printf("rank %d ll_layered_opt dispatch launch config num_sms %d num_warps %d, num_tokens %d (num_max_dispatch_tokens_per_rank %d) num_experts %d num_ranks %d num_topk %d hidden %d magic %d\n",
             rank, num_sms, num_warps, num_tokens, num_max_dispatch_tokens_per_rank, num_experts, num_ranks, num_topk, hidden, magic);
             fflush(stdout);
@@ -2343,6 +2344,22 @@ combine_ll_layered_opt(void* combined_x,
             }
         }
     }
+    if (sm_id == num_sms - 1) {
+        for (int i = thread_id; i < nodes_nums; i += num_threads) {
+            atomic_counter_per_node[i] = 0;
+        }
+    }
+    // Number of nodes is generally less than 64.
+    if (sm_id == num_sms - 2 && warp_id == 0) {
+        #pragma unroll
+        for (int i = lane_id; i < num_next_clean_node_tokens; i += kWarpSize)
+            next_clean_node_tokens[i] = 0;
+    }
+    if (sm_id == num_sms - 3) {
+        #pragma unroll
+        for (int i = thread_id; i < num_next_clean_int; i += num_threads)
+            next_clean[i] = 0;
+    }
     __threadfence_system();
     grid_barrier(global_atomic_counter, num_sms, false, 0, magic, rank);
     // P2P read reads data for all ranks it is responsible for: rank and peer rank of all nodes
@@ -2381,22 +2398,6 @@ combine_ll_layered_opt(void* combined_x,
         }
 
     }
-    if (sm_id == 8) {
-        for (int i = thread_id; i < nodes_nums; i += num_threads) {
-            atomic_counter_per_node[i] = 0;
-        }
-    }
-    // Number of nodes is generally less than 64.
-    if (sm_id == 0 && warp_id == 0) {
-        #pragma unroll
-        for (int i = lane_id; i < num_next_clean_node_tokens; i += kWarpSize)
-            next_clean_node_tokens[i] = 0;
-    }
-    if (sm_id == 0) {
-        #pragma unroll
-        for (int i = thread_id; i < num_next_clean_int; i += num_threads)
-            next_clean[i] = 0;
-    }
     __threadfence_system();
     grid_barrier(global_atomic_counter, 2 * num_sms, false, 1, magic, rank);
 
@@ -2421,6 +2422,36 @@ combine_ll_layered_opt(void* combined_x,
             remote_prefix += blocks_for_slot;
         }
         const auto process_tokens = __ldg(node_tokens + remote_node);
+        // const int inter_block_id = sm_id;
+        // int remote_tokens[MAX_NODES];
+        // int total_remote_tokens = 0;
+        // for (int s = 0; s < remote_node_count; ++s) {
+        //     const int n = s >= local_node ? s + 1 : s;
+        //     remote_tokens[s] = __ldg(node_tokens + n);
+        //     total_remote_tokens += remote_tokens[s];
+        // }
+        // // Block groups are allocated proportionally to the number of tokens.
+        // int remote_node = -1;
+        // int inter_block_rank = 0;
+        // int inter_blocks_for_node = 0;
+        // if (total_remote_tokens > 0) {
+        //     int remote_prefix = 0;
+        //     for (int s = 0; s < remote_node_count; ++s) {
+        //         const int n = s >= local_node ? s + 1 : s;
+        //         const int blocks_for_slot = (s == remote_node_count - 1)
+        //             ? (num_sms - remote_prefix)
+        //             : max(1, remote_tokens[s] * num_sms / total_remote_tokens);
+
+        //         if (inter_block_id < remote_prefix + blocks_for_slot) {
+        //             remote_node           = n;
+        //             inter_block_rank      = inter_block_id - remote_prefix;
+        //             inter_blocks_for_node = blocks_for_slot;
+        //             break;
+        //         }
+        //         remote_prefix += blocks_for_slot;
+        //     }
+        // }
+        // const int process_tokens = remote_tokens[remote_node < local_node ? remote_node : remote_node - 1];
         for (int token_idx = inter_block_rank; token_idx < process_tokens; token_idx += inter_blocks_for_node) { // 0~128 loop
             {
                 const int loop_node = remote_node;
@@ -2490,7 +2521,8 @@ combine_ll_layered_opt(void* combined_x,
     {
         // P2P read reads data for all ranks it is responsible for: rank and peer rank of all nodes
         // Iterates through the local rank and all peer ranks, then iterates through all ranks of the local node and sums them directly.
-        for (int token_idx = sm_id; token_idx < num_combined_tokens; token_idx += num_local_blocks) { // 0~128 loop
+        int reverse_sm_id = num_sms - 1 - sm_id;
+        for (int token_idx = reverse_sm_id; token_idx < num_combined_tokens; token_idx += num_sms) { // 0~128 loop
 
             {
                 const int loop_node = local_node;
@@ -2571,14 +2603,14 @@ LOW_LATENCY_COMBINE_RECV:
             };
 
             st_na_release(reinterpret_cast<int *>(rdma_node_recv_flag + warp_id), 0); // Reuse next time
-            __hip_atomic_store((curr_xdp_reg), (uint32_t)XDP_FLUSH_VAL, __ATOMIC_SEQ_CST, __HIP_MEMORY_SCOPE_SYSTEM);
-            __threadfence_system();
-            int* read_value_ptr = reinterpret_cast<int*>(rdma_node_recv_flag + nodes_nums);
-            *read_value_ptr = 0XEFEAABBC;
-            const auto process_tokens = __ldg(node_tokens + warp_id);
-            const auto write_dst_ptr = reinterpret_cast<int*>(reinterpret_cast<uint8_t*>(rdma_recv_x_vec) +
-                        warp_id * num_max_dispatch_tokens_per_rank * num_bytes_per_slot + process_tokens * num_bytes_per_slot - sizeof(int));
-            internode::shmem_int_get(read_value_ptr, write_dst_ptr, 1, rank); // use warp_id qp
+            // __hip_atomic_store((curr_xdp_reg), (uint32_t)XDP_FLUSH_VAL, __ATOMIC_SEQ_CST, __HIP_MEMORY_SCOPE_SYSTEM);
+            // __threadfence_system();
+            // int* read_value_ptr = reinterpret_cast<int*>(rdma_node_recv_flag + nodes_nums);
+            // *read_value_ptr = 0XEFEAABBC;
+            // const auto process_tokens = __ldg(node_tokens + warp_id);
+            // const auto write_dst_ptr = reinterpret_cast<int*>(reinterpret_cast<uint8_t*>(rdma_recv_x_vec) +
+            //             warp_id * num_max_dispatch_tokens_per_rank * num_bytes_per_slot + process_tokens * num_bytes_per_slot - sizeof(int));
+            // internode::shmem_int_get(read_value_ptr, write_dst_ptr, 1, rank); // use warp_id qp
             // {
             //     #ifdef DEEPEP_DEVICE_DEBUG
             //         long long int start;
@@ -2681,7 +2713,7 @@ void combine_ll_layered_opt(void* combined_x,
     int magic = call_nums;
     #ifdef DEEPEP_DEVICE_DEBUG
     call_nums++;
-    if (magic > 31000) {
+    if (magic > 0) {
         printf("rank %d ll_layered_opt combine launch config num_sms %d num_warps %d, num_tokens %d (num_max_dispatch_tokens_per_rank %d) num_experts %d num_ranks %d num_topk %d hidden %d magic %d\n",
             rank, num_sms, num_warps, num_combined_tokens, num_max_dispatch_tokens_per_rank, num_experts, num_ranks, num_topk, hidden, magic);
             fflush(stdout);

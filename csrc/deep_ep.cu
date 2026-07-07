@@ -138,7 +138,7 @@ Buffer::Buffer(int rank, int num_ranks, int64_t num_nvl_bytes, int64_t num_rdma_
         *moe_recv_rdma_counter = -1;
     }
 
-    CUDA_CHECK(hipDeviceGetAttribute((int*)&curr_xdp_reg, hipDeviceAttributeXdpMemFlushCntl, device_id));
+    // CUDA_CHECK(hipDeviceGetAttribute((int*)&curr_xdp_reg, hipDeviceAttributeXdpMemFlushCntl, device_id));
 }
 
 Buffer::~Buffer() noexcept(false) {
