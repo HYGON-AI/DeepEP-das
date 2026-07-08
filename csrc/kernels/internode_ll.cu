@@ -1502,6 +1502,7 @@ dispatch_ll_layered_opt(void* packed_recv_x, void* packed_recv_x_scales,
     // Expert counts
     constexpr int kNumMaxWarpGroups = 32;
     __shared__ int shared_num_tokens_sent_per_expert[kNumMaxWarpGroups];
+    __shared__ int shared_slot_idx;
     constexpr int kNumElemsPerRead = sizeof(int4) / sizeof(hip_bfloat16);
     constexpr int kNumThreadPerGroup = QUANTIZATION_GROUPSIZE / kNumElemsPerRead;
     EP_DEVICE_ASSERT(kHidden % kNumElemsPerRead == 0);
@@ -1652,8 +1653,8 @@ LOW_LATENCY_DISPATCH_RECV:
         return;
     // After local token quantification, it can be forwarded to the local node first, achieving overlap between P2P and IB transmission.
     {
-        const int total_warps = num_sms * num_warps;
-        const int global_warp_id = sm_id * num_warps + warp_id;
+        // const int total_warps = num_sms * num_warps;
+        // const int global_block_id = sm_id;
         // Process the local node's tokens first.
         {
             const auto node = local_node;
@@ -1664,7 +1665,7 @@ LOW_LATENCY_DISPATCH_RECV:
             const auto rdma_x_topk = topk_idx;
             const auto rdma_x_topk_weights = topk_weights;
 
-            for (int work_idx = global_warp_id; work_idx < total_work; work_idx += total_warps) {
+            for (int work_idx = sm_id; work_idx < total_work; work_idx += num_sms) {
                 const int token_idx = work_idx / num_topk;
                 const int topk_slot = work_idx % num_topk;
 
@@ -1679,8 +1680,12 @@ LOW_LATENCY_DISPATCH_RECV:
                     __ldg(rdma_x_topk_weights + token_idx * num_topk + topk_slot);
 
                 if (dst_expert_idx >= local_node_expert_begin_idx && dst_expert_idx <= local_node_expert_end_idx) {
-                    int slot_idx = (lane_id == 0) ? atomicAdd(atomic_counter_per_expert + dst_expert_idx, 1) : 0;
-                    slot_idx = shfl_sync(slot_idx, 0);
+                    if (thread_id == 0) {
+                        shared_slot_idx = atomicAdd(atomic_counter_per_expert + dst_expert_idx, 1);
+                    }
+                    __syncthreads();
+                    int slot_idx = shared_slot_idx;
+                    // slot_idx = shfl_sync(slot_idx, 0);
     #ifdef DEEPEP_DEVICE_DEBUG
                     if (slot_idx >= process_tokens && lane_id == 0) {
                         printf("rank %d topk recv error: node %d token_idx %d topk_slot %d "
@@ -1704,17 +1709,22 @@ LOW_LATENCY_DISPATCH_RECV:
 
                     {
                         const auto* src_int4_ptr = reinterpret_cast<const int4*>(src_ptr);
-                        const auto* dst_int4_ptr = reinterpret_cast<int4*>(dst_p2p_ptr);
+                        auto* dst_int4_ptr = reinterpret_cast<int4*>(dst_p2p_ptr);
 
-                        UNROLLED_WARP_COPY(1, lane_id, num_int4_per_msg, dst_int4_ptr, src_int4_ptr, ld_nc_global, st_na_global);
+                        for (int i = thread_id; i < num_int4_per_msg; i += num_threads) {
+                            dst_int4_ptr[i] = src_int4_ptr[i];
+                        }
+                            // st_na_global(dst_int4_ptr + i, ld_nc_global(src_int4_ptr + i));
 
-                        if (lane_id == 0) {
+                        // UNROLLED_WARP_COPY(1, lane_id, num_int4_per_msg, dst_int4_ptr, src_int4_ptr, ld_nc_global, st_na_global);
+
+                        if (thread_id == 0) {
                             auto* dst_weights_ptr = reinterpret_cast<float*>(reinterpret_cast<int*>(dst_p2p_ptr) + 1);
                             *dst_weights_ptr = dst_expert_weights;
                         }
                     }
                     __threadfence_system();
-                    if (lane_id == 0)
+                    if (thread_id == 0)
                         atomic_add_release_global(atomic_finish_counter_per_expert + dst_expert_idx, 1);
                 }
             } // work_idx loop
@@ -1811,8 +1821,8 @@ LOW_LATENCY_DISPATCH_RECV:
     // TODO: blocks are split when the number of nodes is too large.
     // For two-node tasks, no splitting is needed.
     {
-        const int total_warps = num_sms * num_warps;
-        const int global_warp_id = sm_id * num_warps + warp_id;
+        // const int total_warps = num_sms * num_warps;
+        // const int global_warp_id = sm_id * num_warps + warp_id;
         // loop node
         for (int node_loop = 0; node_loop < nodes_nums; ++node_loop) {
             const auto node = node_loop;
@@ -1832,7 +1842,7 @@ LOW_LATENCY_DISPATCH_RECV:
                 + process_tokens * num_bytes_per_msg
                 + process_tokens * num_topk * sizeof(int64_t));
 
-            for (int work_idx = global_warp_id; work_idx < total_work; work_idx += total_warps) {
+            for (int work_idx = sm_id; work_idx < total_work; work_idx += num_sms) {
                 const int token_idx = work_idx / num_topk;
                 const int topk_slot = work_idx % num_topk;
 
@@ -1850,8 +1860,13 @@ LOW_LATENCY_DISPATCH_RECV:
                 }
 
                 if (dst_expert_idx >= local_node_expert_begin_idx && dst_expert_idx <= local_node_expert_end_idx) {
-                    int slot_idx = (lane_id == 0) ? atomicAdd(atomic_counter_per_expert + dst_expert_idx + expert_offset, 1) : 0;
-                    slot_idx = shfl_sync(slot_idx, 0);
+                    // int slot_idx = (lane_id == 0) ? atomicAdd(atomic_counter_per_expert + dst_expert_idx + expert_offset, 1) : 0;
+                    // slot_idx = shfl_sync(slot_idx, 0);
+                    if (thread_id == 0) {
+                        shared_slot_idx = atomicAdd(atomic_counter_per_expert + dst_expert_idx + expert_offset, 1);
+                    }
+                    __syncthreads();
+                    int slot_idx = shared_slot_idx;
     #ifdef DEEPEP_DEVICE_DEBUG
                     if (slot_idx >= process_tokens && lane_id == 0) {
                         printf("rank %d topk recv error: node %d token_idx %d topk_slot %d "
@@ -1874,17 +1889,21 @@ LOW_LATENCY_DISPATCH_RECV:
 
                     {
                         const auto* src_int4_ptr = reinterpret_cast<const int4*>(src_ptr);
-                        const auto* dst_int4_ptr = reinterpret_cast<int4*>(dst_p2p_ptr);
+                        auto* dst_int4_ptr = reinterpret_cast<int4*>(dst_p2p_ptr);
 
-                        UNROLLED_WARP_COPY(1, lane_id, num_int4_per_msg, dst_int4_ptr, src_int4_ptr, ld_nc_global, st_na_global);
+                        for (int i = thread_id; i < num_int4_per_msg; i += num_threads) {
+                            dst_int4_ptr[i] = src_int4_ptr[i];
+                        }
 
-                        if (lane_id == 0) {
+                        // UNROLLED_WARP_COPY(1, lane_id, num_int4_per_msg, dst_int4_ptr, src_int4_ptr, ld_nc_global, st_na_global);
+
+                        if (thread_id == 0) {
                             auto* dst_weights_ptr = reinterpret_cast<float*>(reinterpret_cast<int*>(dst_p2p_ptr) + 1);
                             *dst_weights_ptr = dst_expert_weights;
                         }
                     }
                     __threadfence_system();
-                    if (lane_id == 0)
+                    if (thread_id == 0)
                         atomic_add_release_global(atomic_finish_counter_per_expert + dst_expert_idx + expert_offset, 1);
                 }
             } // work_idx loop
