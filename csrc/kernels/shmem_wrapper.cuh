@@ -83,6 +83,10 @@ __host__ inline void* shmem_align(const size_t alignment, const size_t size) {
     return rocshmem::rocshmem_malloc(alloc_size);
 }
 
+__host__ inline void* shmem_ptr(const void *dest, int pe) {
+    return rocshmem::rocshmem_ptr(dest, pe);
+}
+
 __host__ inline void shmem_finalize() {
     rocshmem::rocshmem_finalize();
 }
@@ -240,6 +244,10 @@ __host__ inline void shmem_free(void *ptr){
 
 __host__ inline void* shmem_align(const size_t alignment, const size_t size) {
     return dushmem_align(size, alignment);
+}
+
+__host__ inline void* shmem_ptr(const void *dest, int pe) {
+    return dushmem_ptr(dest, pe);
 }
 
 __host__ inline void shmem_finalize() {

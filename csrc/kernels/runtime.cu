@@ -80,6 +80,10 @@ void *alloc(size_t size, size_t alignment) {
     return shmem_align(size, alignment);
 }
 
+void *ptr(const void *dest, int pe) {
+    return shmem_ptr(dest, pe);
+}
+
 void free(void *ptr) {
     shmem_free(ptr);
 }

@@ -28,6 +28,8 @@ int init(const std::vector<uint8_t> &root_unique_id_val, int rank, int num_ranks
 
 void *alloc(size_t size, size_t alignment);
 
+void *ptr(const void *dest, int pe);
+
 void free(void *ptr);
 
 void barrier();
@@ -165,6 +167,8 @@ void dispatch_ll_layered_opt(void* packed_recv_x, void* packed_recv_x_scales,
               int64_t* next_clean, int num_next_clean_int, int64_t* next_clean_node_tokens, int num_next_clean_node_tokens,
               int num_tokens, int hidden, int num_max_dispatch_tokens_per_rank,
               int num_topk, int num_experts, int rank, int num_ranks, volatile uint32_t* curr_xdp_reg,
+              void** nvl_buffer_ptrs, int low_latency_buffer_idx, size_t signaling_buffer_bytes_aligned,
+              size_t send_buffer_bytes, size_t buffer_bytes,
               int quant_type, int quant_group_size, bool fp8_round_scale,
               void* workspace, int num_device_sms, hipStream_t stream, int phases);
 void combine(void* combined_x,
@@ -204,6 +208,8 @@ void combine_ll_layered_opt(void* combined_x,
                             int64_t* next_clean, int num_next_clean_int, int64_t* next_clean_node_tokens, int num_next_clean_node_tokens,
                             int num_combined_tokens, int hidden, int num_max_dispatch_tokens_per_rank,
                             int num_topk, int num_experts, int rank, int num_ranks, volatile uint32_t* curr_xdp_reg,
+                            void** nvl_buffer_ptrs, int low_latency_buffer_idx, size_t signaling_buffer_bytes_aligned,
+                            size_t send_buffer_bytes, size_t buffer_bytes,
                             void* workspace, int num_device_sms, int num_sms, hipStream_t stream,
                             int phases);
 } // namespace internode_ll

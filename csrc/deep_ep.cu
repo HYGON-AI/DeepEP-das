@@ -357,6 +357,10 @@ void Buffer::destroy() {
         // Free local buffer and error flag
         CUDA_CHECK(hipFree(buffer_ptrs[nvl_rank]));
     }
+    if (nvl_buffer_ptrs_gpu != nullptr) {
+        CUDA_CHECK(hipFree(nvl_buffer_ptrs_gpu));
+        nvl_buffer_ptrs_gpu = nullptr;
+    }
 
     // Free ROCSHMEM
 #ifndef DISABLE_ROCSHMEM
@@ -438,6 +442,18 @@ void Buffer::sync(const std::vector<int>                                &device_
         if(hip_check != hipSuccess) {
             printf("Error in hipMemset. Perhaps the value of ROCSHMEM_HEAP_SIZE needs to be greater than num_rdma_bytes(%ld)\n", num_rdma_bytes);
             CUDA_CHECK(hip_check);
+        }
+
+        if (low_latency_mode) {
+            const int local_base_rank = rdma_rank * NUM_MAX_NVL_PEERS;
+            for (int i = 0; i < NUM_MAX_NVL_PEERS; ++i) {
+                const int peer_rank = local_base_rank + i;
+                nvl_buffer_ptrs[i] = peer_rank < num_ranks ? internode::ptr(rdma_buffer_ptr, peer_rank) : nullptr;
+            }
+            CUDA_CHECK(hipMalloc(reinterpret_cast<void**>(&nvl_buffer_ptrs_gpu),
+                                 sizeof(void*) * NUM_MAX_NVL_PEERS));
+            CUDA_CHECK(hipMemcpy(nvl_buffer_ptrs_gpu, nvl_buffer_ptrs,
+                                 sizeof(void*) * NUM_MAX_NVL_PEERS, hipMemcpyHostToDevice));
         }
 
         // Allocate and clean shrink buffer
@@ -1587,7 +1603,8 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
     // Buffer control
     LowLatencyLayout layout(rdma_buffer_ptr, num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts, quant_group_size, enable_ll_layered_opt, ll_layered_opt_token_nums_threshold, num_topk);
     EP_HOST_ASSERT(layout.total_bytes <= num_rdma_bytes);
-    auto buffer = layout.buffers[low_latency_buffer_idx];
+    auto buffer_idx = low_latency_buffer_idx;
+    auto buffer = layout.buffers[buffer_idx];
     auto next_buffer = layout.buffers[low_latency_buffer_idx ^= 1];
 
     auto global_atomic_counter = torch::zeros({1}, torch::dtype(torch::kInt32).device(torch::kCUDA));
@@ -1694,6 +1711,8 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
                                 next_clean_meta.first, next_clean_meta.second, next_clean_node_meta.first, next_clean_node_meta.second,
                                 num_tokens, hidden, num_max_dispatch_tokens_per_rank,
                                 num_topk, num_experts, rank, num_ranks, curr_xdp_reg,
+                                nvl_buffer_ptrs_gpu, buffer_idx, buffer.signaling_buffer_bytes_aligned,
+                                buffer.send_buffer_bytes, buffer.buffer_bytes,
                                 quant_type, quant_group_size, fp8_round_scale,
                                 workspace, num_device_sms, launch_stream, phases);
         };
@@ -1887,7 +1906,8 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
     // Buffer control
     LowLatencyLayout layout(rdma_buffer_ptr, num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts, 0, enable_ll_layered_opt, ll_layered_opt_token_nums_threshold, num_topk);
     EP_HOST_ASSERT(layout.total_bytes <= num_rdma_bytes);
-    auto buffer = layout.buffers[low_latency_buffer_idx];
+    auto buffer_idx = low_latency_buffer_idx;
+    auto buffer = layout.buffers[buffer_idx];
     auto next_buffer = layout.buffers[low_latency_buffer_idx ^= 1];
 
     // Wait previous tasks to be finished
@@ -1926,6 +1946,8 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
                                   next_clean_meta.first, next_clean_meta.second, next_clean_node_meta.first, next_clean_node_meta.second,
                                   num_combined_tokens, hidden, num_max_dispatch_tokens_per_rank,
                                   num_topk, num_experts, rank, num_ranks, curr_xdp_reg,
+                                  nvl_buffer_ptrs_gpu, buffer_idx, buffer.signaling_buffer_bytes_aligned,
+                                  buffer.send_buffer_bytes, buffer.buffer_bytes,
                                   workspace, num_device_sms, num_sms, launch_stream,
                                   phases);
         };
