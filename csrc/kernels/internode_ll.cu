@@ -1660,9 +1660,7 @@ dispatch_ll_layered_opt(void* packed_recv_x, void* packed_recv_x_scales,
         if (lane_id == 0) {
             // Notify the peer node of the same rank
             int64_t* dst_flag_ptr =(rdma_node_recv_flag + local_node);
-            // todo: set -num_tokens - 1, however, the number of tokens processed by rank should not be 0.
-            // Pay attention to the behavior of Rocshmem if it is 0.
-            internode_ll_long_atomic_add(dst_flag_ptr, num_tokens, num_ranks, dst_rank, warp_id); // use warp_id qp
+            internode_ll_long_atomic_add(dst_flag_ptr, -num_tokens - 1, num_ranks, dst_rank, warp_id); // use warp_id qp
 
         }
     }
@@ -1780,7 +1778,7 @@ LOW_LATENCY_DISPATCH_RECV:
                 #endif
             };
 
-            st_na_release((node_tokens + warp_id), this_node_tokens);
+            st_na_release((node_tokens + warp_id), -this_node_tokens - 1);
             // __hip_atomic_store((curr_xdp_reg), (uint32_t)XDP_FLUSH_VAL, __ATOMIC_SEQ_CST, __HIP_MEMORY_SCOPE_SYSTEM);
             // __threadfence_system();
             // int* read_value_ptr = reinterpret_cast<int*>(rdma_node_recv_flag + nodes_nums);
@@ -1849,7 +1847,7 @@ LOW_LATENCY_DISPATCH_RECV:
         for (int node_loop = 0; node_loop < nodes_nums; ++node_loop) {
             const auto node = node_loop;
             if (node == local_node) continue;
-            const auto process_tokens = __ldg(reinterpret_cast<int*>(rdma_node_recv_flag + node));
+            const auto process_tokens = __ldg((node_tokens + node));
             // work items: process_tokens * num_topk
             // global_warp_id step; total_warps iterate through all warps.
             const int total_work = process_tokens * num_topk;
@@ -1963,7 +1961,7 @@ LOW_LATENCY_DISPATCH_RECV:
         int expert_offset = (num_local_node_experts) * (responsible_expert_static_node - local_node);
         const auto expert_begin_idx = sm_id * num_warp_groups; // num_warp_groups is 4 or 5
         const auto expert_end_idx = min(expert_begin_idx + num_warp_groups, num_experts);
-        const auto process_tokens = (responsible_expert_static_node == local_node) ? num_tokens : __ldg(reinterpret_cast<int*>(rdma_node_recv_flag + responsible_expert_static_node));
+        const auto process_tokens = (responsible_expert_static_node == local_node) ? num_tokens : __ldg(reinterpret_cast<int*>(node_tokens + responsible_expert_static_node));
 
         // Per lane count
         const auto rdma_x_topk = reinterpret_cast<int64_t*>(reinterpret_cast<uint8_t*>(rdma_x) + responsible_expert_static_node * (max_num_bytes_per_msg_per_rank) + process_tokens * num_bytes_per_msg);
@@ -2004,7 +2002,7 @@ LOW_LATENCY_DISPATCH_RECV:
         const auto dst_expert_local_idx = (responsible_expert_idx - expert_offset) % num_local_experts;
         const auto num_tokens_sent = shared_num_tokens_sent_per_expert[responsible_expert_idx - sm_id * num_warp_groups]; // no need to sub expert_offset
         #ifdef DEEPEP_DEVICE_DEBUG
-        const auto process_tokens = (responsible_notify_node == local_node) ? num_tokens : __ldg(reinterpret_cast<int*>(rdma_node_recv_flag + responsible_notify_node));
+        const auto process_tokens = (responsible_notify_node == local_node) ? num_tokens : __ldg(reinterpret_cast<int*>(node_tokens + responsible_notify_node));
         if (num_tokens_sent > process_tokens or num_tokens_sent < 0) {
             printf("rank %d topk recv error: responsible_expert_idx %d (num_experts: %d) num_tokens_sent %d, acual num_tokens is %d num_max_dispatch_tokens_per_rank %d para: num_warps %d num_topk %d\n",
                 rank, responsible_expert_idx, num_experts, num_tokens_sent, process_tokens, num_max_dispatch_tokens_per_rank, num_warps, num_topk);
@@ -2678,7 +2676,6 @@ LOW_LATENCY_COMBINE_RECV:
                 #endif
             };
 
-            st_na_release(reinterpret_cast<int *>(rdma_node_recv_flag + warp_id), 0); // Reuse next time
             // __hip_atomic_store((curr_xdp_reg), (uint32_t)XDP_FLUSH_VAL, __ATOMIC_SEQ_CST, __HIP_MEMORY_SCOPE_SYSTEM);
             // __threadfence_system();
             // int* read_value_ptr = reinterpret_cast<int*>(rdma_node_recv_flag + nodes_nums);
