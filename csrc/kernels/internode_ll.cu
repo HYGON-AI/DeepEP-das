@@ -1463,7 +1463,7 @@ dispatch_ll_layered_opt(void* packed_recv_x, void* packed_recv_x_scales,
          int*  recv_token_unique_counter,
          int64_t* recv_token_meta,
          void* rdma_recv_x, int64_t* rdma_recv_count, int64_t* rdma_node_recv_flag, void* rdma_x,
-         const void* x, const int64_t* topk_idx, const float* topk_weights, int64_t* other_node_topk_idx, int* node_tokens,
+         const void* x, const int64_t* topk_idx, const float* topk_weights, uint32_t* node_topk_froward_rank_mask, int* node_tokens,
          int* atomic_counter_per_expert, int* atomic_finish_counter_per_expert,
          int64_t* next_clean, int num_next_clean_int, int64_t* next_clean_node_tokens, int num_next_clean_node_tokens, int magic,
          int num_tokens, int num_max_dispatch_tokens_per_rank,
@@ -1645,6 +1645,13 @@ dispatch_ll_layered_opt(void* packed_recv_x, void* packed_recv_x_scales,
             next_clean_node_tokens[i] = 0;
     }
 
+    // clean node_topk_froward_rank_mask
+    if (sm_id == num_sms - 3) {
+        #pragma unroll
+        for (int i = thread_id; i < nodes_nums * num_max_dispatch_tokens_per_rank; i += num_threads)
+            node_topk_froward_rank_mask[i] = 0;
+    }
+
     __threadfence_system();
     grid_barrier(global_atomic_counter, num_sms, true, 0, magic, rank);
 
@@ -1741,6 +1748,12 @@ LOW_LATENCY_DISPATCH_RECV:
                                 __ldg(rdma_x_topk_weights + token_idx * num_topk + topk_slot);
                             auto* dst_weights_ptr = reinterpret_cast<float*>(reinterpret_cast<int*>(dst_p2p_ptr) + 1);
                             *dst_weights_ptr = dst_expert_weights;
+                        }
+
+                        if (thread_id == kWarpSize) {
+                            uint32_t* this_node_forward_rank_mask = node_topk_froward_rank_mask + node * num_max_dispatch_tokens_per_rank;
+                            const uint32_t bit = 1u << (dst_rank % NUM_MAX_NVL_PEERS);
+                            atomicOr(this_node_forward_rank_mask + token_idx, bit);
                         }
                     }
                     __threadfence_system();
@@ -1872,11 +1885,6 @@ LOW_LATENCY_DISPATCH_RECV:
 
                 auto dst_expert_idx = static_cast<int>(__ldg(rdma_x_topk + token_idx * num_topk + topk_slot));
 
-                // if (lane_id == 0) {
-                //     int64_t* respon_node_topk = other_node_topk_idx + (node < local_node ? node : node - 1) * num_max_dispatch_tokens_per_rank * num_topk;
-                //     respon_node_topk[token_idx * num_topk + topk_slot] = dst_expert_idx;
-                // }
-
                 if (dst_expert_idx >= local_node_expert_begin_idx && dst_expert_idx <= local_node_expert_end_idx) {
                     // int slot_idx = (lane_id == 0) ? atomicAdd(atomic_counter_per_expert + dst_expert_idx + expert_offset, 1) : 0;
                     // slot_idx = shfl_sync(slot_idx, 0);
@@ -1925,18 +1933,14 @@ LOW_LATENCY_DISPATCH_RECV:
                         }
 
                         if (thread_id == kWarpSize) {
-                            int64_t* respon_node_topk = other_node_topk_idx + (node < local_node ? node : node - 1) * num_max_dispatch_tokens_per_rank * num_topk;
-                            respon_node_topk[token_idx * num_topk + topk_slot] = dst_expert_idx;
+                            uint32_t* this_node_forward_rank_mask = node_topk_froward_rank_mask + node * num_max_dispatch_tokens_per_rank;
+                            const uint32_t bit = 1u << (dst_rank % NUM_MAX_NVL_PEERS);
+                            atomicOr(this_node_forward_rank_mask + token_idx, bit);
                         }
                     }
                     __threadfence_system();
                     if (thread_id == 0)
                         atomic_add_release_global(atomic_finish_counter_per_expert + dst_expert_idx + expert_offset, 1);
-                } else {
-                    if (thread_id == 0) {
-                        int64_t* respon_node_topk = other_node_topk_idx + (node < local_node ? node : node - 1) * num_max_dispatch_tokens_per_rank * num_topk;
-                        respon_node_topk[token_idx * num_topk + topk_slot] = -1;
-                    }
                 }
             } // work_idx loop
         } // node loop
@@ -1961,7 +1965,7 @@ LOW_LATENCY_DISPATCH_RECV:
         int expert_offset = (num_local_node_experts) * (responsible_expert_static_node - local_node);
         const auto expert_begin_idx = sm_id * num_warp_groups; // num_warp_groups is 4 or 5
         const auto expert_end_idx = min(expert_begin_idx + num_warp_groups, num_experts);
-        const auto process_tokens = (responsible_expert_static_node == local_node) ? num_tokens : __ldg(reinterpret_cast<int*>(node_tokens + responsible_expert_static_node));
+        const auto process_tokens = (responsible_expert_static_node == local_node) ? num_tokens : __ldg(node_tokens + responsible_expert_static_node);
 
         // Per lane count
         const auto rdma_x_topk = reinterpret_cast<int64_t*>(reinterpret_cast<uint8_t*>(rdma_x) + responsible_expert_static_node * (max_num_bytes_per_msg_per_rank) + process_tokens * num_bytes_per_msg);
@@ -2002,7 +2006,7 @@ LOW_LATENCY_DISPATCH_RECV:
         const auto dst_expert_local_idx = (responsible_expert_idx - expert_offset) % num_local_experts;
         const auto num_tokens_sent = shared_num_tokens_sent_per_expert[responsible_expert_idx - sm_id * num_warp_groups]; // no need to sub expert_offset
         #ifdef DEEPEP_DEVICE_DEBUG
-        const auto process_tokens = (responsible_notify_node == local_node) ? num_tokens : __ldg(reinterpret_cast<int*>(node_tokens + responsible_notify_node));
+        const auto process_tokens = (responsible_notify_node == local_node) ? num_tokens : __ldg(node_tokens + responsible_notify_node);
         if (num_tokens_sent > process_tokens or num_tokens_sent < 0) {
             printf("rank %d topk recv error: responsible_expert_idx %d (num_experts: %d) num_tokens_sent %d, acual num_tokens is %d num_max_dispatch_tokens_per_rank %d para: num_warps %d num_topk %d\n",
                 rank, responsible_expert_idx, num_experts, num_tokens_sent, process_tokens, num_max_dispatch_tokens_per_rank, num_warps, num_topk);
@@ -2204,7 +2208,7 @@ void dispatch_ll_layered_opt(void* packed_recv_x, void* packed_recv_x_scales,
                             int*  recv_token_unique_counter,
                             int64_t* recv_token_meta,
                             void* rdma_recv_x, int64_t* rdma_recv_count, int64_t* rdma_node_recv_flag, void* rdma_x,
-                            const void* x, const int64_t* topk_idx, const float* topk_weights, int64_t* other_node_topk_idx, int* node_tokens,
+                            const void* x, const int64_t* topk_idx, const float* topk_weights, uint32_t* node_topk_froward_rank_mask, int* node_tokens,
                             int64_t* next_clean, int num_next_clean_int, int64_t* next_clean_node_tokens, int num_next_clean_node_tokens,
                             int num_tokens, int hidden, int num_max_dispatch_tokens_per_rank,
                             int num_topk, int num_experts, int rank, int num_ranks, volatile uint32_t* curr_xdp_reg,
@@ -2267,7 +2271,7 @@ void dispatch_ll_layered_opt(void* packed_recv_x, void* packed_recv_x_scales,
               recv_token_unique_counter, \
               recv_token_meta, \
               rdma_recv_x, rdma_recv_count, rdma_node_recv_flag, rdma_x, \
-              x, topk_idx, topk_weights, other_node_topk_idx, node_tokens, \
+              x, topk_idx, topk_weights, node_topk_froward_rank_mask, node_tokens, \
               atomic_counter_per_expert, atomic_finish_counter_per_expert, \
               next_clean, num_next_clean_int, next_clean_node_tokens, num_next_clean_node_tokens, magic,\
               num_tokens, num_max_dispatch_tokens_per_rank, \
@@ -2284,7 +2288,7 @@ template <int kHidden, int kNumMaxTopk, int kNumMaxExperts>
 __global__ __launch_bounds__(1024, 1) void
 combine_ll_layered_opt(void* combined_x,
         void* rdma_recv_x, int64_t* rdma_recv_flag, int64_t* rdma_node_recv_flag, void* rdma_send_x,
-        const void* x, const int64_t* topk_idx, const float* topk_weights, const int64_t* other_node_topk_idx, int* node_tokens,
+        const void* x, const int64_t* topk_idx, const float* topk_weights, const uint32_t* node_topk_froward_rank_mask, int* node_tokens,
         const int64_t* src_info, const float* weight_info, const int64_t* layout_range,
         int* global_atomic_counter,
         int*  recv_token_unique_counter,
@@ -2310,6 +2314,7 @@ combine_ll_layered_opt(void* combined_x,
     const auto nodes_nums = num_ranks / 8;
     const auto local_node = rank / 8;
     const auto num_local_node_experts = num_experts / nodes_nums;
+    __shared__ uint32_t shared_mask_rank;
     __shared__ uint64_t nvl_buffer_ptrs_shared[NUM_MAX_NVL_PEERS];
     if (thread_id < NUM_MAX_NVL_PEERS)
         nvl_buffer_ptrs_shared[thread_id] = reinterpret_cast<uint64_t>(nvl_buffer_ptrs[thread_id]);
@@ -2524,24 +2529,23 @@ combine_ll_layered_opt(void* combined_x,
             {
                 const int loop_node = remote_node;
                 const int responsible_rank = (loop_node - local_node) * 8 + rank;
-                const int topk_slot = (loop_node < local_node) ? loop_node : (loop_node - 1);
-                const int64_t* responsible_topk = (other_node_topk_idx + topk_slot * num_max_dispatch_tokens_per_rank * num_topk);
+                const uint32_t* responsible_node_topk_froward_rank_mask = (node_topk_froward_rank_mask + loop_node * num_max_dispatch_tokens_per_rank);
+                if (thread_id == 0) {
+                    shared_mask_rank = __ldg(responsible_node_topk_froward_rank_mask + token_idx);
+                }
+                __syncthreads();
+                uint32_t mask_rank = shared_mask_rank;
+                if (mask_rank == 0) continue;
                 // Iterate through the top k ranks on the local node and sum them directly.
                 // Masks are also needed to avoid adding the same `dst_rank` repeatedly.
                 for (int hidden_idx = thread_id; hidden_idx < hidden_bf16_int4; hidden_idx += num_threads) {
                     float combined_values[kNumElemsPerInt4] = {0.0f};
-                    uint mask_rank = 0;
-                    bool add_flag = 0;
+                    // bool add_flag = 0;
                     #pragma unroll
-                    for (int i = 0; i < num_topk; ++ i) {
-                        // todo: record dst rank mask in dispatch, then no need to loop num_topk
-                        auto reg_topk_idx = static_cast<int>(__ldg(responsible_topk + token_idx * num_topk + i));
-                        if (reg_topk_idx < 0) continue;
-                        const int dst_rank = reg_topk_idx / num_local_experts;
-
-                        if ((mask_rank & (1 << dst_rank)) || (dst_rank < local_low_rank) || (dst_rank >= local_high_rank)) continue;
-                        mask_rank |= 1 << dst_rank;
-                        add_flag = 1;
+                    for (int i = 0; i < NUM_MAX_NVL_PEERS; ++ i) {
+                        if (!(mask_rank & (1U << i))) continue;
+                        // add_flag = 1;
+                        const int dst_rank = local_low_rank + i;
                         const uint64_t rdma_buffer_row_ptr = reinterpret_cast<uint64_t>(reinterpret_cast<uint8_t*>(rdma_send_x_vec) + (responsible_rank * num_max_dispatch_tokens_per_rank + token_idx) * num_bytes_per_slot);
                         auto read_dst_p2p_ptr = get_nvl_buffer_p2p_ptr(
                             nvl_buffer_ptrs_shared, dst_rank, low_latency_buffer_idx, buffer_bytes,
@@ -2555,7 +2559,7 @@ combine_ll_layered_opt(void* combined_x,
                         for (int j = 0; j < kNumElemsPerInt4; ++ j)
                             combined_values[j] += static_cast<float>(x_bf16[j]);
                     }
-                    if (add_flag) {
+                    // if (add_flag) {
                         auto combined_bf16 = reinterpret_cast<hip_bfloat16*>(combined_values);
                         #pragma unroll
                         for (int k = 0; k < kNumElemsPerInt4; ++k)
@@ -2563,7 +2567,7 @@ combine_ll_layered_opt(void* combined_x,
                         const int4 combined_int4 = *reinterpret_cast<int4*>(combined_values);
                         auto rdma_buffer_row = reinterpret_cast<int4*>(reinterpret_cast<uint8_t*>(rdma_recv_x_vec) + (loop_node * num_max_dispatch_tokens_per_rank + token_idx) * num_bytes_per_slot);
                         rdma_buffer_row[hidden_idx] = combined_int4;
-                    }
+                    // }
                 }
             }
         }
@@ -2598,26 +2602,28 @@ combine_ll_layered_opt(void* combined_x,
             {
                 const int loop_node = local_node;
                 const int responsible_rank = rank;
-                const int64_t* responsible_topk = topk_idx;
+                // const int64_t* responsible_topk = topk_idx;
+                const uint32_t* responsible_node_topk_froward_rank_mask = (node_topk_froward_rank_mask + loop_node * num_max_dispatch_tokens_per_rank);
+                if (thread_id == 0) {
+                    shared_mask_rank = __ldg(responsible_node_topk_froward_rank_mask + token_idx);
+                }
+                __syncthreads();
+                uint32_t mask_rank = shared_mask_rank;
+                if (mask_rank == 0) continue;
                 // Iterate through the top k ranks on the local node and sum them directly.
                 // Masks are also needed to avoid adding the same `dst_rank` repeatedly.
                 for (int hidden_idx = thread_id; hidden_idx < hidden_bf16_int4; hidden_idx += num_threads) {
                     float combined_values[kNumElemsPerInt4] = {0.0f};
-                    uint mask_rank = 0;
-                    bool add_flag = 0;
+                    // bool add_flag = 0;
                     #pragma unroll
-                    for (int i = 0; i < num_topk; ++ i) {
+                    for (int i = 0; i < NUM_MAX_NVL_PEERS; ++ i) {
+                        if (!(mask_rank & (1U << i))) continue;
                         // todo: record dst rank mask in dispatch, then no need to loop num_topk
                         // Therefore, there's no need to read the topk from the device memory num_topk times.
                         // This optimization should primarily be implemented in the cross-node part,
                         //  as it takes longer to send data and wait for the flag, leading to a bottleneck effect.
-                        auto reg_topk_idx = static_cast<int>(__ldg(responsible_topk + token_idx * num_topk + i));
-                        if (reg_topk_idx < 0) continue;
-                        const int dst_rank = reg_topk_idx / num_local_experts;
-
-                        if ((mask_rank & (1 << dst_rank)) || (dst_rank < local_low_rank) || (dst_rank >= local_high_rank)) continue;
-                        mask_rank |= 1 << dst_rank;
-                        add_flag = 1;
+                        const int dst_rank = local_low_rank + i;
+                        // add_flag = 1;
                         const uint64_t rdma_buffer_row_ptr = reinterpret_cast<uint64_t>(reinterpret_cast<uint8_t*>(rdma_send_x_vec) + (responsible_rank * num_max_dispatch_tokens_per_rank + token_idx) * num_bytes_per_slot);
                         // Can the Rocshmem layer call the IPC interface to obtain P2P addresses? This would reduce the number of if branches.
                         auto read_dst_p2p_ptr = get_nvl_buffer_p2p_ptr(
@@ -2632,7 +2638,7 @@ combine_ll_layered_opt(void* combined_x,
                         for (int j = 0; j < kNumElemsPerInt4; ++ j)
                             combined_values[j] += static_cast<float>(x_bf16[j]);
                     }
-                    if (add_flag) {
+                    // if (add_flag) {
                         auto combined_bf16 = reinterpret_cast<hip_bfloat16*>(combined_values);
                         #pragma unroll
                         for (int k = 0; k < kNumElemsPerInt4; ++k)
@@ -2640,7 +2646,7 @@ combine_ll_layered_opt(void* combined_x,
                         const int4 combined_int4 = *reinterpret_cast<int4*>(combined_values);
                         auto rdma_buffer_row = reinterpret_cast<int4*>(reinterpret_cast<uint8_t*>(rdma_recv_x_vec) + (loop_node * num_max_dispatch_tokens_per_rank + token_idx) * num_bytes_per_slot);
                         rdma_buffer_row[hidden_idx] = combined_int4;
-                    }
+                    // }
                 }
             }
         }
@@ -2761,7 +2767,7 @@ LOW_LATENCY_COMBINE_RECV:
 
 void combine_ll_layered_opt(void* combined_x,
                             void* rdma_recv_x, int64_t* rdma_recv_flag, int64_t* rdma_node_recv_flag, void* rdma_send_x,
-                            const void* x, const int64_t* topk_idx, const float* topk_weights, const int64_t* other_node_topk_idx, int* node_tokens,
+                            const void* x, const int64_t* topk_idx, const float* topk_weights, const uint32_t* node_topk_froward_rank_mask, int* node_tokens,
                             const int64_t* src_info, const float* weight_info, int* recv_token_unique_counter, int64_t* recv_token_meta,
                             const int64_t* layout_range,
                             int* global_atomic_counter, int* atomic_counter_per_node,
@@ -2800,7 +2806,7 @@ void combine_ll_layered_opt(void* combined_x,
     LAUNCH_KERNEL_NON_COOPERATIVE(&cfg, combine_func, \
         combined_x, \
         rdma_recv_x, rdma_recv_flag, rdma_node_recv_flag, rdma_send_x, \
-        x, topk_idx, topk_weights, other_node_topk_idx, node_tokens, src_info, weight_info, layout_range, \
+        x, topk_idx, topk_weights, node_topk_froward_rank_mask, node_tokens, src_info, weight_info, layout_range, \
         global_atomic_counter, \
         recv_token_unique_counter, \
         recv_token_meta, \
