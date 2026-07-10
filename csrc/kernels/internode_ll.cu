@@ -202,6 +202,17 @@ internode_ll_long_atomic_add(long* dest, const long &value,
 #endif // defined(FORCE_DUSHMEM_API)
 }
 
+__device__ __forceinline__ void
+internode_ll_long_atomic_add_thread(long* dest, const long &value,
+                                    int num_ranks, int dst_rank, int expert_idx) {
+#if defined(ROCM_DISABLE_MULTIQP)
+    internode::shmem_long_atomic_add(dest, value, dst_rank);
+#else
+    internode::shmem_long_atomic_add_dp_thread(dest, value,
+        (expert_idx + 1) * num_ranks + dst_rank, dst_rank);
+#endif
+}
+
 template <int kQuantType, int kNumElemsPerRead, typename SrcT, typename DstT>
 __forceinline__ __device__ void pack_quantized_values(
     const SrcT* src_values, float scale, DstT& dst_vec) {
@@ -1658,7 +1669,7 @@ dispatch_ll_layered_opt(void* packed_recv_x, void* packed_recv_x_scales,
         if (lane_id == 0) {
             // Notify the peer node of the same rank
             int64_t* dst_flag_ptr =(rdma_node_recv_flag + local_node);
-            internode_ll_long_atomic_add(dst_flag_ptr, -num_tokens - 1, num_ranks, dst_rank, warp_id); // use warp_id qp
+            internode_ll_long_atomic_add_thread(dst_flag_ptr, -num_tokens - 1, num_ranks, dst_rank, warp_id); // use warp_id qp
 
         }
     }
@@ -1740,7 +1751,11 @@ LOW_LATENCY_DISPATCH_RECV:
                             atomicOr(this_node_forward_rank_mask + token_idx, bit);
                         }
                     }
-                    __threadfence_system();
+                    // __threadfence_system();
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    __builtin_amdgcn_s_waitcnt(0);
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    asm volatile("s_barrier");
                     if (thread_id == 0)
                         atomic_add_release_global(atomic_finish_counter_per_expert + dst_expert_idx, 1);
                 }
@@ -1913,7 +1928,11 @@ LOW_LATENCY_DISPATCH_RECV:
                             atomicOr(this_node_forward_rank_mask + token_idx, bit);
                         }
                     }
-                    __threadfence_system();
+                    // __threadfence_system();
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    __builtin_amdgcn_s_waitcnt(0);
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    asm volatile("s_barrier");
                     if (thread_id == 0)
                         atomic_add_release_global(atomic_finish_counter_per_expert + dst_expert_idx + expert_offset, 1);
                 }
@@ -2525,7 +2544,7 @@ combine_ll_layered_opt(void* combined_x,
             // Notify the peer node of the same rank
             int64_t* dst_flag_ptr =(rdma_node_recv_flag + local_node);
             if (lane_id == 0) {
-                internode_ll_long_atomic_add(dst_flag_ptr, 1, num_ranks, dst_rank, remote_node); // use remote_node qp
+                internode_ll_long_atomic_add_thread(dst_flag_ptr, 1, num_ranks, dst_rank, remote_node); // use remote_node qp
 
             }
         }

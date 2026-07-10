@@ -146,6 +146,11 @@ __device__ inline void shmem_long_atomic_add_dp(
     long *dest, long value, int qp_idx, int pe) {
     rocshmem::rocshmem_long_atomic_add_dp(dest, value, qp_idx, pe);
 }
+
+__device__ inline void shmem_long_atomic_add_dp_thread(
+    long *dest, long value, int qp_idx, int pe) {
+    rocshmem::rocshmem_long_atomic_add_dp_thread(dest, value, qp_idx, pe);
+}
 #endif
 
 #if !defined(ROCM_DISABLE_CTX)
