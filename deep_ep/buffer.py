@@ -139,6 +139,7 @@ class Buffer:
         enable_ll_layered_opt = self.is_ll_layered_opt_enabled(self.group_size)
         enable_ll_layered = self.is_ll_layered_enabled(self.group_size)
         ll_layered_opt_token_nums_threshold = self.ll_layered_opt_token_nums_threshold()
+        self.enable_ll_layered = enable_ll_layered
 
         if enable_ll_layered_opt and enable_shrink:
             print("DeepEP [ERROR] not support shrink, disable it", flush=True)

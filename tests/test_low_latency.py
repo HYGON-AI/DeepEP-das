@@ -647,7 +647,7 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                             allow_mnnvl=args.allow_mnnvl,
                             enable_combine_overlap=enable_combine_overlap,
                             )
-    print("deep_ep 初始化完成", flush=True)
+    print("deep_ep 初始化完成")
 
     if (deep_ep.Buffer.is_ll_layered_enabled(num_ranks)):
         quant_type = args.quant_type

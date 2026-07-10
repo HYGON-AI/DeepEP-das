@@ -1504,6 +1504,8 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
 
     auto packed_recv_weights_info = std::optional<torch::Tensor>(); // The last line is used to record the meaningful location of local experts.
     auto recv_token_unique_counter = std::optional<torch::Tensor>(); // only one
+    auto node_topk_froward_rank_mask = std::optional<torch::Tensor>();
+    auto node_tokens = std::optional<torch::Tensor>(); // only one
     auto recv_token_meta = std::optional<torch::Tensor>();
 
     if (enable_ll_layered) {
@@ -1596,8 +1598,7 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
         std::optional<EventHandle> event;
         if (async)
             event = EventHandle(launch_stream);
-        return {packed_recv_x, packed_recv_x_scales, packed_recv_count, packed_recv_src_info,
-		packed_recv_weights_info, recv_token_unique_counter, recv_token_meta, packed_recv_layout_range, event, std::nullopt};
+        return {packed_recv_x, packed_recv_x_scales, packed_recv_count, packed_recv_src_info, packed_recv_weights_info, recv_token_unique_counter, recv_token_meta, node_topk_froward_rank_mask, node_tokens, packed_recv_layout_range, event, std::nullopt};
     }
 
     // Buffer control
@@ -1647,9 +1648,7 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
     int* recv_token_unique_map_ptr = nullptr;
     int* recv_token_unique_counter_ptr = nullptr;
     int64_t* recv_token_meta_ptr = nullptr;
-    auto node_topk_froward_rank_mask = std::optional<torch::Tensor>();
     uint32_t* node_topk_froward_rank_mask_ptr = nullptr;
-    auto node_tokens = std::optional<torch::Tensor>(); // only one
     int* node_tokens_ptr = nullptr;
 
     // Allocate column-majored scales
