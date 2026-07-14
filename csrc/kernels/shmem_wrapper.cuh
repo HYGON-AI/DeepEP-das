@@ -74,13 +74,10 @@ __host__ inline int shmem_my_pe(){
     return rocshmem::rocshmem_my_pe();
 }
 
-// __host__ inline void shmem_free(void *ptr){
-//     rocshmem::rocshmem_free(ptr);
-__host__ inline void shmem_free(void *ptr1, void *ptr2){
-    rocshmem::rocshmem_free(ptr1, ptr2);
+__host__ inline void shmem_free(void *ptr_xdp, void *ptr_hdp){
+    rocshmem::rocshmem_free(ptr_xdp, ptr_hdp);
 }
 
-// __host__ inline void* shmem_align(const size_t alignment, const size_t size) {
 __host__ inline std::pair<void*, void*> shmem_align(const size_t alignment, const size_t size) {
     auto alloc_size = ALIGN(size, alignment);
     return rocshmem::rocshmem_malloc(alloc_size);

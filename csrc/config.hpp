@@ -235,8 +235,8 @@ struct LowLatencyLayout {
         // NOTES: we still leave some space for distinguishing dispatch/combine buffer,
         // so you may see some parameters are duplicated
         for (int i = 0; i < 2; ++i) {
-            const size_t send_buffer_offset = send_total_bytes * i;
-            const size_t recv_buffer_offset = recv_total_bytes * i;
+            const size_t send_buffer_offset = send_buffer_bytes * i;
+            const size_t recv_buffer_offset = (recv_buffer_bytes + signaling_buffer_bytes_aligned + signaling_node_buffer_bytes_aligned) * i;
             const size_t signaling_offset = recv_buffer_offset;
             const size_t send_offset = send_buffer_offset;
             const size_t recv_offset = signaling_offset + signaling_buffer_bytes_aligned;
