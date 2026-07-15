@@ -87,6 +87,10 @@ __host__ inline void* shmem_ptr(const void *dest, int pe) {
     return rocshmem::rocshmem_ptr(dest, pe);
 }
 
+__host__ inline void* shmem_ptr_hdp(const void *dest, int pe) {
+    return rocshmem::rocshmem_ptr_hdp(dest, pe);
+}
+
 __host__ inline void shmem_finalize() {
     rocshmem::rocshmem_finalize();
 }

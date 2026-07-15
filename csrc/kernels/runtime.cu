@@ -84,6 +84,10 @@ void *ptr(const void *dest, int pe) {
     return shmem_ptr(dest, pe);
 }
 
+void *ptr_hdp(const void *dest, int pe) {
+    return shmem_ptr_hdp(dest, pe);
+}
+
 void free(void *ptr_xdp, void *ptr_hdp) {
     shmem_free(ptr_xdp, ptr_hdp);
 }

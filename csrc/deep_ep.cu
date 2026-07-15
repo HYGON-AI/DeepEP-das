@@ -452,11 +452,12 @@ void Buffer::sync(const std::vector<int>                                &device_
             for (int i = 0; i < NUM_MAX_NVL_PEERS; ++i) {
                 const int peer_rank = local_base_rank + i;
                 nvl_buffer_ptrs[i] = peer_rank < num_ranks ? internode::ptr(rdma_buffer_ptr, peer_rank) : nullptr;
+                nvl_buffer_ptrs[NUM_MAX_NVL_PEERS + i] = peer_rank < num_ranks ? internode::ptr_hdp(rdma_buffer_ptr_hdp, peer_rank) : nullptr;
             }
             CUDA_CHECK(hipMalloc(reinterpret_cast<void**>(&nvl_buffer_ptrs_gpu),
-                                 sizeof(void*) * NUM_MAX_NVL_PEERS));
+                                 sizeof(void*) * 2 * NUM_MAX_NVL_PEERS));
             CUDA_CHECK(hipMemcpy(nvl_buffer_ptrs_gpu, nvl_buffer_ptrs,
-                                 sizeof(void*) * NUM_MAX_NVL_PEERS, hipMemcpyHostToDevice));
+                                 sizeof(void*) * 2 * NUM_MAX_NVL_PEERS, hipMemcpyHostToDevice));
         }
 
         // Barrier
@@ -1704,7 +1705,7 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
                                 num_tokens, hidden, num_max_dispatch_tokens_per_rank,
                                 num_topk, num_experts, rank, num_ranks, curr_xdp_reg,
                                 nvl_buffer_ptrs_gpu, buffer_idx, buffer.signaling_buffer_bytes_aligned,
-                                buffer.send_buffer_bytes, buffer.buffer_bytes,
+                                buffer.send_buffer_bytes, buffer.send_buffer_stride, buffer.recv_buffer_stride,
                                 quant_type, quant_group_size, fp8_round_scale,
                                 workspace, num_device_sms, launch_stream, phases);
         };
@@ -1939,7 +1940,7 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
                                   num_combined_tokens, hidden, num_max_dispatch_tokens_per_rank,
                                   num_topk, num_experts, rank, num_ranks, curr_xdp_reg,
                                   nvl_buffer_ptrs_gpu, buffer_idx, buffer.signaling_buffer_bytes_aligned,
-                                  buffer.send_buffer_bytes, buffer.buffer_bytes,
+                                  buffer.send_buffer_bytes, buffer.send_buffer_stride, buffer.recv_buffer_stride,
                                   workspace, num_device_sms, num_sms, launch_stream,
                                   phases);
         };

@@ -110,11 +110,11 @@ struct LowLatencyBuffer {
     int num_clean_int = 0;
     int num_clean_node_int = 0;
 
-    size_t buffer_offset = 0;
-    size_t buffer_bytes = 0;
     size_t signaling_buffer_bytes_aligned = 0;
     size_t send_buffer_bytes = 0;
+    size_t send_buffer_stride = 0;
     size_t recv_buffer_bytes = 0;
+    size_t recv_buffer_stride = 0;
     size_t signaling_node_buffer_bytes_aligned = 0;
 
     void* dispatch_rdma_send_buffer = nullptr;
@@ -184,13 +184,16 @@ struct LowLatencyLayout {
         size_t combine_send_buffer_bytes =
             num_experts * num_max_dispatch_tokens_per_rank * num_bytes_per_combine_msg;
         if (enable_ll_layered_opt && (ll_layered_opt_token_nums_threshold <= 0)) {
-            dispatch_send_buffer_bytes = num_nodes * num_max_dispatch_tokens_per_rank * (num_bytes_per_dispatch_msg_ll_opt +
-                            num_topk * sizeof(int64_t) + num_topk * sizeof(float)); // token + topk_idx + topk_weights
-            combine_send_buffer_bytes = num_ranks * num_max_dispatch_tokens_per_rank * num_bytes_per_combine_msg_ll_opt;
+            // only local node
+            dispatch_send_buffer_bytes = num_max_dispatch_tokens_per_rank * (num_bytes_per_dispatch_msg_ll_opt +
+                num_topk * sizeof(int64_t) + num_topk * sizeof(float)); // token + topk_idx + topk_weights
+            combine_send_buffer_bytes = num_ranks * num_max_dispatch_tokens_per_rank * num_bytes_per_combine_msg_ll_opt +
+                num_nodes * num_max_dispatch_tokens_per_rank * num_bytes_per_combine_msg_ll_opt;
         } else if (enable_ll_layered_opt && ll_layered_opt_token_nums_threshold > 0) {
-            dispatch_send_buffer_bytes = std::max(dispatch_send_buffer_bytes, num_nodes * num_max_dispatch_tokens_per_rank * (num_bytes_per_dispatch_msg_ll_opt +
+            dispatch_send_buffer_bytes = std::max(dispatch_send_buffer_bytes, num_max_dispatch_tokens_per_rank * (num_bytes_per_dispatch_msg_ll_opt +
                 num_topk * sizeof(int64_t) + num_topk * sizeof(float)));
-            combine_send_buffer_bytes = std::max(combine_send_buffer_bytes, num_ranks * num_max_dispatch_tokens_per_rank * num_bytes_per_combine_msg_ll_opt);
+            combine_send_buffer_bytes = std::max(combine_send_buffer_bytes, num_ranks * num_max_dispatch_tokens_per_rank * num_bytes_per_combine_msg_ll_opt +
+                    num_nodes * num_max_dispatch_tokens_per_rank * num_bytes_per_combine_msg_ll_opt);
         }
         size_t send_buffer_bytes = std::max(dispatch_send_buffer_bytes, combine_send_buffer_bytes);
         EP_HOST_ASSERT(send_buffer_bytes % sizeof(int4) == 0);
@@ -198,13 +201,15 @@ struct LowLatencyLayout {
         // Symmetric receive buffers
         // TODO: optimize memory usages
         size_t dispatch_recv_data_buffer_bytes =
-            num_experts * num_max_dispatch_tokens_per_rank * num_bytes_per_dispatch_msg;
+            num_experts * num_max_dispatch_tokens_per_rank * num_bytes_per_dispatch_msg_ll_opt;
         size_t combine_recv_buffer_bytes =
             num_experts * num_max_dispatch_tokens_per_rank * num_bytes_per_combine_msg;
         if (enable_ll_layered_opt && (ll_layered_opt_token_nums_threshold <= 0)) {
-            combine_recv_buffer_bytes = num_nodes * num_nodes * num_max_dispatch_tokens_per_rank * num_bytes_per_combine_msg_ll_opt;
+            combine_recv_buffer_bytes = num_nodes * num_max_dispatch_tokens_per_rank * num_bytes_per_combine_msg_ll_opt; // Weighted summation from each node
+            dispatch_recv_data_buffer_bytes += (num_nodes) * dispatch_send_buffer_bytes;
         } else if (enable_ll_layered_opt && ll_layered_opt_token_nums_threshold > 0) {
-            combine_recv_buffer_bytes = std::max(combine_recv_buffer_bytes, num_nodes * num_nodes * num_max_dispatch_tokens_per_rank * num_bytes_per_combine_msg_ll_opt);
+            combine_recv_buffer_bytes = std::max(combine_recv_buffer_bytes, num_nodes * num_max_dispatch_tokens_per_rank * num_bytes_per_combine_msg_ll_opt);
+            dispatch_recv_data_buffer_bytes += (num_nodes) * dispatch_send_buffer_bytes;
         }
         size_t recv_buffer_bytes =
             std::max(dispatch_recv_data_buffer_bytes, combine_recv_buffer_bytes);
@@ -227,16 +232,18 @@ struct LowLatencyLayout {
 
         const size_t buffer_bytes = signaling_buffer_bytes_aligned + send_buffer_bytes +
                                     recv_buffer_bytes + signaling_node_buffer_bytes_aligned;
-        send_total_bytes = send_buffer_bytes * 2;
-        recv_total_bytes = (recv_buffer_bytes + signaling_buffer_bytes_aligned + signaling_node_buffer_bytes_aligned) * 2;
+        size_t send_buffer_stride = send_buffer_bytes;
+        size_t recv_buffer_stride = recv_buffer_bytes + signaling_buffer_bytes_aligned + signaling_node_buffer_bytes_aligned;
+        send_total_bytes = send_buffer_stride * 2;
+        recv_total_bytes = recv_buffer_stride * 2;
         total_bytes += max(send_total_bytes, recv_total_bytes);
 
         // Assign pointers
         // NOTES: we still leave some space for distinguishing dispatch/combine buffer,
         // so you may see some parameters are duplicated
         for (int i = 0; i < 2; ++i) {
-            const size_t send_buffer_offset = send_buffer_bytes * i;
-            const size_t recv_buffer_offset = (recv_buffer_bytes + signaling_buffer_bytes_aligned + signaling_node_buffer_bytes_aligned) * i;
+            const size_t send_buffer_offset = send_buffer_stride * i;
+            const size_t recv_buffer_offset = recv_buffer_stride * i;
             const size_t signaling_offset = recv_buffer_offset;
             const size_t send_offset = send_buffer_offset;
             const size_t recv_offset = signaling_offset + signaling_buffer_bytes_aligned;
@@ -244,11 +251,11 @@ struct LowLatencyLayout {
             buffers[i] = {
                 static_cast<int>(signaling_buffer_bytes / sizeof(int64_t)),
                 num_nodes,
-                recv_buffer_offset,
-                recv_total_bytes,
                 signaling_buffer_bytes_aligned,
                 send_buffer_bytes,
+                send_buffer_stride,
                 recv_buffer_bytes,
+                recv_buffer_stride,
                 signaling_node_buffer_bytes_aligned,
                 // dispatch：send_buffer + recv_buffer + recv_count
                 advance(rdma_buffer_hdp, send_offset),
