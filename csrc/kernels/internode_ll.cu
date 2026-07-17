@@ -1730,7 +1730,7 @@ LOW_LATENCY_DISPATCH_RECV:
                         + rank * num_max_dispatch_tokens_per_rank * num_bytes_per_msg
                         + slot_idx * num_bytes_per_msg;
 
-                    const auto dst_p2p_ptr = get_nvl_buffer_p2p_ptr(
+                    const auto dst_p2p_ptr = dst_rank == rank ? dst_ptr : get_nvl_buffer_p2p_ptr(
                         nvl_buffer_ptrs_shared, dst_rank, low_latency_buffer_idx,
                         send_buffer_stride, recv_buffer_stride,
                         signaling_buffer_bytes_aligned,
@@ -1909,7 +1909,7 @@ LOW_LATENCY_DISPATCH_RECV:
                         + (rank + rank_offset) * num_max_dispatch_tokens_per_rank * num_bytes_per_msg
                         + slot_idx * num_bytes_per_msg;
 
-                    const auto dst_p2p_ptr = get_nvl_buffer_p2p_ptr(
+                    const auto dst_p2p_ptr = dst_rank == rank ? dst_ptr : get_nvl_buffer_p2p_ptr(
                         nvl_buffer_ptrs_shared, dst_rank, low_latency_buffer_idx,
                         send_buffer_stride, recv_buffer_stride,
                         signaling_buffer_bytes_aligned,
@@ -2039,7 +2039,7 @@ LOW_LATENCY_DISPATCH_RECV:
         }
 
         auto dst_ptr = reinterpret_cast<uint64_t>(rdma_recv_count + dst_expert_local_idx * num_ranks + rank + rank_offset);
-        auto dst_p2p_ptr = get_nvl_buffer_p2p_ptr(
+        auto dst_p2p_ptr =  dst_rank == rank ? dst_ptr : get_nvl_buffer_p2p_ptr(
             nvl_buffer_ptrs_shared, dst_rank, low_latency_buffer_idx,
             send_buffer_stride, recv_buffer_stride, 0,
             reinterpret_cast<uint64_t>(rdma_recv_count), dst_ptr);
@@ -2310,6 +2310,8 @@ combine_ll_layered_opt(void* combined_x,
     const auto local_node = rank / 8;
     const auto num_local_node_experts = num_experts / nodes_nums;
     __shared__ uint32_t shared_mask_rank;
+    // __shared__ int64_t shared_meta;
+    // __shared__ uint32_t shared_expert_mask;
     __shared__ uint64_t nvl_buffer_ptrs_shared[2 * NUM_MAX_NVL_PEERS];
     if (thread_id < 2 * NUM_MAX_NVL_PEERS)
         nvl_buffer_ptrs_shared[thread_id] = reinterpret_cast<uint64_t>(nvl_buffer_ptrs[thread_id]);
@@ -2342,7 +2344,21 @@ combine_ll_layered_opt(void* combined_x,
         const int all_loop_token_nums = __ldg(recv_token_unique_counter); // Thread 0 reads data and saves it using LDS.
         for (int token_local_idx = sm_id; token_local_idx < all_loop_token_nums; token_local_idx += num_sms)
         {
-            // TODO: Thread 0 reads data and saves it using LDS.
+            // if (thread_id == 0) {
+            //     shared_meta = recv_token_meta[token_local_idx];
+            //     const int dst_rank = static_cast<int>(shared_meta & 0xffffffff);
+            //     const int token_src_idx = static_cast<int>(shared_meta >> 32);
+            //     const int flat_idx = dst_rank * num_max_dispatch_tokens_per_rank + token_src_idx;
+            //     const unsigned int* weights_expert_mask = reinterpret_cast<const unsigned int*>(src_info + num_local_experts * num_ranks * num_max_dispatch_tokens_per_rank);
+            //     shared_expert_mask = __ldg(weights_expert_mask + flat_idx);
+            // }
+            // __syncthreads();
+            // const int64_t meta        = shared_meta;
+            // const int  dst_rank    = static_cast<int>(meta & 0xffffffff);
+            // const int  token_src_idx = static_cast<int>(meta >> 32);
+            // const int  flat_idx           = dst_rank * num_max_dispatch_tokens_per_rank + token_src_idx;
+            // const unsigned int  expert_mask = shared_expert_mask;
+
             const int64_t meta        = recv_token_meta[token_local_idx];
             const int  dst_rank    = static_cast<int>(meta & 0xffffffff);
             const int  token_src_idx = static_cast<int>(meta >> 32);
@@ -2407,9 +2423,9 @@ combine_ll_layered_opt(void* combined_x,
     // P2P read reads data for all ranks it is responsible for: rank and peer rank of all nodes
     // Inter-node synchronization is required to ensure data （rdma send） for other ranks is ready.
     // TODO: Try using only 8 threads for one warp only in block 0, or using 8 warps only in block 0.
-    if (sm_id < 8 && thread_id == 0) {
+    if (sm_id == 0 && warp_id < 8 && lane_id == 0 && warp_id != (rank % 8)) {
         // It is responsible for notifying dst_rank on this node that the local `dst_rank` data (in rdma send) is ready.
-        const auto dst_rank = local_node * 8 + sm_id;
+        const auto dst_rank = local_node * 8 + warp_id;
         auto dst_ptr = reinterpret_cast<uint64_t>(rdma_recv_flag + rank);
         auto dst_p2p_ptr = get_nvl_buffer_p2p_ptr(
             nvl_buffer_ptrs_shared, dst_rank, low_latency_buffer_idx,
@@ -2512,12 +2528,12 @@ combine_ll_layered_opt(void* combined_x,
                 if (mask_rank == 0) continue;
                 for (int hidden_idx = thread_id; hidden_idx < hidden_bf16_int4; hidden_idx += num_threads) {
                     float combined_values[kNumElemsPerInt4] = {0.0f};
+                    const uint64_t rdma_buffer_row_ptr = reinterpret_cast<uint64_t>(reinterpret_cast<uint8_t*>(rdma_send_x_vec) + (responsible_rank * num_max_dispatch_tokens_per_rank + token_idx) * num_bytes_per_slot);
                     #pragma unroll
                     for (int i = 0; i < NUM_MAX_NVL_PEERS; ++ i) {
                         if (!(mask_rank & (1U << i))) continue;
                         const int dst_rank = local_low_rank + i;
-                        const uint64_t rdma_buffer_row_ptr = reinterpret_cast<uint64_t>(reinterpret_cast<uint8_t*>(rdma_send_x_vec) + (responsible_rank * num_max_dispatch_tokens_per_rank + token_idx) * num_bytes_per_slot);
-                        auto read_dst_p2p_ptr = get_nvl_buffer_p2p_ptr(
+                        auto read_dst_p2p_ptr = dst_rank == rank ? rdma_buffer_row_ptr : get_nvl_buffer_p2p_ptr(
                             nvl_buffer_ptrs_shared, dst_rank, low_latency_buffer_idx,
                             send_buffer_stride, recv_buffer_stride, 0,
                             reinterpret_cast<uint64_t>(rdma_send_x), rdma_buffer_row_ptr, true);
@@ -2577,14 +2593,14 @@ combine_ll_layered_opt(void* combined_x,
                 __syncthreads();
                 uint32_t mask_rank = shared_mask_rank;
                 if (mask_rank == 0) continue;
+                const uint64_t rdma_buffer_row_ptr = reinterpret_cast<uint64_t>(reinterpret_cast<uint8_t*>(rdma_send_x_vec) + (responsible_rank * num_max_dispatch_tokens_per_rank + token_idx) * num_bytes_per_slot);
                 for (int hidden_idx = thread_id; hidden_idx < hidden_bf16_int4; hidden_idx += num_threads) {
                     float combined_values[kNumElemsPerInt4] = {0.0f};
                     #pragma unroll
                     for (int i = 0; i < NUM_MAX_NVL_PEERS; ++ i) {
                         if (!(mask_rank & (1U << i))) continue;
                         const int dst_rank = local_low_rank + i;
-                        const uint64_t rdma_buffer_row_ptr = reinterpret_cast<uint64_t>(reinterpret_cast<uint8_t*>(rdma_send_x_vec) + (responsible_rank * num_max_dispatch_tokens_per_rank + token_idx) * num_bytes_per_slot);
-                        auto read_dst_p2p_ptr = get_nvl_buffer_p2p_ptr(
+                        auto read_dst_p2p_ptr = dst_rank == rank ? rdma_buffer_row_ptr : get_nvl_buffer_p2p_ptr(
                             nvl_buffer_ptrs_shared, dst_rank, low_latency_buffer_idx,
                             send_buffer_stride, recv_buffer_stride, 0,
                             reinterpret_cast<uint64_t>(rdma_send_x), rdma_buffer_row_ptr, true);
