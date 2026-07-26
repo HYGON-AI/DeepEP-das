@@ -627,14 +627,16 @@ void dispatch(void* packed_recv_x, void* packed_recv_x_scales,
               void* workspace, int num_device_sms,
               hipStream_t stream, int phases) {
     constexpr int kMaxNumWarps = 16;
+    constexpr int kLayeredOptMinSms = 48;
+    constexpr int kLayeredOptMaxSms = 80;
     constexpr int kNumMaxTopK = 11;
-    const int num_warp_groups = ceil_div(num_experts, num_device_sms);
-    const int num_warps_per_group = kMaxNumWarps / num_warp_groups;
-    EP_HOST_ASSERT(num_warp_groups > 0 and num_warps_per_group > 0);
-    EP_HOST_ASSERT(kNumMaxTopK + 1 <= num_warp_groups * num_warps_per_group);
-
-    const auto num_warps = num_warp_groups * num_warps_per_group;
-    const auto num_sms = ceil_div(num_experts, num_warp_groups);
+    const auto ll_cfg = get_layered_opt_launch_config(
+        num_experts, num_ranks, num_device_sms,
+        kLayeredOptMinSms, kLayeredOptMaxSms, kNumMaxTopK, kMaxNumWarps);
+    const auto num_warp_groups = ll_cfg.num_warp_groups;
+    const auto num_warps_per_group = ll_cfg.num_warps_per_group;
+    const auto num_warps = ll_cfg.num_warps;
+    const auto num_sms = ll_cfg.num_sms;
     EP_HOST_ASSERT(num_topk <= kNumMaxTopK);
 
     // Workspace checks
@@ -734,7 +736,8 @@ combine(void* combined_x,
     constexpr int kNumMetaBytes = kNumDivisions * sizeof(__hip_bfloat162);
     constexpr int kNumSendLogFMTBytes = kNumMsgInt4ElemPerWarp * sizeof(int4);
     constexpr int kNumStages = 3;
-    constexpr int kLogFMTShmemSize = kMaxNumWarps * (kNumStages * kNumSendLogFMTBytes + kNumMetaBytes);
+    constexpr int kLogFMTShmemSize =
+        bSupportLogFMT ? kMaxNumWarps * (kNumStages * kNumSendLogFMTBytes + kNumMetaBytes) : 1;
     __shared__ uint8_t smem_buffer[kLogFMTShmemSize];
     /////////////////////////////////////////////
 
@@ -1081,16 +1084,25 @@ void combine(void* combined_x,
              bool use_logfmt,
              void* workspace, int num_device_sms, hipStream_t stream,
              int phases, bool zero_copy) {
-    constexpr int kMaxNumWarps = 8;
+    // Keep LogFMT on 8 warps; the non-LogFMT path does not use its LDS staging
+    // and can use 16 warps for expert=576/topk=10 layouts.
+    constexpr int kMaxNumWarpsLogFMT = 8;
+    constexpr int kMaxNumWarpsNoLogFMT = 16;
+    constexpr int kLayeredOptMinSms = 48;
+    constexpr int kLayeredOptMaxSms = 80;
     constexpr int kNumMaxTopk = 11;
-    const int num_warp_groups = ceil_div(num_experts, num_device_sms);
-    const int num_warps_per_group = kMaxNumWarps / num_warp_groups; // num_warps_per_group>1, "Requires more than one warp per group"
+    const int max_num_warps = use_logfmt ? kMaxNumWarpsLogFMT : kMaxNumWarpsNoLogFMT;
+    const auto ll_cfg = get_layered_opt_launch_config(
+        num_experts, num_ranks, num_device_sms,
+        kLayeredOptMinSms, kLayeredOptMaxSms, kNumMaxTopk, max_num_warps);
+    const auto num_warp_groups = ll_cfg.num_warp_groups;
+    const auto num_warps_per_group = ll_cfg.num_warps_per_group;
     const int num_recv_per_sm = ceil_div(num_combined_tokens, num_device_sms);
     EP_HOST_ASSERT(num_warp_groups > 0 and num_warps_per_group > 0 and num_recv_per_sm >= 0);
 
-    const auto num_warps = num_warp_groups * num_warps_per_group;
+    const auto num_warps = ll_cfg.num_warps;
     const auto num_sms =
-        max(ceil_div(num_experts, num_warp_groups), num_recv_per_sm == 0 ? 1 : ceil_div(num_combined_tokens, num_recv_per_sm));
+        max(ll_cfg.num_sms, num_recv_per_sm == 0 ? 1 : ceil_div(num_combined_tokens, num_recv_per_sm));
 
     // Check workspace
     auto atomic_clean_flag = reinterpret_cast<int*>(workspace);
@@ -1110,8 +1122,8 @@ void combine(void* combined_x,
 #define COMBINE_LAUNCH_CASE(hidden)                                            \
   {                                                                            \
     auto combine_func = use_logfmt ?                                           \
-         combine<true, hidden, kNumMaxTopk, kMaxNumWarps> :                    \
-         combine<false, hidden, kNumMaxTopk, kMaxNumWarps>;                    \
+         combine<true, hidden, kNumMaxTopk, kMaxNumWarpsLogFMT> :              \
+         combine<false, hidden, kNumMaxTopk, kMaxNumWarpsNoLogFMT>;             \
     LAUNCH_KERNEL_NON_COOPERATIVE(&cfg, combine_func,                          \
         combined_x, rdma_recv_x, rdma_recv_flag, rdma_send_x,                  \
         x, topk_idx, topk_weights, src_info, layout_range,                     \
