@@ -179,7 +179,6 @@ SOURCES=(
     "csrc/kernels/internode.cu"
     "csrc/kernels/internode_ll.cu"
     "csrc/kernels/internode_ll_layered.cu"
-    "csrc/kernels/moriep/moriep.cu"
 )
 
 # 初始化对象文件列表

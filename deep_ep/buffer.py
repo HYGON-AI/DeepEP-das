@@ -39,45 +39,6 @@ def _get_env_int(name: str, default: int = 0) -> int:
     except ValueError:
         raise ValueError(f"Invalid integer value for {name}: {value!r}")
 
-_FP8_E4M3_MAX = 448.0
-_FP8_E5M2_MAX = 57344.0
-
-def _quantize_low_latency_layered(
-    x: torch.Tensor,
-    quant_type: int,
-    quant_group_size: int,
-    fp8_round_scale: bool,
-) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-    if quant_type == 0:
-        return x, None
-
-    assert x.dtype == torch.bfloat16
-    assert x.dim() == 2 and x.is_contiguous()
-    assert quant_type in (1, 2, 4), "MoriEP layered path supports quant_type 1, 2 and 4"
-    assert not fp8_round_scale, "MoriEP layered path does not support fp8_round_scale yet"
-
-    num_tokens, hidden = x.shape
-    group_size = quant_group_size if quant_group_size > 0 else hidden
-    assert hidden % group_size == 0
-
-    xg = x.view(num_tokens, -1, group_size).float()
-    amax = xg.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6)
-
-    if quant_type == 1:
-        scale = 127.0 / amax
-        scale_inv = amax / 127.0
-        xq = torch.round(xg * scale).clamp(-127, 127).to(torch.int8)
-    elif quant_type == 2:
-        scale = _FP8_E4M3_MAX / amax
-        scale_inv = amax / _FP8_E4M3_MAX
-        xq = (xg * scale).clamp(-_FP8_E4M3_MAX, _FP8_E4M3_MAX).to(torch.float8_e4m3fn)
-    else:
-        scale = _FP8_E5M2_MAX / amax
-        scale_inv = amax / _FP8_E5M2_MAX
-        xq = (xg * scale).clamp(-_FP8_E5M2_MAX, _FP8_E5M2_MAX).to(torch.float8_e5m2)
-
-    return xq.view(num_tokens, hidden).contiguous(), scale_inv.squeeze(-1).contiguous()
-
 class Buffer:
     """
     The core expert-parallel (EP) communication buffers for Mixture of Experts (MoE) model, which supports:
@@ -146,9 +107,7 @@ class Buffer:
             self.is_ll_layered_opt_enabled(self.group_size) or
             self.is_ll_layered_develop_enabled(self.group_size)
         )
-        enable_ll_layered = self.is_ll_layered_enabled(self.group_size)
         ll_layered_opt_token_nums_threshold = self.ll_layered_opt_token_nums_threshold()
-        self.enable_ll_layered = enable_ll_layered
 
         if enable_ll_layered_opt and enable_shrink:
             print("DeepEP [ERROR] not support shrink, disable it", flush=True)
@@ -163,7 +122,7 @@ class Buffer:
             enable_shrink,
             enable_combine_overlap,
             enable_ll_layered_opt,
-            enable_ll_layered,
+            False,
             ll_layered_opt_token_nums_threshold
         )
 
@@ -284,17 +243,6 @@ class Buffer:
         return _get_env_bool("DEEPEP_ENABLE_LL_LAYERED_DEVELOP", False)
 
     @staticmethod
-    def is_ll_layered_enabled(group_size: int = 8) -> bool:
-        """
-        Resolve low-latency layered mode from the environment.
-
-        DEEPEP_ENABLE_LL_LAYERED_OPT accepts 1/0, true/false, yes/no, and on/off.
-        """
-        if group_size <= 8:
-            return False
-        return _get_env_bool("DEEPEP_ENABLE_MORI_EP_LL_LAYERED", False)
-
-    @staticmethod
     def ll_layered_opt_token_nums_threshold() -> bool:
         """
         When DEEPEP_ENABLE_LL_LAYERED_OPT is set, optimization will only be enabled if this environment variable
@@ -348,11 +296,11 @@ class Buffer:
             Buffer.is_ll_layered_opt_enabled(num_ranks) or
             Buffer.is_ll_layered_develop_enabled(num_ranks)
         )
-        enable_ll_layered = Buffer.is_ll_layered_enabled(num_ranks)
         ll_layered_opt_token_nums_threshold = Buffer.ll_layered_opt_token_nums_threshold()
         return deep_ep_cpp.get_low_latency_rdma_size_hint(
             num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts, 
-            quant_group_size, enable_ll_layered_opt, enable_ll_layered, ll_layered_opt_token_nums_threshold, num_topk
+            quant_group_size, enable_ll_layered_opt, False,
+            ll_layered_opt_token_nums_threshold, num_topk
         )
 
     def get_comm_stream(self) -> torch.Stream:
@@ -1046,18 +994,6 @@ class Buffer:
             event: the event after executing the kernel (valid only if `async_finish` is set).
             hook: the receiving hook function (valid only if `return_recv_hook` is set).
         """
-        runtime_x = x
-        runtime_x_scales = x_scales
-        if self.enable_ll_layered:
-            if isinstance(x, tuple):
-                runtime_x, runtime_x_scales = x
-            elif x_scales is None:
-                runtime_x, runtime_x_scales = _quantize_low_latency_layered(
-                    x, quant_type, quant_group_size, fp8_round_scale
-                )
-            else:
-                runtime_x = x
-
         opt_requested = _get_env_bool("DEEPEP_ENABLE_LL_LAYERED_OPT", False)
         develop_requested = _get_env_bool(
             "DEEPEP_ENABLE_LL_LAYERED_DEVELOP", False)
@@ -1072,8 +1008,8 @@ class Buffer:
             # selector chooses the dense/zero-peer/compact implementation.
             route_mode = select_low_latency_route(
                 self.group_size // 8,
-                int(runtime_x.size(1)),
-                int(runtime_x.size(0)),
+                int(x.size(1)),
+                int(x.size(0)),
                 ll_route_hint,
                 num_max_tokens=num_max_dispatch_tokens_per_rank,
                 num_topk=int(topk_idx.size(1)),
@@ -1090,13 +1026,13 @@ class Buffer:
             route_mode = LowLatencyRouteMode.LAYERED_OPT
 
         packed_recv_x, packed_recv_x_scales, packed_recv_count, packed_recv_src_info, packed_recv_weights_info, recv_token_unique_counter, recv_token_meta, recv_node_topk_froward_rank_mask, recv_node_tokens, packed_recv_layout_range, event, hook = \
-            self.runtime.low_latency_dispatch(runtime_x, topk_idx, topk_weight,
+            self.runtime.low_latency_dispatch(x, topk_idx, topk_weight,
                                               num_max_dispatch_tokens_per_rank, num_experts,
                                               quant_type, quant_group_size, fp8_round_scale,
-                                              async_finish, return_recv_hook, runtime_x_scales,
+                                              async_finish, return_recv_hook, x_scales,
                                               int(route_mode))
         handle = (packed_recv_src_info, packed_recv_weights_info, recv_token_unique_counter, recv_token_meta, recv_node_topk_froward_rank_mask, recv_node_tokens, packed_recv_layout_range, num_max_dispatch_tokens_per_rank, x.size(1), num_experts, int(route_mode))
-        tensors_to_record = (runtime_x, runtime_x_scales, topk_idx, topk_weight,
+        tensors_to_record = (x, x_scales, topk_idx, topk_weight,
                              packed_recv_x, packed_recv_x_scales, packed_recv_count,
                              packed_recv_src_info, packed_recv_layout_range)
 

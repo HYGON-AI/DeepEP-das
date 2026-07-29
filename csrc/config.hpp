@@ -278,21 +278,9 @@ struct LowLatencyLayout {
 };
 
 inline size_t get_low_latency_rdma_size_hint(int num_max_dispatch_tokens_per_rank, int hidden,
-                                             int num_ranks, int num_experts, int quant_group_size=0, bool enable_ll_layered_opt=false, bool enable_ll_layered=false, int ll_layered_opt_token_nums_threshold = 0, int num_topk=8) {
-    if (enable_ll_layered) {
-        const int scale_dim = quant_group_size > 0 ? hidden / quant_group_size : hidden / QUANTIZATION_GROUPSIZE;
-        const int scale_type_size = sizeof(float);
-        auto layout =
-            LowLatencyLayoutMori(nullptr, nullptr, num_max_dispatch_tokens_per_rank, hidden,
-                                 num_ranks, num_experts, num_topk,
-                                 scale_dim, scale_type_size);
-        auto hdp_bytes_aligned =
-            ((layout.total_hdp_bytes + NUM_BUFFER_ALIGNMENT_BYTES - 1) /
-             NUM_BUFFER_ALIGNMENT_BYTES) * NUM_BUFFER_ALIGNMENT_BYTES;
-        auto num_bytes = hdp_bytes_aligned + layout.total_xdp_bytes;
-        return ((num_bytes + NUM_BUFFER_ALIGNMENT_BYTES) / NUM_BUFFER_ALIGNMENT_BYTES) *
-               NUM_BUFFER_ALIGNMENT_BYTES;
-    }
+                                             int num_ranks, int num_experts, int quant_group_size=0, bool enable_ll_layered_opt=false,
+                                             bool reserved_layered_backend=false, int ll_layered_opt_token_nums_threshold = 0, int num_topk=8) {
+    (void)reserved_layered_backend;
     auto num_bytes =
         LowLatencyLayout(nullptr, nullptr, num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts,
         quant_group_size, enable_ll_layered_opt, ll_layered_opt_token_nums_threshold, num_topk)

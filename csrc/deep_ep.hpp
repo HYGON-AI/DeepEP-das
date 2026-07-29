@@ -40,34 +40,6 @@ private:
     int  low_latency_buffer_idx_hdp = 0;
     bool low_latency_mode       = false;
 
-    // MoriEP low-latency layered runtime state
-    int mori_num_tokens = 0;
-    int mori_hidden = 0;
-    int mori_num_topk = 0;
-    int mori_num_local_experts = 0;
-    int mori_num_experts = 0;
-    int mori_num_max_dispatch_tokens_per_rank = 0;
-    int mori_scale_dim = 0;
-    int mori_scale_bytes = 0;
-    int mori_gpu_per_node = NUM_MAX_NVL_PEERS;
-    int mori_num_nodes = 0;
-    int mori_num_qps_per_rank = 4;
-    int64_t* mori_disp_dest_tok_id_map = nullptr;
-    int64_t* mori_inter_node_disp_send_map = nullptr;
-    int64_t* mori_inter_node_disp_dest_tok_id_map = nullptr;
-    int64_t* mori_disp_tok_to_ep_slot_map = nullptr;
-    index_t* mori_block_flag_counter = nullptr;
-    index_t* mori_dest_pe_token_counter = nullptr;
-    int64_t* mori_inter_node_blocks_barrier = nullptr;
-    index_t* mori_total_recv_token_num = nullptr;
-    int64_t* mori_cross_device_barrier_flag = nullptr;
-    int64_t* mori_dispatch_grid_barrier = nullptr;
-    int64_t* mori_combine_grid_barrier = nullptr;
-    int64_t* mori_inter_node_chunk_flag_combine = nullptr;
-    int* mori_standard_packed_recv_count = nullptr;
-    void ensure_moriep_low_latency_state(int num_max_dispatch_tokens_per_rank, int hidden, int num_topk, int num_experts, int scale_dim, int scale_bytes);
-    void destroy_moriep_low_latency_state();
-
     // NVLink Buffer
     int64_t num_nvl_bytes;
     void   *buffer_ptrs[NUM_MAX_NVL_PEERS] = {nullptr};
@@ -85,7 +57,6 @@ private:
     bool enable_shrink = false;
     bool enable_ll_layered_opt = false;
     bool enable_combine_overlap = false;
-    bool enable_ll_layered = false;
     int* mask_buffer_ptr = nullptr;
     int* sync_buffer_ptr = nullptr;
     int ll_layered_opt_token_nums_threshold = 32;
@@ -132,7 +103,8 @@ private:
 public:
     Buffer(int rank, int num_ranks, int64_t num_nvl_bytes, int64_t num_rdma_bytes,
            bool low_latency_mode, bool explicitly_destroy, bool enable_shrink, 
-           bool enable_combine_overlap, bool enable_ll_layered_opt = false, bool enable_ll_layered = false, int ll_layered_opt_token_nums_threshold = 32);
+           bool enable_combine_overlap, bool enable_ll_layered_opt = false,
+           bool reserved_layered_backend = false, int ll_layered_opt_token_nums_threshold = 32);
 
     ~Buffer() noexcept(false);
 
