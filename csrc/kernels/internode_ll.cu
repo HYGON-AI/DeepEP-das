@@ -123,7 +123,7 @@ inline LayeredOptLaunchConfig get_layered_opt_launch_config(int num_experts, int
         const int num_warps = num_warp_groups * num_warps_per_group;
         if (num_warps_per_group > 0 and
             num_local_node_experts % num_warp_groups == 0 and
-            max_num_topk + 1 <= num_warps and num_warps >= nodes_nums) { // If num_warps is less than nodes_nums, the first warp of a different block can also be used to initiate an IBGDA task.
+            max_num_topk <= num_warps and num_warps >= nodes_nums) { // If num_warps is less than nodes_nums, the first warp of a different block can also be used to initiate an IBGDA task.
             return {effective_num_sms, num_warp_groups, num_warps_per_group, num_warps};
         }
     }
@@ -629,7 +629,7 @@ void dispatch(void* packed_recv_x, void* packed_recv_x_scales,
     constexpr int kMaxNumWarps = 16;
     constexpr int kLayeredOptMinSms = 48;
     constexpr int kLayeredOptMaxSms = 80;
-    constexpr int kNumMaxTopK = 11;
+    constexpr int kNumMaxTopK = 16;
     const auto ll_cfg = get_layered_opt_launch_config(
         num_experts, num_ranks, num_device_sms,
         kLayeredOptMinSms, kLayeredOptMaxSms, kNumMaxTopK, kMaxNumWarps);
@@ -1090,7 +1090,7 @@ void combine(void* combined_x,
     constexpr int kMaxNumWarpsNoLogFMT = 16;
     constexpr int kLayeredOptMinSms = 48;
     constexpr int kLayeredOptMaxSms = 80;
-    constexpr int kNumMaxTopk = 11;
+    constexpr int kNumMaxTopk = 16;
     const int max_num_warps = use_logfmt ? kMaxNumWarpsLogFMT : kMaxNumWarpsNoLogFMT;
     const auto ll_cfg = get_layered_opt_launch_config(
         num_experts, num_ranks, num_device_sms,
@@ -1561,7 +1561,7 @@ dispatch_ll_layered_opt(void* packed_recv_x, void* packed_recv_x_scales,
     // copy token and topk to Symmetric memory
     for (int token_idx = sm_id; token_idx < num_tokens; token_idx += num_sms) {
         const auto x_int4 = reinterpret_cast<const int4*>(x) + token_idx * hidden_bf16_int4;
-        const auto rdma_x_src_idx = reinterpret_cast<int*>(reinterpret_cast<uint8_t*>(rdma_x) + token_idx * num_bytes_per_msg); // add node offset, num_topk <= 8
+        const auto rdma_x_src_idx = reinterpret_cast<int*>(reinterpret_cast<uint8_t*>(rdma_x) + token_idx * num_bytes_per_msg); // add node offset, supports num_topk <= kNumMaxTopK
         const auto rdma_x_vec = reinterpret_cast<vec_t*>(reinterpret_cast<uint8_t*>(rdma_x_src_idx) + sizeof(int4));
         const auto rdma_x_scales = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(rdma_x_vec) + hidden_bytes);
         const auto rdma_x_topk = reinterpret_cast<int64_t*>(reinterpret_cast<uint8_t*>(rdma_x) + num_tokens * num_bytes_per_msg + token_idx * num_topk * sizeof(int64_t)); // The first area stores the token, and then the topk, and then topk_weights
@@ -2226,7 +2226,7 @@ void dispatch_ll_layered_opt(void* packed_recv_x, void* packed_recv_x_scales,
 
     constexpr int kLayeredOptMinSms = 48;
     constexpr int kLayeredOptMaxSms = 80;
-    constexpr int kNumMaxTopK = 11;
+    constexpr int kNumMaxTopK = 16;
     constexpr int kNumMaxExperts = 512;
     EP_HOST_ASSERT(num_topk <= kNumMaxTopK);
     EP_HOST_ASSERT(num_experts <= kNumMaxExperts);
@@ -2764,7 +2764,7 @@ void combine_ll_layered_opt(void* combined_x,
                             void* workspace, int num_device_sms, int num_sms, hipStream_t stream,
                             int phases) {
 
-    constexpr int kNumMaxTopk = 11;
+    constexpr int kNumMaxTopk = 16;
     constexpr int kNumMaxExperts = 512;
     // Check workspace
     auto atomic_clean_flag = reinterpret_cast<int*>(workspace);
