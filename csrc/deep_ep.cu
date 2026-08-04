@@ -5,6 +5,7 @@
 #include <ATen/hip/HIPContext.h>
 #include <ATen/hip/HIPDataType.h>
 #include <chrono>
+#include <cstdlib>
 #include <hip/hip_runtime.h>
 #include <pybind11/functional.h>
 #include <torch/python.h>
@@ -37,6 +38,15 @@ torch::Dtype mori_packed_dtype(int quant_type) {
             EP_HOST_ASSERT(false && "MoriEP layered path supports quant_type 0, 1, 2 and 4 only");
     }
     return torch::kBFloat16;
+}
+
+bool is_valid_low_latency_route_mode(int mode) {
+    return mode >= static_cast<int>(LowLatencyRouteMode::kLegacyEnvironment) &&
+           mode <= static_cast<int>(LowLatencyRouteMode::kDevelopCompact);
+}
+
+bool route_mode_uses_develop(int mode) {
+    return mode != static_cast<int>(LowLatencyRouteMode::kLayeredOpt);
 }
 
 } // namespace
@@ -1473,7 +1483,8 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>, torch::Tensor, torch::Te
 Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_idx, const torch::Tensor& topk_weights,
                              int num_max_dispatch_tokens_per_rank, int num_experts,
                              int quant_type, int quant_group_size, bool fp8_round_scale,
-                             bool async, bool return_recv_hook, const std::optional<torch::Tensor>& x_scales) {
+                             bool async, bool return_recv_hook, const std::optional<torch::Tensor>& x_scales,
+                             int low_latency_route_mode) {
     EP_HOST_ASSERT(low_latency_mode);
     EP_HOST_ASSERT((!enable_ll_layered || !return_recv_hook) &&
                    "MoriEP layered dispatch does not support return_recv_hook=True");
@@ -1490,6 +1501,7 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
     EP_HOST_ASSERT(num_experts % num_ranks == 0);
 
     auto num_tokens = static_cast<int>(x.size(0)), hidden = static_cast<int>(x.size(1));
+    EP_HOST_ASSERT(is_valid_low_latency_route_mode(low_latency_route_mode));
     auto num_topk = static_cast<int>(topk_idx.size(1));
     auto num_local_experts = num_experts / num_ranks;
 
@@ -1674,6 +1686,20 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
         packed_recv_x_scales_ptr = packed_recv_x_scales->data_ptr();
     }
     if (enable_ll_layered_opt && num_tokens >= ll_layered_opt_token_nums_threshold) {
+        const bool route_override =
+            low_latency_route_mode != static_cast<int>(LowLatencyRouteMode::kLegacyEnvironment);
+        const char* layered_develop_env = std::getenv("DEEPEP_ENABLE_LL_LAYERED_DEVELOP");
+        const char* layered_opt_env = std::getenv("DEEPEP_ENABLE_LL_LAYERED_OPT");
+        const bool env_develop = layered_develop_env != nullptr &&
+            std::atoi(layered_develop_env) != 0;
+        const bool env_opt = layered_opt_env != nullptr &&
+            std::atoi(layered_opt_env) != 0;
+        // A per-call policy override has priority.  Without one, both public
+        // environment switches default to disabled and OPT wins if a caller
+        // accidentally enables both.
+        const bool enable_ll_layered_develop = route_override
+            ? route_mode_uses_develop(low_latency_route_mode)
+            : (env_develop && !env_opt);
         packed_recv_weights_info = torch::empty({recv_src_info_line_nums, num_ranks * num_max_dispatch_tokens_per_rank}, torch::dtype(torch::kFloat).device(torch::kCUDA)); // The last line is used to record the meaningful location of local experts.
         packed_recv_weights_info_ptr = packed_recv_weights_info->data_ptr<float>();
         recv_token_unique_map = torch::empty({num_ranks * num_max_dispatch_tokens_per_rank}, torch::dtype(torch::kInt32).device(torch::kCUDA));
@@ -1690,8 +1716,39 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
         // Kernel launch
         auto next_clean_meta = next_buffer.clean_meta();
         auto next_clean_node_meta = next_buffer.clean_node_meta();
+        if (enable_ll_layered_develop) {
+            EP_HOST_ASSERT(!return_recv_hook &&
+                           "layered_develop dispatch requires return_recv_hook=false");
+            internode_ll::dispatch_ll_layered_develop(
+                packed_recv_x.data_ptr(), packed_recv_x_scales_ptr,
+                packed_recv_src_info.data_ptr<int64_t>(), packed_recv_weights_info_ptr, packed_recv_layout_range.data_ptr<int64_t>(),
+                packed_recv_count.data_ptr<int>(),
+                global_atomic_counter.data_ptr<int>(),
+                recv_token_unique_map_ptr, recv_token_unique_counter_ptr, recv_token_meta_ptr,
+                buffer.dispatch_rdma_recv_data_buffer, buffer.dispatch_rdma_recv_count_buffer, buffer.dispatch_rdma_node_recv_flag_buffer,
+                buffer.dispatch_rdma_send_buffer,
+                x.data_ptr(), topk_idx.data_ptr<int64_t>(), topk_weights.data_ptr<float>(), node_topk_froward_rank_mask_ptr, node_tokens_ptr,
+                next_clean_meta.first, next_clean_meta.second, next_clean_node_meta.first, next_clean_node_meta.second,
+                num_tokens, hidden, num_max_dispatch_tokens_per_rank,
+                num_topk, num_experts, rank, num_ranks, curr_xdp_reg,
+                nvl_buffer_ptrs_gpu, buffer_idx, buffer.signaling_buffer_bytes_aligned,
+                buffer.send_buffer_bytes, buffer.send_buffer_stride, buffer.recv_buffer_stride,
+                quant_type, quant_group_size, fp8_round_scale,
+                workspace, num_device_sms, launch_stream, low_latency_route_mode);
+            std::optional<EventHandle> event;
+            if (async)
+                event = EventHandle(launch_stream);
+            else
+                stream_wait(compute_stream, launch_stream);
+            return {packed_recv_x, packed_recv_x_scales, packed_recv_count, packed_recv_src_info, packed_recv_weights_info,
+                    recv_token_unique_counter, recv_token_meta, node_topk_froward_rank_mask, node_tokens,
+                    packed_recv_layout_range, event, std::nullopt};
+        }
+
+        using LayeredDispatchFn = decltype(&internode_ll::dispatch_ll_layered_opt);
+        const LayeredDispatchFn layered_dispatch_fn = &internode_ll::dispatch_ll_layered_opt;
         auto launcher = [=](int phases) {
-            internode_ll::dispatch_ll_layered_opt(packed_recv_x.data_ptr(), packed_recv_x_scales_ptr,
+            layered_dispatch_fn(packed_recv_x.data_ptr(), packed_recv_x_scales_ptr,
                                 packed_recv_src_info.data_ptr<int64_t>(), packed_recv_weights_info_ptr, packed_recv_layout_range.data_ptr<int64_t>(),
                                 packed_recv_count.data_ptr<int>(),
                                 global_atomic_counter.data_ptr<int>(),
@@ -1781,8 +1838,10 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
                             int num_max_dispatch_tokens_per_rank, int num_experts,
                             bool use_logfmt,
                             bool zero_copy, bool async, bool return_recv_hook,
-                            const std::optional<torch::Tensor>& out) {
+                            const std::optional<torch::Tensor>& out,
+                            int low_latency_route_mode) {
     EP_HOST_ASSERT(low_latency_mode);
+    EP_HOST_ASSERT(is_valid_low_latency_route_mode(low_latency_route_mode));
     // combine overlap checks
     auto num_combined_tokens = static_cast<int>(topk_weights.size(0));
     EP_HOST_ASSERT((!enable_combine_overlap || return_recv_hook) and "Overlap mode requires return_recv_hook=True");
@@ -1929,8 +1988,46 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
         atomic_counter_per_node = torch::empty({num_rdma_ranks}, torch::dtype(torch::kInt32).device(torch::kCUDA));
         atomic_counter_per_node_ptr = atomic_counter_per_node->data_ptr<int>();
 
+        const bool route_override =
+            low_latency_route_mode != static_cast<int>(LowLatencyRouteMode::kLegacyEnvironment);
+        const char* layered_develop_env = std::getenv("DEEPEP_ENABLE_LL_LAYERED_DEVELOP");
+        const char* layered_opt_env = std::getenv("DEEPEP_ENABLE_LL_LAYERED_OPT");
+        const bool env_develop = layered_develop_env != nullptr &&
+            std::atoi(layered_develop_env) != 0;
+        const bool env_opt = layered_opt_env != nullptr &&
+            std::atoi(layered_opt_env) != 0;
+        const bool enable_ll_layered_develop = route_override
+            ? route_mode_uses_develop(low_latency_route_mode)
+            : (env_develop && !env_opt);
+        if (enable_ll_layered_develop) {
+            EP_HOST_ASSERT(!return_recv_hook &&
+                           "layered_develop combine requires return_recv_hook=false");
+            internode_ll::combine_ll_layered_develop(
+                combined_x.data_ptr(),
+                buffer.combine_rdma_recv_data_buffer, buffer.combine_rdma_recv_flag_buffer, buffer.combine_rdma_node_recv_flag_buffer,
+                buffer.combine_rdma_send_buffer,
+                x.data_ptr(), topk_idx.data_ptr<int64_t>(), topk_weights.data_ptr<float>(), node_topk_froward_rank_mask->data_ptr<uint32_t>(), node_tokens->data_ptr<int>(),
+                src_info.data_ptr<int64_t>(), weight_info->data_ptr<float>(), token_unique_counter->data_ptr<int>(), token_meta->data_ptr<int64_t>(), layout_range.data_ptr<int64_t>(),
+                global_atomic_counter.data_ptr<int>(), atomic_counter_per_node_ptr,
+                next_clean_meta.first, next_clean_meta.second, next_clean_node_meta.first, next_clean_node_meta.second,
+                num_combined_tokens, hidden, num_max_dispatch_tokens_per_rank,
+                num_topk, num_experts, rank, num_ranks, curr_xdp_reg,
+                nvl_buffer_ptrs_gpu, buffer_idx, buffer.signaling_buffer_bytes_aligned,
+                buffer.send_buffer_bytes, buffer.send_buffer_stride, buffer.recv_buffer_stride,
+                workspace, num_device_sms, num_sms, launch_stream, low_latency_route_mode);
+            std::optional<EventHandle> event;
+            if (async)
+                event = EventHandle(launch_stream);
+            else
+                stream_wait(compute_stream, launch_stream);
+            return {combined_x, event, std::nullopt};
+        }
+
+        using LayeredCombineFn = decltype(&internode_ll::combine_ll_layered_opt);
+        const LayeredCombineFn layered_combine_fn = &internode_ll::combine_ll_layered_opt;
+
         auto launcher = [=](int phases) {
-            internode_ll::combine_ll_layered_opt(combined_x.data_ptr(),
+            layered_combine_fn(combined_x.data_ptr(),
                                   buffer.combine_rdma_recv_data_buffer, buffer.combine_rdma_recv_flag_buffer, buffer.combine_rdma_node_recv_flag_buffer,
                                   buffer.combine_rdma_send_buffer,
                                   x.data_ptr(), topk_idx.data_ptr<int64_t>(), topk_weights.data_ptr<float>(), node_topk_froward_rank_mask->data_ptr<uint32_t>(), node_tokens->data_ptr<int>(),

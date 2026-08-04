@@ -16,6 +16,21 @@
 
 namespace deep_ep {
 
+// The Python policy table resolves one of these modes before the call.  The
+// GPU plan must never be copied to host merely to choose a path; -1 therefore
+// keeps the historical environment-controlled behavior for old callers.
+enum class LowLatencyRouteMode : int {
+    kLegacyEnvironment = -1,
+    kLayeredOpt = 0,
+    // The remaining values are internal strategies of the single public
+    // layered_develop backend; callers select the backend with one environment
+    // variable and do not enable these strategies independently.
+    kDevelopDense = 1,
+    kDevelopSparsePeer = 2,
+    kDevelopCompactDispatch = 3,
+    kDevelopCompact = 4,
+};
+
 struct Buffer {
     EP_STATIC_ASSERT(NUM_MAX_NVL_PEERS == 8, "The number of maximum NVLink peers must be 8");
 
@@ -218,7 +233,8 @@ public:
     low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_idx, const torch::Tensor& topk_weights,
                          int num_max_dispatch_tokens_per_rank, int num_experts,
                          int quant_type, int quant_group_size, bool fp8_round_scale,
-                         bool async, bool return_recv_hook, const std::optional<torch::Tensor>& x_scales = std::nullopt);
+                         bool async, bool return_recv_hook, const std::optional<torch::Tensor>& x_scales = std::nullopt,
+                         int low_latency_route_mode = static_cast<int>(LowLatencyRouteMode::kLegacyEnvironment));
 
     std::tuple<torch::Tensor, std::optional<EventHandle>, std::optional<std::function<void()>>>
     low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_idx, const torch::Tensor& topk_weights,
@@ -232,7 +248,8 @@ public:
                         int num_max_dispatch_tokens_per_rank, int num_experts,
                         bool use_logfmt,
                         bool zero_copy, bool async, bool return_recv_hook,
-                        const std::optional<torch::Tensor>& out = std::nullopt);
+                        const std::optional<torch::Tensor>& out = std::nullopt,
+                        int low_latency_route_mode = static_cast<int>(LowLatencyRouteMode::kLegacyEnvironment));
 
     torch::Tensor get_next_low_latency_combine_buffer(int num_max_dispatch_tokens_per_rank, int hidden, int num_experts);
 };
