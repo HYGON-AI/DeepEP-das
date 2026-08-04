@@ -1117,7 +1117,8 @@ class Buffer:
                                                                    num_max_dispatch_tokens_per_rank, num_experts,
                                                                    use_logfmt, zero_copy, async_finish, return_recv_hook, out,
                                                                    int(route_mode))
-        tensors_to_record = (x, topk_idx, topk_weights, src_info, layout_range, combined_x)
+        tensors_to_record = (x, topk_idx, topk_weights, src_info, layout_range, combined_x,
+                             packed_recv_count, comp_signal)
         return combined_x, EventOverlap(event, tensors_to_record if async_finish else None), hook
 
     def get_next_low_latency_combine_buffer(self, handle: object):

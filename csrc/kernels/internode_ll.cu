@@ -96,39 +96,37 @@ __host__ __device__ dtype_t ceil_div(dtype_t a, dtype_t b) {
     return (a + b - 1) / b;
 }
 
-struct LayeredOptLaunchConfig {
+struct LowLatencyLaunchConfig {
     int num_sms;
     int num_warp_groups;
     int num_warps_per_group;
     int num_warps;
 };
 
-inline LayeredOptLaunchConfig get_layered_opt_launch_config(int num_experts, int num_ranks,
+inline LowLatencyLaunchConfig get_low_latency_launch_config(int num_experts,
                                                             int num_device_sms, int min_num_sms,
-                                                            int max_num_sms, int max_num_topk,
-                                                            int max_num_warps = 16) {
-    EP_HOST_ASSERT(num_ranks % 8 == 0);
-    const int nodes_nums = num_ranks / 8;
-    EP_HOST_ASSERT(nodes_nums > 0);
-    EP_HOST_ASSERT(num_experts % nodes_nums == 0);
-    EP_HOST_ASSERT(num_device_sms > min_num_sms);
+                                                            int max_num_sms, int min_num_warps,
+                                                            int max_num_warps = 16, int num_nodes = 1) {
+    EP_HOST_ASSERT(num_nodes > 0);
+    EP_HOST_ASSERT(num_experts % num_nodes == 0);
+    EP_HOST_ASSERT(num_device_sms >= min_num_sms);
 
-    const int num_local_node_experts = num_experts / nodes_nums;
+    const int num_local_node_experts = num_experts / num_nodes;
     const int upper_num_sms = num_device_sms < max_num_sms ? num_device_sms : max_num_sms;
     for (int effective_num_sms = upper_num_sms; effective_num_sms >= min_num_sms; --effective_num_sms) {
-        if (num_experts % effective_num_sms != 0 or effective_num_sms % nodes_nums != 0)
+        if (num_experts % effective_num_sms != 0 or effective_num_sms % num_nodes != 0)
             continue;
         const int num_warp_groups = num_experts / effective_num_sms;
         const int num_warps_per_group = num_warp_groups == 0 ? 0 : max_num_warps / num_warp_groups;
         const int num_warps = num_warp_groups * num_warps_per_group;
         if (num_warps_per_group > 0 and
             num_local_node_experts % num_warp_groups == 0 and
-            max_num_topk <= num_warps and num_warps >= nodes_nums) { // If num_warps is less than nodes_nums, the first warp of a different block can also be used to initiate an IBGDA task.
+            min_num_warps <= num_warps and num_warps >= num_nodes) { // If num_warps is less than num_nodes, the first warp of a different block can also be used to initiate an IBGDA task.
             return {effective_num_sms, num_warp_groups, num_warps_per_group, num_warps};
         }
     }
 
-    EP_HOST_ASSERT(false and "Unsupported layered opt expert layout");
+    EP_HOST_ASSERT(false and "Unsupported low-latency expert layout");
     return {1, 1, max_num_warps, max_num_warps};
 }
 
@@ -248,7 +246,7 @@ __forceinline__ __device__ void pack_quantized_values(
 template <int kHidden, int kQuantType=0, int kQuantGroupSize=0, int kMaxNumWarps=16>
 __global__ __launch_bounds__(16 * kWarpSize, 1) void
     dispatch(void* packed_recv_x, void* packed_recv_x_scales,
-             int* packed_recv_src_info, int64_t* packed_recv_layout_range,
+             void* packed_recv_src_info, int64_t* packed_recv_layout_range,
              int* packed_recv_count,
              int* global_atomic_counter,
              void* rdma_recv_x, int64_t* rdma_recv_count, void* rdma_x,
@@ -258,7 +256,7 @@ __global__ __launch_bounds__(16 * kWarpSize, 1) void
              int num_tokens, int num_max_dispatch_tokens_per_rank,
              int num_topk, int num_experts, int rank, int num_ranks,
              int num_warp_groups, int num_warps_per_group,
-             bool fp8_round_scale, int phases) {
+             bool fp8_round_scale, bool pack_src_info, int phases) {
     enum class QuantType {
         None        = 0,
         Int8        = 1,
@@ -534,7 +532,7 @@ LOW_LATENCY_DISPATCH_RECV:
                                        src_rank * num_max_dispatch_tokens_per_rank * num_bytes_per_msg;
         const auto recv_x_int4 = reinterpret_cast<int4*>(packed_recv_x) +
                                  local_expert_idx * num_ranks * num_max_dispatch_tokens_per_rank * hidden_int4;
-        const auto recv_src_info = packed_recv_src_info + local_expert_idx * num_ranks * num_max_dispatch_tokens_per_rank;
+        const int recv_src_info_offset = local_expert_idx * num_ranks * num_max_dispatch_tokens_per_rank;
         const auto recv_range = packed_recv_layout_range + local_expert_idx * num_ranks;
         const auto num_aligned_scales = ALIGN<int>(kNumScales, sizeof(float) / sizeof(scale_t));
         const auto recv_x_scales = static_cast<scale_t*>(packed_recv_x_scales) +
@@ -573,8 +571,20 @@ LOW_LATENCY_DISPATCH_RECV:
         for (int i = sub_warp_id; i < num_recv_tokens; i += num_warps_per_group) {
             // Copy source info
             const auto src_src_idx = reinterpret_cast<int*>(rdma_recv_x_uint8 + i * num_bytes_per_msg);
-            if (lane_id == 0)
-                recv_src_info[recv_token_begin_idx + i] = ld_nc_global(src_src_idx);
+            if (lane_id == 0) {
+                const int src_idx = ld_nc_global(src_src_idx);
+                const int dst_idx =
+                    recv_src_info_offset + recv_token_begin_idx + i;
+
+                if (pack_src_info) {
+                    // low 32 bits: source token index
+                    // high 32 bits: source rank
+                    static_cast<int64_t*>(packed_recv_src_info)[dst_idx] =
+                        pack2<int, int64_t>(src_idx, src_rank);
+                } else {
+                    static_cast<int*>(packed_recv_src_info)[dst_idx] = src_idx;
+                }
+            }
             syncwarp();
 
             // Copy data
@@ -615,7 +625,7 @@ LOW_LATENCY_DISPATCH_RECV:
 }
 
 void dispatch(void* packed_recv_x, void* packed_recv_x_scales,
-              int* packed_recv_src_info, int64_t* packed_recv_layout_range,
+              void* packed_recv_src_info, int64_t* packed_recv_layout_range,
               int* packed_recv_count,
               int* global_atomic_counter,
               void* rdma_recv_x, int64_t* rdma_recv_count, void* rdma_x,
@@ -624,15 +634,15 @@ void dispatch(void* packed_recv_x, void* packed_recv_x_scales,
               int num_tokens, int hidden, int num_max_dispatch_tokens_per_rank,
               int num_topk, int num_experts, int rank, int num_ranks,
               int quant_type, int quant_group_size, bool fp8_round_scale,
+              bool pack_src_info,
               void* workspace, int num_device_sms,
               hipStream_t stream, int phases) {
     constexpr int kMaxNumWarps = 16;
-    constexpr int kLayeredOptMinSms = 48;
-    constexpr int kLayeredOptMaxSms = 80;
+    constexpr int kMinSms = 48;
+    constexpr int kMaxSms = 80;
     constexpr int kNumMaxTopK = 16;
-    const auto ll_cfg = get_layered_opt_launch_config(
-        num_experts, num_ranks, num_device_sms,
-        kLayeredOptMinSms, kLayeredOptMaxSms, kNumMaxTopK, kMaxNumWarps);
+    const auto ll_cfg = get_low_latency_launch_config(
+        num_experts, num_device_sms, kMinSms, kMaxSms, kNumMaxTopK, kMaxNumWarps);
     const auto num_warp_groups = ll_cfg.num_warp_groups;
     const auto num_warps_per_group = ll_cfg.num_warps_per_group;
     const auto num_warps = ll_cfg.num_warps;
@@ -683,7 +693,7 @@ void dispatch(void* packed_recv_x, void* packed_recv_x_scales,
         next_clean, num_next_clean_int,                                             \
         num_tokens, num_max_dispatch_tokens_per_rank,                               \
         num_topk, num_experts, rank, num_ranks,                                     \
-        num_warp_groups, num_warps_per_group, fp8_round_scale, phases);             \
+        num_warp_groups, num_warps_per_group, fp8_round_scale, pack_src_info, phases);             \
   }                                                                                 \
   break
 
@@ -1085,16 +1095,16 @@ void combine(void* combined_x,
              void* workspace, int num_device_sms, hipStream_t stream,
              int phases, bool zero_copy) {
     // Keep LogFMT on 8 warps; the non-LogFMT path does not use its LDS staging
-    // and can use 16 warps for expert=576/topk=10 layouts.
+    // and can use 16 warps for larger expert layouts.
     constexpr int kMaxNumWarpsLogFMT = 8;
     constexpr int kMaxNumWarpsNoLogFMT = 16;
-    constexpr int kLayeredOptMinSms = 48;
-    constexpr int kLayeredOptMaxSms = 80;
+    constexpr int kMinSms = 48;
+    constexpr int kMaxSms = 80;
+    constexpr int kMinNumWarps = 1;
     constexpr int kNumMaxTopk = 16;
     const int max_num_warps = use_logfmt ? kMaxNumWarpsLogFMT : kMaxNumWarpsNoLogFMT;
-    const auto ll_cfg = get_layered_opt_launch_config(
-        num_experts, num_ranks, num_device_sms,
-        kLayeredOptMinSms, kLayeredOptMaxSms, kNumMaxTopk, max_num_warps);
+    const auto ll_cfg = get_low_latency_launch_config(
+        num_experts, num_device_sms, kMinSms, kMaxSms, kMinNumWarps, max_num_warps);
     const auto num_warp_groups = ll_cfg.num_warp_groups;
     const auto num_warps_per_group = ll_cfg.num_warps_per_group;
     const int num_recv_per_sm = ceil_div(num_combined_tokens, num_device_sms);
@@ -1431,7 +1441,7 @@ void combine_sbo(void* combined_x,
                  void* workspace, int num_device_sms, hipStream_t stream,
                  int phases, bool zero_copy) {
     constexpr int kMaxNumWarps = 16;
-    constexpr int kNumMaxTopk = 11;
+    constexpr int kNumMaxTopk = 16;
 
     int num_warp_groups, num_warps_per_group, num_recv_per_sm, num_warps;
 
@@ -2228,13 +2238,16 @@ void dispatch_ll_layered_opt(void* packed_recv_x, void* packed_recv_x_scales,
     constexpr int kLayeredOptMaxSms = 80;
     constexpr int kNumMaxTopK = 16;
     constexpr int kNumMaxExperts = 512;
+    EP_HOST_ASSERT(num_ranks >= NUM_MAX_NVL_PEERS and num_ranks % NUM_MAX_NVL_PEERS == 0);
     EP_HOST_ASSERT(num_topk <= kNumMaxTopK);
     EP_HOST_ASSERT(num_experts <= kNumMaxExperts);
     EP_HOST_ASSERT(quant_type >= 0 && quant_type <= 3);
     EP_HOST_ASSERT(quant_group_size == 0 || quant_group_size == QUANTIZATION_GROUPSIZE);
     EP_HOST_ASSERT(quant_type != 3 || (fp8_round_scale && quant_group_size == QUANTIZATION_GROUPSIZE));
-    const auto ll_cfg = get_layered_opt_launch_config(num_experts, num_ranks, num_device_sms,
-                                                      kLayeredOptMinSms, kLayeredOptMaxSms, kNumMaxTopK);
+    const int num_nodes = num_ranks / NUM_MAX_NVL_PEERS;
+    const auto ll_cfg = get_low_latency_launch_config(num_experts, num_device_sms,
+                                                      kLayeredOptMinSms, kLayeredOptMaxSms,
+                                                      kNumMaxTopK, 16, num_nodes);
     const auto num_warp_groups = ll_cfg.num_warp_groups;
     const auto num_warps_per_group = ll_cfg.num_warps_per_group;
     const auto num_warps = ll_cfg.num_warps;
@@ -2291,12 +2304,13 @@ void dispatch_ll_layered_opt(void* packed_recv_x, void* packed_recv_x_scales,
 #undef DISPATCH_LAUNCH_CASE
 }
 
-template <int kHidden, int kNumMaxTopk, int kNumMaxExperts>
+template <bool kUseSBO, int kHidden, int kNumMaxTopk, int kNumMaxExperts>
 __global__ __launch_bounds__(1024, 1) void
 combine_ll_layered_opt(void* combined_x,
         void* rdma_recv_x, int64_t* rdma_recv_flag, int64_t* rdma_node_recv_flag, void* rdma_send_x,
         const void* x, const int64_t* topk_idx, const float* topk_weights, const uint32_t* node_topk_froward_rank_mask, int* node_tokens,
         const int64_t* src_info, const float* weight_info, const int64_t* layout_range,
+        const int* packed_recv_count, const int* comp_signal, int block_m, int threshold,
         int* global_atomic_counter,
         int*  recv_token_unique_counter,
         int64_t* recv_token_meta,
@@ -2379,6 +2393,23 @@ combine_ll_layered_opt(void* combined_x,
             const unsigned int  expert_mask = __ldg(weights_expert_mask + flat_idx);
             // expert_mask cannot be 0 because the tokens being iterated over have already been filtered.
             // if (expert_mask == 0) continue;
+
+            if constexpr (kUseSBO) {
+                if (thread_id == 0) {
+                    const int num_signals_per_expert = ceil_div(num_ranks * num_max_dispatch_tokens_per_rank, block_m);
+                    #pragma unroll
+                    for (int j = 0; j < num_local_experts; ++j) {
+                        if (expert_mask & (1u << j)) {
+                            const int64_t idx_weight = __ldg(src_info + j * num_ranks * num_max_dispatch_tokens_per_rank + flat_idx);
+                            const int packed_recv_idx = static_cast<int>(idx_weight & 0xffffffff);
+                            EP_DEVICE_ASSERT(packed_recv_idx >= 0 and packed_recv_idx < packed_recv_count[j]);
+                            const int* gemm_comp_signal = comp_signal + j * num_signals_per_expert + packed_recv_idx / block_m;
+                            while (ld_acquire_global(gemm_comp_signal) != threshold);
+                        }
+                    }
+                }
+                __syncthreads();
+            }
 
             for (int hidden_idx = thread_id; hidden_idx < hidden_bf16_int4; hidden_idx += num_threads) {
                 float combined_values[kNumElemsPerInt4] = {0.0f};
@@ -2750,31 +2781,41 @@ LOW_LATENCY_COMBINE_RECV:
 
 }
 
-void combine_ll_layered_opt(void* combined_x,
-                            void* rdma_recv_x, int64_t* rdma_recv_flag, int64_t* rdma_node_recv_flag, void* rdma_send_x,
-                            const void* x, const int64_t* topk_idx, const float* topk_weights, const uint32_t* node_topk_froward_rank_mask, int* node_tokens,
-                            const int64_t* src_info, const float* weight_info, int* recv_token_unique_counter, int64_t* recv_token_meta,
-                            const int64_t* layout_range,
-                            int* global_atomic_counter, int* atomic_counter_per_node,
-                            int64_t* next_clean, int num_next_clean_int, int64_t* next_clean_node_tokens, int num_next_clean_node_tokens,
-                            int num_combined_tokens, int hidden, int num_max_dispatch_tokens_per_rank,
-                            int num_topk, int num_experts, int rank, int num_ranks, volatile uint32_t* curr_xdp_reg,
-                            void** nvl_buffer_ptrs, int low_latency_buffer_idx, size_t signaling_buffer_bytes_aligned,
-                            size_t send_buffer_bytes, size_t send_buffer_stride, size_t recv_buffer_stride,
-                            void* workspace, int num_device_sms, int num_sms, hipStream_t stream,
-                            int phases) {
+template <bool kUseSBO>
+void combine_ll_layered_opt_impl(void* combined_x,
+                                 void* rdma_recv_x, int64_t* rdma_recv_flag, int64_t* rdma_node_recv_flag, void* rdma_send_x,
+                                 const void* x, const int64_t* topk_idx, const float* topk_weights, const uint32_t* node_topk_froward_rank_mask, int* node_tokens,
+                                 const int64_t* src_info, const float* weight_info, int* recv_token_unique_counter, int64_t* recv_token_meta,
+                                 const int64_t* layout_range,
+                                 const int* packed_recv_count, const int* comp_signal, int block_m, int threshold,
+                                 int* global_atomic_counter, int* atomic_counter_per_node,
+                                 int64_t* next_clean, int num_next_clean_int, int64_t* next_clean_node_tokens, int num_next_clean_node_tokens,
+                                 int num_combined_tokens, int hidden, int num_max_dispatch_tokens_per_rank,
+                                 int num_topk, int num_experts, int rank, int num_ranks, volatile uint32_t* curr_xdp_reg,
+                                 void** nvl_buffer_ptrs, int low_latency_buffer_idx, size_t signaling_buffer_bytes_aligned,
+                                 size_t send_buffer_bytes, size_t send_buffer_stride, size_t recv_buffer_stride,
+                                 void* workspace, int num_device_sms, int num_sms, hipStream_t stream,
+                                 int phases) {
 
     constexpr int kNumMaxTopk = 16;
     constexpr int kNumMaxExperts = 512;
     // Check workspace
     auto atomic_clean_flag = reinterpret_cast<int*>(workspace);
+    EP_HOST_ASSERT(num_ranks >= NUM_MAX_NVL_PEERS and num_ranks % NUM_MAX_NVL_PEERS == 0);
     EP_HOST_ASSERT((1 + num_experts) * sizeof(int) <= NUM_WORKSPACE_BYTES);
     // EP_HOST_ASSERT(sizeof(int) <= NUM_WORKSPACE_BYTES);
     EP_HOST_ASSERT(num_topk <= kNumMaxTopk);
     EP_HOST_ASSERT(num_experts <= kNumMaxExperts);
+    if constexpr (kUseSBO) {
+        EP_HOST_ASSERT(packed_recv_count != nullptr and comp_signal != nullptr);
+        EP_HOST_ASSERT(block_m > 0 and threshold > 0);
+        EP_HOST_ASSERT(num_sms >= 3 and num_sms <= num_device_sms);
+    }
     int num_warp_groups = 4, num_warps_per_group = 4, num_warps = 16;
-    // In combine mode, there is no need to split warp groups; all available CUs are used.
-    num_sms = num_device_sms;
+    if constexpr (not kUseSBO) {
+        // In non-SBO combine mode, all available CUs are used.
+        num_sms = num_device_sms;
+    }
 
     int magic = call_nums;
     #ifdef DEEPEP_DEVICE_DEBUG
@@ -2787,11 +2828,12 @@ void combine_ll_layered_opt(void* combined_x,
     #endif
 
     #define COMBINE_LAUNCH_CASE(hidden) { \
-    auto combine_func = combine_ll_layered_opt<hidden, kNumMaxTopk, kNumMaxExperts>; \
+    auto combine_func = combine_ll_layered_opt<kUseSBO, hidden, kNumMaxTopk, kNumMaxExperts>; \
     LAUNCH_KERNEL_NON_COOPERATIVE(&cfg, combine_func, \
         combined_x, \
         rdma_recv_x, rdma_recv_flag, rdma_node_recv_flag, rdma_send_x, \
         x, topk_idx, topk_weights, node_topk_froward_rank_mask, node_tokens, src_info, weight_info, layout_range, \
+        packed_recv_count, comp_signal, block_m, threshold, \
         global_atomic_counter, \
         recv_token_unique_counter, \
         recv_token_meta, \
@@ -2808,6 +2850,59 @@ void combine_ll_layered_opt(void* combined_x,
     SETUP_LAUNCH_CONFIG(num_sms, num_warps * kWarpSize, stream);
     SWITCH_HIDDEN(COMBINE_LAUNCH_CASE);
     #undef COMBINE_LAUNCH_CASE
+}
+
+void combine_ll_layered_opt(void* combined_x,
+                            void* rdma_recv_x, int64_t* rdma_recv_flag, int64_t* rdma_node_recv_flag, void* rdma_send_x,
+                            const void* x, const int64_t* topk_idx, const float* topk_weights, const uint32_t* node_topk_froward_rank_mask, int* node_tokens,
+                            const int64_t* src_info, const float* weight_info, int* recv_token_unique_counter, int64_t* recv_token_meta,
+                            const int64_t* layout_range,
+                            int* global_atomic_counter, int* atomic_counter_per_node,
+                            int64_t* next_clean, int num_next_clean_int, int64_t* next_clean_node_tokens, int num_next_clean_node_tokens,
+                            int num_combined_tokens, int hidden, int num_max_dispatch_tokens_per_rank,
+                            int num_topk, int num_experts, int rank, int num_ranks, volatile uint32_t* curr_xdp_reg,
+                            void** nvl_buffer_ptrs, int low_latency_buffer_idx, size_t signaling_buffer_bytes_aligned,
+                            size_t send_buffer_bytes, size_t send_buffer_stride, size_t recv_buffer_stride,
+                            void* workspace, int num_device_sms, int num_sms, hipStream_t stream,
+                            int phases) {
+    combine_ll_layered_opt_impl<false>(combined_x, rdma_recv_x, rdma_recv_flag, rdma_node_recv_flag, rdma_send_x,
+                                       x, topk_idx, topk_weights, node_topk_froward_rank_mask, node_tokens,
+                                       src_info, weight_info, recv_token_unique_counter, recv_token_meta, layout_range,
+                                       nullptr, nullptr, 0, 0,
+                                       global_atomic_counter, atomic_counter_per_node,
+                                       next_clean, num_next_clean_int, next_clean_node_tokens, num_next_clean_node_tokens,
+                                       num_combined_tokens, hidden, num_max_dispatch_tokens_per_rank,
+                                       num_topk, num_experts, rank, num_ranks, curr_xdp_reg,
+                                       nvl_buffer_ptrs, low_latency_buffer_idx, signaling_buffer_bytes_aligned,
+                                       send_buffer_bytes, send_buffer_stride, recv_buffer_stride,
+                                       workspace, num_device_sms, num_sms, stream, phases);
+}
+
+void combine_ll_layered_opt_sbo(void* combined_x,
+                                void* rdma_recv_x, int64_t* rdma_recv_flag, int64_t* rdma_node_recv_flag, void* rdma_send_x,
+                                const void* x, const int64_t* topk_idx, const float* topk_weights, const uint32_t* node_topk_froward_rank_mask, int* node_tokens,
+                                const int64_t* src_info, const float* weight_info, int* recv_token_unique_counter, int64_t* recv_token_meta,
+                                const int64_t* layout_range,
+                                const int* packed_recv_count, const int* comp_signal, int block_m, int threshold,
+                                int* global_atomic_counter, int* atomic_counter_per_node,
+                                int64_t* next_clean, int num_next_clean_int, int64_t* next_clean_node_tokens, int num_next_clean_node_tokens,
+                                int num_combined_tokens, int hidden, int num_max_dispatch_tokens_per_rank,
+                                int num_topk, int num_experts, int rank, int num_ranks, volatile uint32_t* curr_xdp_reg,
+                                void** nvl_buffer_ptrs, int low_latency_buffer_idx, size_t signaling_buffer_bytes_aligned,
+                                size_t send_buffer_bytes, size_t send_buffer_stride, size_t recv_buffer_stride,
+                                void* workspace, int num_device_sms, int num_sms, hipStream_t stream,
+                                int phases) {
+    combine_ll_layered_opt_impl<true>(combined_x, rdma_recv_x, rdma_recv_flag, rdma_node_recv_flag, rdma_send_x,
+                                      x, topk_idx, topk_weights, node_topk_froward_rank_mask, node_tokens,
+                                      src_info, weight_info, recv_token_unique_counter, recv_token_meta, layout_range,
+                                      packed_recv_count, comp_signal, block_m, threshold,
+                                      global_atomic_counter, atomic_counter_per_node,
+                                      next_clean, num_next_clean_int, next_clean_node_tokens, num_next_clean_node_tokens,
+                                      num_combined_tokens, hidden, num_max_dispatch_tokens_per_rank,
+                                      num_topk, num_experts, rank, num_ranks, curr_xdp_reg,
+                                      nvl_buffer_ptrs, low_latency_buffer_idx, signaling_buffer_bytes_aligned,
+                                      send_buffer_bytes, send_buffer_stride, recv_buffer_stride,
+                                      workspace, num_device_sms, num_sms, stream, phases);
 }
 
 } // namespace internode_ll

@@ -1545,7 +1545,7 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
         auto launcher = [=](int phases) {
             internode_ll::dispatch(
                 packed_recv_x.data_ptr(), packed_recv_x_scales_ptr,
-                packed_recv_src_info.data_ptr<int>(), packed_recv_layout_range.data_ptr<int64_t>(),
+                packed_recv_src_info.data_ptr(), packed_recv_layout_range.data_ptr<int64_t>(),
                 packed_recv_count.data_ptr<int>(),
                 global_atomic_counter.data_ptr<int>(),
                 buffer.dispatch_rdma_recv_data_buffer, buffer.dispatch_rdma_recv_count_buffer,
@@ -1555,6 +1555,7 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
                 num_tokens, hidden, num_max_dispatch_tokens_per_rank,
                 num_topk, num_experts, rank, num_ranks,
                 quant_type, quant_group_size, fp8_round_scale,
+                enable_combine_overlap,
                 workspace, num_device_sms, launch_stream, phases);
         };
         launcher(return_recv_hook ? LOW_LATENCY_SEND_PHASE : (LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE));
@@ -1601,18 +1602,26 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
     EP_HOST_ASSERT((!enable_combine_overlap || return_recv_hook) and "Overlap mode requires return_recv_hook=True");
     EP_HOST_ASSERT((!enable_combine_overlap || packed_recv_count.has_value()) && "Overlap mode requires packed_recv_count has value");
     EP_HOST_ASSERT((!enable_combine_overlap || comp_signal.has_value()) && "Overlap mode requires comp_signal has value");
-    EP_HOST_ASSERT((!enable_combine_overlap || block_m != -1) && "Overlap mode requires block_m != -1");
-    EP_HOST_ASSERT((!enable_combine_overlap || threshold != -1) && "Overlap mode requires threshold != -1");
-    EP_HOST_ASSERT((!enable_combine_overlap || num_sms != -1) && "Overlap mode requires num_sms != -1");
+    EP_HOST_ASSERT((!enable_combine_overlap || block_m > 0) && "Overlap mode requires block_m > 0");
+    EP_HOST_ASSERT((!enable_combine_overlap || threshold > 0) && "Overlap mode requires threshold > 0");
+    EP_HOST_ASSERT((!enable_combine_overlap || num_sms >= 3) && "Overlap mode requires num_sms >= 3");
+    EP_HOST_ASSERT((!enable_combine_overlap || !use_logfmt) && "Overlap mode does not support LogFMT");
+    EP_HOST_ASSERT((!enable_ll_layered_opt || weight_info.has_value()) && "enable_ll_layered_opt mode requires weight_info");
+    EP_HOST_ASSERT((!enable_ll_layered_opt || token_unique_counter.has_value()) && "enable_ll_layered_opt mode requires token_unique_counter");
+    EP_HOST_ASSERT((!enable_ll_layered_opt || token_meta.has_value()) && "enable_ll_layered_opt mode requires token_meta");
     EP_HOST_ASSERT((!(enable_ll_layered_opt && num_combined_tokens >= ll_layered_opt_token_nums_threshold) || weight_info.has_value()) && "enable_ll_layered_opt mode requires weight_info");
     EP_HOST_ASSERT((!(enable_ll_layered_opt && num_combined_tokens >= ll_layered_opt_token_nums_threshold) || token_unique_counter.has_value()) && "enable_ll_layered_opt mode requires token_unique_counter");
     EP_HOST_ASSERT((!(enable_ll_layered_opt && num_combined_tokens >= ll_layered_opt_token_nums_threshold) || token_meta.has_value()) && "enable_ll_layered_opt mode requires token_meta");
     EP_HOST_ASSERT((!(enable_ll_layered_opt && num_combined_tokens >= ll_layered_opt_token_nums_threshold) || node_topk_froward_rank_mask.has_value()) && "enable_ll_layered_opt mode requires node_topk_froward_rank_mask");
     EP_HOST_ASSERT((!(enable_ll_layered_opt && num_combined_tokens >= ll_layered_opt_token_nums_threshold) || node_tokens.has_value()) && "enable_ll_layered_opt mode requires node_tokens");
-    if (comp_signal.has_value()) {
+    if (enable_combine_overlap) {
+        EP_HOST_ASSERT(packed_recv_count->dim() == 1 and packed_recv_count->is_contiguous());
+        EP_HOST_ASSERT(packed_recv_count->scalar_type() == torch::kInt32);
+        EP_HOST_ASSERT(packed_recv_count->size(0) == num_experts / num_ranks);
         EP_HOST_ASSERT(comp_signal->dim() == 1 and comp_signal->is_contiguous());
         EP_HOST_ASSERT(comp_signal->scalar_type() == torch::kInt32);
-        EP_HOST_ASSERT(comp_signal->size(0) == num_experts / num_ranks * ((num_ranks * num_max_dispatch_tokens_per_rank + 63) / 64));
+        EP_HOST_ASSERT(comp_signal->size(0) == num_experts / num_ranks *
+                       ((num_ranks * num_max_dispatch_tokens_per_rank + block_m - 1) / block_m));
     }
 
     // Tensor checks
@@ -1681,6 +1690,7 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
     auto next_clean_meta = next_buffer.clean_meta();
     auto next_clean_node_meta = next_buffer.clean_node_meta();
     if (enable_ll_layered_opt && num_combined_tokens >= ll_layered_opt_token_nums_threshold) {
+        EP_HOST_ASSERT(!zero_copy && "Layered-opt combine does not support zero_copy=True");
         atomic_counter_per_node = torch::empty({num_rdma_ranks}, torch::dtype(torch::kInt32).device(torch::kCUDA));
         atomic_counter_per_node_ptr = atomic_counter_per_node->data_ptr<int>();
 
@@ -1723,19 +1733,36 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
         const LayeredCombineFn layered_combine_fn = &internode_ll::combine_ll_layered_opt;
 
         auto launcher = [=](int phases) {
-            layered_combine_fn(combined_x.data_ptr(),
-                                  buffer.combine_rdma_recv_data_buffer, buffer.combine_rdma_recv_flag_buffer, buffer.combine_rdma_node_recv_flag_buffer,
-                                  buffer.combine_rdma_send_buffer,
-                                  x.data_ptr(), topk_idx.data_ptr<int64_t>(), topk_weights.data_ptr<float>(), node_topk_froward_rank_mask->data_ptr<uint32_t>(), node_tokens->data_ptr<int>(),
-                                  src_info.data_ptr<int64_t>(), weight_info->data_ptr<float>(), token_unique_counter->data_ptr<int>(), token_meta->data_ptr<int64_t>(), layout_range.data_ptr<int64_t>(),
-                                  global_atomic_counter.data_ptr<int>(), atomic_counter_per_node_ptr,
-                                  next_clean_meta.first, next_clean_meta.second, next_clean_node_meta.first, next_clean_node_meta.second,
-                                  num_combined_tokens, hidden, num_max_dispatch_tokens_per_rank,
-                                  num_topk, num_experts, rank, num_ranks, curr_xdp_reg,
-                                  nvl_buffer_ptrs_gpu, buffer_idx, buffer.signaling_buffer_bytes_aligned,
-                                  buffer.send_buffer_bytes, buffer.send_buffer_stride, buffer.recv_buffer_stride,
-                                  workspace, num_device_sms, num_sms, launch_stream,
-                                  phases);
+            if (enable_combine_overlap) {
+                internode_ll::combine_ll_layered_opt_sbo(combined_x.data_ptr(),
+                                      buffer.combine_rdma_recv_data_buffer, buffer.combine_rdma_recv_flag_buffer, buffer.combine_rdma_node_recv_flag_buffer,
+                                      buffer.combine_rdma_send_buffer,
+                                      x.data_ptr(), topk_idx.data_ptr<int64_t>(), topk_weights.data_ptr<float>(), node_topk_froward_rank_mask->data_ptr<uint32_t>(), node_tokens->data_ptr<int>(),
+                                      src_info.data_ptr<int64_t>(), weight_info->data_ptr<float>(), token_unique_counter->data_ptr<int>(), token_meta->data_ptr<int64_t>(), layout_range.data_ptr<int64_t>(),
+                                      packed_recv_count->data_ptr<int>(), comp_signal->data_ptr<int>(), block_m, threshold,
+                                      global_atomic_counter.data_ptr<int>(), atomic_counter_per_node_ptr,
+                                      next_clean_meta.first, next_clean_meta.second, next_clean_node_meta.first, next_clean_node_meta.second,
+                                      num_combined_tokens, hidden, num_max_dispatch_tokens_per_rank,
+                                      num_topk, num_experts, rank, num_ranks, curr_xdp_reg,
+                                      nvl_buffer_ptrs_gpu, buffer_idx, buffer.signaling_buffer_bytes_aligned,
+                                      buffer.send_buffer_bytes, buffer.send_buffer_stride, buffer.recv_buffer_stride,
+                                      workspace, num_device_sms, num_sms, launch_stream,
+                                      phases);
+            } else {
+                layered_combine_fn(combined_x.data_ptr(),
+                                      buffer.combine_rdma_recv_data_buffer, buffer.combine_rdma_recv_flag_buffer, buffer.combine_rdma_node_recv_flag_buffer,
+                                      buffer.combine_rdma_send_buffer,
+                                      x.data_ptr(), topk_idx.data_ptr<int64_t>(), topk_weights.data_ptr<float>(), node_topk_froward_rank_mask->data_ptr<uint32_t>(), node_tokens->data_ptr<int>(),
+                                      src_info.data_ptr<int64_t>(), weight_info->data_ptr<float>(), token_unique_counter->data_ptr<int>(), token_meta->data_ptr<int64_t>(), layout_range.data_ptr<int64_t>(),
+                                      global_atomic_counter.data_ptr<int>(), atomic_counter_per_node_ptr,
+                                      next_clean_meta.first, next_clean_meta.second, next_clean_node_meta.first, next_clean_node_meta.second,
+                                      num_combined_tokens, hidden, num_max_dispatch_tokens_per_rank,
+                                      num_topk, num_experts, rank, num_ranks, curr_xdp_reg,
+                                      nvl_buffer_ptrs_gpu, buffer_idx, buffer.signaling_buffer_bytes_aligned,
+                                      buffer.send_buffer_bytes, buffer.send_buffer_stride, buffer.recv_buffer_stride,
+                                      workspace, num_device_sms, num_sms, launch_stream,
+                                      phases);
+            }
         };
         launcher(return_recv_hook ? LOW_LATENCY_SEND_PHASE : (LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE));
 
