@@ -10,6 +10,12 @@ import torch.distributed as dist
 from . import deep_ep_cpp
 from .deep_ep_cpp import Config, EventHandle
 
+from .low_latency_policy import (
+    LowLatencyRouteMode,
+    RouteHint,
+    select_low_latency_route,
+)
+
 from .utils import EventOverlap, check_nvlink_connections
 
 
@@ -136,7 +142,10 @@ class Buffer:
         self.low_latency_mode = low_latency_mode
         self.explicitly_destroy = explicitly_destroy
         self.enable_shrink = enable_shrink
-        enable_ll_layered_opt = self.is_ll_layered_opt_enabled(self.group_size)
+        enable_ll_layered_opt = (
+            self.is_ll_layered_opt_enabled(self.group_size) or
+            self.is_ll_layered_develop_enabled(self.group_size)
+        )
         enable_ll_layered = self.is_ll_layered_enabled(self.group_size)
         ll_layered_opt_token_nums_threshold = self.ll_layered_opt_token_nums_threshold()
         self.enable_ll_layered = enable_ll_layered
@@ -268,6 +277,13 @@ class Buffer:
         return _get_env_bool("DEEPEP_ENABLE_LL_LAYERED_OPT", False)
 
     @staticmethod
+    def is_ll_layered_develop_enabled(group_size: int = 8) -> bool:
+        """Resolve the unified layered_develop backend from the environment."""
+        if group_size <= 8:
+            return False
+        return _get_env_bool("DEEPEP_ENABLE_LL_LAYERED_DEVELOP", False)
+
+    @staticmethod
     def is_ll_layered_enabled(group_size: int = 8) -> bool:
         """
         Resolve low-latency layered mode from the environment.
@@ -328,7 +344,10 @@ class Buffer:
         Returns:
             size: the RDMA buffer size recommended.
         """
-        enable_ll_layered_opt = Buffer.is_ll_layered_opt_enabled(num_ranks)
+        enable_ll_layered_opt = (
+            Buffer.is_ll_layered_opt_enabled(num_ranks) or
+            Buffer.is_ll_layered_develop_enabled(num_ranks)
+        )
         enable_ll_layered = Buffer.is_ll_layered_enabled(num_ranks)
         ll_layered_opt_token_nums_threshold = Buffer.ll_layered_opt_token_nums_threshold()
         return deep_ep_cpp.get_low_latency_rdma_size_hint(
@@ -949,7 +968,8 @@ class Buffer:
     def low_latency_dispatch(self, x: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]], topk_idx: torch.Tensor, topk_weight: torch.Tensor,
                              num_max_dispatch_tokens_per_rank: int, num_experts: int,
                              quant_type: int = 1, quant_group_size: int = 0, fp8_round_scale: bool = False,
-                             async_finish: bool = False, return_recv_hook: bool = False, x_scales: Optional[torch.Tensor] = None) -> \
+                             async_finish: bool = False, return_recv_hook: bool = False, x_scales: Optional[torch.Tensor] = None,
+                             ll_route_hint: RouteHint = None) -> \
             Tuple[Tuple[torch.Tensor, torch.Tensor], torch.Tensor, Tuple, EventOverlap, Callable]:
         """
         A low-latency implementation for dispatching with IBGDA.
@@ -984,6 +1004,18 @@ class Buffer:
             return_recv_hook: return a receiving hook if set. If set, the kernel will just do the RDMA request issues,
                 but **without actually receiving the data**. You must call the received hook to make sure the data's arrival.
                 If you do not set this flag, the kernel will ensure the data's arrival.
+            ll_route_hint: optional precomputed remote-demand summary for the
+                layered low-latency selector. Production callers should pass a
+                ``LowLatencyDemandHint.from_global_peer_record_counts`` made
+                from globally agreed physical ``(token, destination_node)``
+                record counts.  A plain class or
+                string is intentionally fail-closed to ``layered_opt`` because
+                it lacks the compression ratio and cross-rank agreement needed
+                by the compact layout.  ``hca_hot`` and ``node_hot`` remain
+                test aliases only.  DeepEP never synchronizes GPU plan
+                statistics to the host merely to choose a route; ``None``
+                fails closed to ``layered_opt``.  The legacy environment path
+                is retained only for direct native/old-handle compatibility.
 
         Returns:
             recv_x: a tensor or tuple with received tokens for each expert.
@@ -1026,12 +1058,44 @@ class Buffer:
             else:
                 runtime_x = x
 
+        opt_requested = _get_env_bool("DEEPEP_ENABLE_LL_LAYERED_OPT", False)
+        develop_requested = _get_env_bool(
+            "DEEPEP_ENABLE_LL_LAYERED_DEVELOP", False)
+        if opt_requested and develop_requested:
+            raise ValueError(
+                "DEEPEP_ENABLE_LL_LAYERED_OPT and "
+                "DEEPEP_ENABLE_LL_LAYERED_DEVELOP are mutually exclusive")
+        if opt_requested:
+            route_mode = LowLatencyRouteMode.LAYERED_OPT
+        elif develop_requested:
+            # layered_develop is one public backend.  Its internal calibrated
+            # selector chooses the dense/zero-peer/compact implementation.
+            route_mode = select_low_latency_route(
+                self.group_size // 8,
+                int(runtime_x.size(1)),
+                int(runtime_x.size(0)),
+                ll_route_hint,
+                num_max_tokens=num_max_dispatch_tokens_per_rank,
+                num_topk=int(topk_idx.size(1)),
+            )
+        else:
+            route_mode = LowLatencyRouteMode.LEGACY_ENV
+        # Every layered_develop route is deliberately recv-hook=False only.
+        # Keep the public API unchanged, but fail closed before reaching the
+        # native Develop assertion when a calibrated hint and recv hook are
+        # requested together.
+        if (return_recv_hook and
+                route_mode not in (LowLatencyRouteMode.LEGACY_ENV,
+                                   LowLatencyRouteMode.LAYERED_OPT)):
+            route_mode = LowLatencyRouteMode.LAYERED_OPT
+
         packed_recv_x, packed_recv_x_scales, packed_recv_count, packed_recv_src_info, packed_recv_weights_info, recv_token_unique_counter, recv_token_meta, recv_node_topk_froward_rank_mask, recv_node_tokens, packed_recv_layout_range, event, hook = \
             self.runtime.low_latency_dispatch(runtime_x, topk_idx, topk_weight,
                                               num_max_dispatch_tokens_per_rank, num_experts,
                                               quant_type, quant_group_size, fp8_round_scale,
-                                              async_finish, return_recv_hook, runtime_x_scales)
-        handle = (packed_recv_src_info, packed_recv_weights_info, recv_token_unique_counter, recv_token_meta, recv_node_topk_froward_rank_mask, recv_node_tokens, packed_recv_layout_range, num_max_dispatch_tokens_per_rank, x.size(1), num_experts)
+                                              async_finish, return_recv_hook, runtime_x_scales,
+                                              int(route_mode))
+        handle = (packed_recv_src_info, packed_recv_weights_info, recv_token_unique_counter, recv_token_meta, recv_node_topk_froward_rank_mask, recv_node_tokens, packed_recv_layout_range, num_max_dispatch_tokens_per_rank, x.size(1), num_experts, int(route_mode))
         tensors_to_record = (runtime_x, runtime_x_scales, topk_idx, topk_weight,
                              packed_recv_x, packed_recv_x_scales, packed_recv_count,
                              packed_recv_src_info, packed_recv_layout_range)
@@ -1046,7 +1110,8 @@ class Buffer:
                             use_logfmt: bool = False,
                             zero_copy: bool = False, async_finish: bool = False,
                             return_recv_hook: bool = False, out: Optional[torch.Tensor] = None,
-                            combine_wait_recv_cost_stats: Optional[torch.Tensor] = None) -> \
+                            combine_wait_recv_cost_stats: Optional[torch.Tensor] = None,
+                            ll_route_hint: RouteHint = None) -> \
             Tuple[torch.Tensor, EventOverlap, Callable]:
         """
         A low-latency implementation for combining tokens (reduce **with weights**) with IBGDA.
@@ -1076,18 +1141,46 @@ class Buffer:
             combine_wait_recv_cost_stats: a cumulative time spent waiting to receive each token tensor for statistics,
                 which should have shape `[num_ranks, num_ranks]` and be typed as `torch.int64`.
                 This is useful for detecting and pre-cisely localizing slow anomalies.
+            ll_route_hint: optional cross-check for the hint given to dispatch.
+                It must resolve to the same route. Usually leave it as ``None``:
+                the route resolved by dispatch is kept in ``handle``.
 
         Returns:
             combined_x: the reduced token tensor, with shape `[num_combined_tokens, num_topk]` and type `torch.bfloat16`.
             event: the event after executing the kernel (valid only if `async_finish` is set).
             hook: the receiving hook function (valid only if `return_recv_hook` is set).
         """
-        src_info, weight_info, recv_token_unique_counter, recv_token_meta, recv_node_topk_froward_rank_mask, recv_node_tokens, layout_range, num_max_dispatch_tokens_per_rank, hidden, num_experts = handle
+        if len(handle) == 10:
+            # Handles produced by older wheels retain their environment route.
+            src_info, weight_info, recv_token_unique_counter, recv_token_meta, recv_node_topk_froward_rank_mask, recv_node_tokens, layout_range, num_max_dispatch_tokens_per_rank, hidden, num_experts = handle
+            route_mode = LowLatencyRouteMode.LEGACY_ENV
+        elif len(handle) == 11:
+            src_info, weight_info, recv_token_unique_counter, recv_token_meta, recv_node_topk_froward_rank_mask, recv_node_tokens, layout_range, num_max_dispatch_tokens_per_rank, hidden, num_experts, route_mode = handle
+            route_mode = LowLatencyRouteMode(route_mode)
+        else:
+            raise ValueError(f"Unexpected low-latency handle length: {len(handle)}")
+        if ll_route_hint is not None:
+            requested_mode = select_low_latency_route(
+                self.group_size // 8, hidden, int(topk_idx.size(0)),
+                ll_route_hint,
+                num_max_tokens=num_max_dispatch_tokens_per_rank,
+                num_topk=int(topk_idx.size(1)),
+            )
+            if (return_recv_hook and
+                    requested_mode not in (LowLatencyRouteMode.LEGACY_ENV,
+                                           LowLatencyRouteMode.LAYERED_OPT)):
+                requested_mode = LowLatencyRouteMode.LAYERED_OPT
+            if requested_mode != route_mode:
+                raise ValueError(
+                    "low_latency_combine route differs from its dispatch route: "
+                    f"dispatch={route_mode.name}, combine={requested_mode.name}"
+                )
         combined_x, event, hook = self.runtime.low_latency_combine(x, topk_idx, topk_weights, src_info,  weight_info, recv_token_unique_counter, recv_token_meta, recv_node_topk_froward_rank_mask, recv_node_tokens, layout_range,
                                                                    packed_recv_count, comp_signal, block_m, threshold, num_sms,
                                                                    combine_wait_recv_cost_stats, 
                                                                    num_max_dispatch_tokens_per_rank, num_experts,
-                                                                   use_logfmt, zero_copy, async_finish, return_recv_hook, out)
+                                                                   use_logfmt, zero_copy, async_finish, return_recv_hook, out,
+                                                                   int(route_mode))
         tensors_to_record = (x, topk_idx, topk_weights, src_info, layout_range, combined_x)
         return combined_x, EventOverlap(event, tensors_to_record if async_finish else None), hook
 
@@ -1103,5 +1196,10 @@ class Buffer:
                 `[num_local_experts, num_ranks * num_max_dispatch_tokens_per_rank, hidden]`, you should fill this buffer
                 by yourself.
         """
-        src_info,  weight_info, recv_token_unique_counter, recv_token_meta, recv_node_topk_froward_rank_mask, recv_node_tokens, layout_range, num_max_dispatch_tokens_per_rank, hidden, num_experts = handle
+        if len(handle) == 11:
+            src_info, weight_info, recv_token_unique_counter, recv_token_meta, recv_node_topk_froward_rank_mask, recv_node_tokens, layout_range, num_max_dispatch_tokens_per_rank, hidden, num_experts, _ = handle
+        elif len(handle) == 10:
+            src_info, weight_info, recv_token_unique_counter, recv_token_meta, recv_node_topk_froward_rank_mask, recv_node_tokens, layout_range, num_max_dispatch_tokens_per_rank, hidden, num_experts = handle
+        else:
+            raise ValueError(f"Unexpected low-latency handle length: {len(handle)}")
         return self.runtime.get_next_low_latency_combine_buffer(num_max_dispatch_tokens_per_rank, hidden, num_experts)
