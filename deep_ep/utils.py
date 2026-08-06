@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 from typing import Any, Optional, Tuple
-
+import os
 import torch
 import torch.distributed as dist
 
@@ -73,3 +73,38 @@ def check_nvlink_connections(group: dist.ProcessGroup):
         group: the communication group.
     """
     # TODO
+
+
+_ROCSHMEM_DEFAULT_HEAP_SIZE = 1 << 30
+_ROCSHMEM_ALLOCATOR_ALIGNMENT = 128
+_ROCSHMEM_INTERNAL_HEAP_OVERHEAD = 1 << 21
+
+def _get_rocshmem_heap_size(num_rdma_bytes: int) -> int:
+    required_size = num_rdma_bytes + _ROCSHMEM_INTERNAL_HEAP_OVERHEAD
+    aligned_size = (
+        (required_size + _ROCSHMEM_ALLOCATOR_ALIGNMENT - 1)
+        // _ROCSHMEM_ALLOCATOR_ALIGNMENT
+        * _ROCSHMEM_ALLOCATOR_ALIGNMENT
+    )
+    return max(_ROCSHMEM_DEFAULT_HEAP_SIZE, aligned_size)
+
+
+def _get_env_bool(name: str, default: bool = False) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    value = value.strip().lower()
+    if value in ("1", "true", "t", "yes", "y", "on"):
+        return True
+    if value in ("0", "false", "f", "no", "n", "off", ""):
+        return False
+    raise ValueError(f"Invalid boolean value for {name}: {value!r}")
+
+def _get_env_int(name: str, default: int = 0) -> int:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    try:
+        return int(value.strip())
+    except ValueError:
+        raise ValueError(f"Invalid integer value for {name}: {value!r}")

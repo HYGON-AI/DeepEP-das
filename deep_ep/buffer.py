@@ -16,28 +16,8 @@ from .low_latency_policy import (
     select_low_latency_route,
 )
 
-from .utils import EventOverlap, check_nvlink_connections
+from .utils import EventOverlap, check_nvlink_connections, _get_rocshmem_heap_size, _get_env_bool, _get_env_int
 
-
-def _get_env_bool(name: str, default: bool = False) -> bool:
-    value = os.getenv(name)
-    if value is None:
-        return default
-    value = value.strip().lower()
-    if value in ("1", "true", "t", "yes", "y", "on"):
-        return True
-    if value in ("0", "false", "f", "no", "n", "off", ""):
-        return False
-    raise ValueError(f"Invalid boolean value for {name}: {value!r}")
-
-def _get_env_int(name: str, default: int = 0) -> int:
-    value = os.getenv(name)
-    if value is None:
-        return default
-    try:
-        return int(value.strip())
-    except ValueError:
-        raise ValueError(f"Invalid integer value for {name}: {value!r}")
 
 class Buffer:
     """
@@ -156,9 +136,9 @@ class Buffer:
 
             self.gda_num_qps_per_pe = max(int(os.environ.get('ROCSHMEM_GDA_NUM_QPS_PER_PE_DEFAULT_CTX', str(num_qps_per_rank))), num_qps_per_rank * self.group_size)
             os.environ["ROCSHMEM_GDA_NUM_QPS_DEFAULT_CTX"] = str(self.gda_num_qps_per_pe)
-            if self.num_rdma_bytes > (1 << 30):
-                rocshmem_num_rdma_bytes = ((self.num_rdma_bytes + (1 << 31) - 1) // (1 << 31)) * (1 << 31)
-                os.environ["ROCSHMEM_HEAP_SIZE"] = str(rocshmem_num_rdma_bytes)
+            os.environ["ROCSHMEM_MAX_NUM_CONTEXTS"] = str(max(32, Buffer.num_sms))
+            if self.num_rdma_bytes > 0:
+                os.environ["ROCSHMEM_HEAP_SIZE"] = str(_get_rocshmem_heap_size(self.num_rdma_bytes))
             if self.group_size <= 8:
                 os.environ["ROCSHMEM_BACKEND"] = "ipc"
 
@@ -198,13 +178,6 @@ class Buffer:
 
             # Get current device and set appropriate HCA
             current_device = torch.cuda.current_device()
-            # # Translate CUDA_VISIBLE_DEVICES
-            # if 'CUDA_VISIBLE_DEVICES' in os.environ:
-            #     visible_devices = os.environ['CUDA_VISIBLE_DEVICES'].split(",")
-            #     assert len(visible_devices) > current_device, f"CUDA_VISIBLE_DEVICES has {len(visible_devices)} entries which is fewer than the current device {current_device}"
-            #     assert visible_devices[current_device].isdigit(), f"DEEP_EP_DEVICE_TO_HCA_MAPPING requires CUDA_VISIBLE_DEVICES to contain integer indices"
-            #     current_device = int(visible_devices[current_device])
-
             assert current_device in device_mapping, f"Current HIP device {current_device} not found in DEEP_EP_DEVICE_TO_HCA_MAPPING"
             os.environ['DUSHMEM_ENABLE_PE_MAPPING'] = '1'
             os.environ['DUSHMEM_HCA_LIST'] = device_mapping[current_device]
@@ -219,10 +192,6 @@ class Buffer:
 
         self.runtime.destroy()
         self.runtime = None
-
-    # @staticmethod
-    # def is_sm90_compiled():
-    #     return deep_ep_cpp.is_sm90_compiled()
 
     @staticmethod
     def is_ll_layered_opt_enabled(group_size: int = 8) -> bool:
@@ -262,6 +231,7 @@ class Buffer:
 
         assert new_num_sms % 2 == 0, "The SM count must be new_num_sms % 2 == 0"
         assert new_num_sms % 3 == 0, "The SM count must be new_num_sms % 3 == 0"
+        os.environ["ROCSHMEM_MAX_NUM_CONTEXTS"] = str(max(32, new_num_sms))
         Buffer.num_sms = new_num_sms
 
     @staticmethod

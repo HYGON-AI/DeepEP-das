@@ -14,7 +14,6 @@ export GLOG_minloglevel=${GLOG_minloglevel:-2}
 
 # rocSHMEM
 export ROCSHMEM_GDA_NUM_QPS_DEFAULT_CTX=288
-export ROCSHMEM_MAX_NUM_CONTEXTS=60
 
 # SHCA environment.
 export ROCSHMEM_ALLOWED_IBV_DEVICES=mlx5_0,mlx5_1,mlx5_2,mlx5_3

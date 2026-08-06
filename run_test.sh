@@ -56,7 +56,6 @@ mpirun -np "${GPUS}" --hostfile "${HOSTFILE}" \
     -x ROCSHMEM_TOPO_FILE_FORCE \
     -x ROCSHMEM_HEAP_SIZE \
     -x ROCSHMEM_GDA_NUM_QPS_DEFAULT_CTX \
-    -x ROCSHMEM_MAX_NUM_CONTEXTS \
     -x DEEPEP_ENABLE_LL_LAYERED_OPT \
     bash -c "
         source ${DTK_ENV} && \

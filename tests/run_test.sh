@@ -3,19 +3,15 @@
 # SPDX-License-Identifier: MIT
 
 # rocSHMEM
-export ROCSHMEM_GDA_NUM_QPS_DEFAULT_CTX=288
-export ROCSHMEM_MAX_NUM_CONTEXTS=60
 export ROCSHMEM_ALLOWED_IBV_DEVICES=mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7,mlx5_8,mlx5_9
-export ROCSHMEM_HEAP_SIZE=3737418240
 export ROCSHMEM_TOPO_FILE_FORCE=./topo.config
+export DEEPEP_ENABLE_LL_LAYERED_OPT=1
 
 # export ROCSHMEM_IB_GID_INDEX=0      # ROCE
 # export ROCSHMEM_GDR_DISABLE_XDP=1   # disable xdp
-# export ROCSHMEM_DISABLE_HDP_FLUSH=1 # disable hdp flush
 
 # common
 export HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-export PYTHONPATH=$(pwd)/../
 
 # test
 # 用法:
