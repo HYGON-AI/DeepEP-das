@@ -1858,7 +1858,7 @@ LOW_LATENCY_DISPATCH_RECV:
         if (thread_id == 0) {
             *recv_token_unique_counter = 0;
         }
-        unsigned int* recv_weights_expert_mask = reinterpret_cast<unsigned int*>(packed_recv_src_info + num_local_experts * num_ranks * num_max_dispatch_tokens_per_rank);
+        unsigned long long* recv_weights_expert_mask = reinterpret_cast<unsigned long long*>(packed_recv_src_info + num_local_experts * num_ranks * num_max_dispatch_tokens_per_rank);
         for (int i = thread_id; i < num_ranks * num_max_dispatch_tokens_per_rank; i += num_threads) {
             recv_weights_expert_mask[i] = 0;
         }
@@ -2085,17 +2085,18 @@ LOW_LATENCY_DISPATCH_RECV:
         const auto recv_x_int4 = reinterpret_cast<int4*>(packed_recv_x) +
                 local_expert_idx * num_ranks * num_max_dispatch_tokens_per_rank * hidden_int4;
         const auto recv_src_info = packed_recv_src_info + local_expert_idx * num_ranks * num_max_dispatch_tokens_per_rank;
-        unsigned int* recv_weights_expert_mask = reinterpret_cast<unsigned int*>(packed_recv_src_info + num_local_experts * num_ranks * num_max_dispatch_tokens_per_rank);
+        unsigned long long* recv_weights_expert_mask = reinterpret_cast<unsigned long long*>(packed_recv_src_info + num_local_experts * num_ranks * num_max_dispatch_tokens_per_rank);
         const auto recv_range = packed_recv_layout_range + local_expert_idx * num_ranks;
 
         // Shared between sub-warps in warp groups
         __shared__ int shared_num_recv_tokens[kNumMaxWarpGroups], shared_recv_token_begin_idx[kNumMaxWarpGroups];
 
         // Wait tokens to arrive
-        // NOTES: using sub-warp 1 to overlap with sub-warp 0
+        // NOTES: use sub-warp 1 to overlap with sub-warp 0 when available
         int num_recv_tokens = 0, recv_token_begin_idx = 0;
-        EP_DEVICE_ASSERT(num_warps_per_group > 1 and num_warp_groups < 15);
-        if (sub_warp_id == 1 and lane_id == 0) {
+        EP_DEVICE_ASSERT(num_warps_per_group > 0 and num_warp_groups <= kNumMaxWarpGroups);
+        const int recv_wait_warp_id = num_warps_per_group > 1 ? 1 : 0;
+        if (sub_warp_id == recv_wait_warp_id and lane_id == 0) {
         #ifdef DEEPEP_DEVICE_DEBUG
             long long int start;
             bool isTimeout = false;
@@ -2153,7 +2154,7 @@ LOW_LATENCY_DISPATCH_RECV:
                 const int flat_key = src_rank * num_max_dispatch_tokens_per_rank + recv_src_info_idx;
                 const int local_weight = ld_nc_global(reinterpret_cast<int*>(src_src_idx + 1));
                 recv_src_info[flat_key] = pack2<int, int64_t>(recv_token_begin_idx + i, local_weight);
-                const uint32_t bit = 1u << local_expert_idx;
+                const unsigned long long bit = 1ull << local_expert_idx;
                 atomicOr(recv_weights_expert_mask + flat_key, bit);
                 const int node_meta_stride = 8 * num_max_dispatch_tokens_per_rank;
 
@@ -2237,10 +2238,11 @@ void dispatch_ll_layered_opt(void* packed_recv_x, void* packed_recv_x_scales,
     constexpr int kLayeredOptMinSms = 48;
     constexpr int kLayeredOptMaxSms = 80;
     constexpr int kNumMaxTopK = 16;
-    constexpr int kNumMaxExperts = 512;
+    constexpr int kNumMaxExperts = 896;
     EP_HOST_ASSERT(num_ranks >= NUM_MAX_NVL_PEERS and num_ranks % NUM_MAX_NVL_PEERS == 0);
     EP_HOST_ASSERT(num_topk <= kNumMaxTopK);
     EP_HOST_ASSERT(num_experts <= kNumMaxExperts);
+    EP_HOST_ASSERT(num_experts / num_ranks <= 64);
     EP_HOST_ASSERT(quant_type >= 0 && quant_type <= 3);
     EP_HOST_ASSERT(quant_group_size == 0 || quant_group_size == QUANTIZATION_GROUPSIZE);
     EP_HOST_ASSERT(quant_type != 3 || (fp8_round_scale && quant_group_size == QUANTIZATION_GROUPSIZE));
@@ -2389,8 +2391,8 @@ combine_ll_layered_opt(void* combined_x,
             const int  dst_rank    = static_cast<int>(meta & 0xffffffff);
             const int  token_src_idx = static_cast<int>(meta >> 32);
             const int  flat_idx           = dst_rank * num_max_dispatch_tokens_per_rank + token_src_idx;
-            const unsigned int* weights_expert_mask = reinterpret_cast<const unsigned int*>(src_info + num_local_experts * num_ranks * num_max_dispatch_tokens_per_rank);
-            const unsigned int  expert_mask = __ldg(weights_expert_mask + flat_idx);
+            const unsigned long long* weights_expert_mask = reinterpret_cast<const unsigned long long*>(src_info + num_local_experts * num_ranks * num_max_dispatch_tokens_per_rank);
+            const unsigned long long expert_mask = __ldg(weights_expert_mask + flat_idx);
             // expert_mask cannot be 0 because the tokens being iterated over have already been filtered.
             // if (expert_mask == 0) continue;
 
@@ -2399,7 +2401,7 @@ combine_ll_layered_opt(void* combined_x,
                     const int num_signals_per_expert = ceil_div(num_ranks * num_max_dispatch_tokens_per_rank, block_m);
                     #pragma unroll
                     for (int j = 0; j < num_local_experts; ++j) {
-                        if (expert_mask & (1u << j)) {
+                        if (expert_mask & (1ull << j)) {
                             const int64_t idx_weight = __ldg(src_info + j * num_ranks * num_max_dispatch_tokens_per_rank + flat_idx);
                             const int packed_recv_idx = static_cast<int>(idx_weight & 0xffffffff);
                             EP_DEVICE_ASSERT(packed_recv_idx >= 0 and packed_recv_idx < packed_recv_count[j]);
@@ -2415,7 +2417,7 @@ combine_ll_layered_opt(void* combined_x,
                 float combined_values[kNumElemsPerInt4] = {0.0f};
                 #pragma unroll
                 for (int j = 0; j < num_local_experts; ++j) {
-                    if (expert_mask & (1u << j)) {
+                    if (expert_mask & (1ull << j)) {
                         // weight_info and src_info can be concatenated.
                         const int64_t idx_weight = __ldg(src_info + j * num_ranks * num_max_dispatch_tokens_per_rank + flat_idx);
                         const int pack_recv_src_idx = static_cast<int>(idx_weight & 0xffffffff);
@@ -2798,7 +2800,7 @@ void combine_ll_layered_opt_impl(void* combined_x,
                                  int phases) {
 
     constexpr int kNumMaxTopk = 16;
-    constexpr int kNumMaxExperts = 512;
+    constexpr int kNumMaxExperts = 896;
     // Check workspace
     auto atomic_clean_flag = reinterpret_cast<int*>(workspace);
     EP_HOST_ASSERT(num_ranks >= NUM_MAX_NVL_PEERS and num_ranks % NUM_MAX_NVL_PEERS == 0);
@@ -2806,6 +2808,7 @@ void combine_ll_layered_opt_impl(void* combined_x,
     // EP_HOST_ASSERT(sizeof(int) <= NUM_WORKSPACE_BYTES);
     EP_HOST_ASSERT(num_topk <= kNumMaxTopk);
     EP_HOST_ASSERT(num_experts <= kNumMaxExperts);
+    EP_HOST_ASSERT(num_experts / num_ranks <= 64);
     if constexpr (kUseSBO) {
         EP_HOST_ASSERT(packed_recv_count != nullptr and comp_signal != nullptr);
         EP_HOST_ASSERT(block_m > 0 and threshold > 0);
