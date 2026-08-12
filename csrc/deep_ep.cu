@@ -339,10 +339,10 @@ Buffer::get_dispatch_layout(const torch::Tensor &topk_idx, int num_experts,
 
     // Allocate all tensors on comm stream if set
     // NOTES: do not allocate tensors upfront!
-    auto compute_stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA();
+    auto compute_stream = get_current_torch_stream();
     if (allocate_on_comm_stream) {
         EP_HOST_ASSERT(previous_event.has_value() and async);
-        at::hip::setCurrentHIPStreamMasqueradingAsCUDA(comm_stream);
+        set_current_torch_stream(comm_stream);
     }
 
     // Wait previous tasks to be finished
@@ -392,7 +392,7 @@ Buffer::get_dispatch_layout(const torch::Tensor &topk_idx, int num_experts,
 
     // Switch back compute stream
     if (allocate_on_comm_stream)
-        at::hip::setCurrentHIPStreamMasqueradingAsCUDA(compute_stream);
+        set_current_torch_stream(compute_stream);
 
     return {num_tokens_per_rank, num_tokens_per_rdma_rank, num_tokens_per_expert, is_token_in_rank,
             event};
@@ -497,10 +497,10 @@ Buffer::intranode_dispatch(
 
     // Allocate all tensors on comm stream if set
     // NOTES: do not allocate tensors upfront!
-    auto compute_stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA();
+    auto compute_stream = get_current_torch_stream();
     if (allocate_on_comm_stream) {
         EP_HOST_ASSERT(previous_event.has_value() and async);
-        at::hip::setCurrentHIPStreamMasqueradingAsCUDA(comm_stream);
+        set_current_torch_stream(comm_stream);
     }
 
     // Wait previous tasks to be finished
@@ -669,7 +669,7 @@ Buffer::intranode_dispatch(
 
     // Switch back compute stream
     if (allocate_on_comm_stream)
-        at::hip::setCurrentHIPStreamMasqueradingAsCUDA(compute_stream);
+        set_current_torch_stream(compute_stream);
 
     // Return values
     return {recv_x,
@@ -723,10 +723,10 @@ Buffer::intranode_combine(const torch::Tensor &x, const std::optional<torch::Ten
 
     // Allocate all tensors on comm stream if set
     // NOTES: do not allocate tensors upfront!
-    auto compute_stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA();
+    auto compute_stream = get_current_torch_stream();
     if (allocate_on_comm_stream) {
         EP_HOST_ASSERT(previous_event.has_value() and async);
-        at::hip::setCurrentHIPStreamMasqueradingAsCUDA(comm_stream);
+        set_current_torch_stream(comm_stream);
     }
 
     // Wait previous tasks to be finished
@@ -807,7 +807,7 @@ Buffer::intranode_combine(const torch::Tensor &x, const std::optional<torch::Ten
 
     // Switch back compute stream
     if (allocate_on_comm_stream)
-        at::hip::setCurrentHIPStreamMasqueradingAsCUDA(compute_stream);
+        set_current_torch_stream(compute_stream);
 
     return {recv_x, recv_topk_weights, event};
 }
@@ -937,10 +937,10 @@ Buffer::internode_dispatch(const torch::Tensor &x, const std::optional<torch::Te
 
     // Allocate all tensors on comm stream if set
     // NOTES: do not allocate tensors upfront!
-    auto compute_stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA();
+    auto compute_stream = get_current_torch_stream();
     if (allocate_on_comm_stream) {
         EP_HOST_ASSERT(previous_event.has_value() and async);
-        at::hip::setCurrentHIPStreamMasqueradingAsCUDA(comm_stream);
+        set_current_torch_stream(comm_stream);
     }
 
     // Wait previous tasks to be finished
@@ -1125,7 +1125,7 @@ Buffer::internode_dispatch(const torch::Tensor &x, const std::optional<torch::Te
 
     // Switch back compute stream
     if (allocate_on_comm_stream)
-        at::hip::setCurrentHIPStreamMasqueradingAsCUDA(compute_stream);
+        set_current_torch_stream(compute_stream);
 
     // Return values
     return {recv_x,
@@ -1203,10 +1203,10 @@ Buffer::internode_combine(
 
     // Allocate all tensors on comm stream if set
     // NOTES: do not allocate tensors upfront!
-    auto compute_stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA();
+    auto compute_stream = get_current_torch_stream();
     if (allocate_on_comm_stream) {
         EP_HOST_ASSERT(previous_event.has_value() and async);
-        at::hip::setCurrentHIPStreamMasqueradingAsCUDA(comm_stream);
+        set_current_torch_stream(comm_stream);
     }
 
     // Wait previous tasks to be finished
@@ -1297,7 +1297,7 @@ Buffer::internode_combine(
 
     // Switch back compute stream
     if (allocate_on_comm_stream)
-        at::hip::setCurrentHIPStreamMasqueradingAsCUDA(compute_stream);
+        set_current_torch_stream(compute_stream);
 
     // Return values
     return {combined_x, combined_topk_weights, event};
@@ -1325,7 +1325,7 @@ void Buffer::clean_low_latency_buffer(int num_max_dispatch_tokens_per_rank, int 
 
     internode_ll::clean_low_latency_buffer(clean_meta_0.first, clean_meta_0.second,
                                            clean_meta_1.first, clean_meta_1.second,
-                                           at::hip::getCurrentHIPStreamMasqueradingAsCUDA());
+                                           get_current_torch_stream());
 }
 
 std::tuple<torch::Tensor, std::optional<torch::Tensor>, torch::Tensor, torch::Tensor, std::optional<torch::Tensor>, std::optional<torch::Tensor>, std::optional<torch::Tensor>, std::optional<torch::Tensor>, std::optional<torch::Tensor>, torch::Tensor, std::optional<EventHandle>, std::optional<std::function<void()>>>
@@ -1352,7 +1352,7 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
     auto num_topk = static_cast<int>(topk_idx.size(1));
     auto num_local_experts = num_experts / num_ranks;
 
-    auto compute_stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA();
+    auto compute_stream = get_current_torch_stream();
     EP_HOST_ASSERT(not (async and return_recv_hook));
 
     auto packed_recv_weights_info = std::optional<torch::Tensor>(); // The last line is used to record the meaningful location of local experts.
@@ -1669,7 +1669,7 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
 
     // Wait previous tasks to be finished
     // NOTES: the hook mode will always use the default stream
-    auto compute_stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA();
+    auto compute_stream = get_current_torch_stream();
     auto launch_stream = return_recv_hook ? compute_stream : comm_stream;
     EP_HOST_ASSERT(not (async and return_recv_hook));
     if (not return_recv_hook)

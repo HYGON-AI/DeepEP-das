@@ -4,19 +4,42 @@
 #pragma once
 
 #include <ATen/hip/HIPContext.h>
+#include <torch/version.h>
 #include "kernels/exception.cuh"
 
 namespace deep_ep {
+
+#if TORCH_VERSION_MAJOR > 2 || (TORCH_VERSION_MAJOR == 2 && TORCH_VERSION_MINOR >= 11)
+using TorchStream = at::cuda::CUDAStream;
+
+inline TorchStream get_current_torch_stream() {
+    return at::cuda::getCurrentCUDAStream();
+}
+
+inline void set_current_torch_stream(const TorchStream &stream) {
+    at::cuda::setCurrentCUDAStream(stream);
+}
+#else
+using TorchStream = at::hip::HIPStreamMasqueradingAsCUDA;
+
+inline TorchStream get_current_torch_stream() {
+    return at::hip::getCurrentHIPStreamMasqueradingAsCUDA();
+}
+
+inline void set_current_torch_stream(const TorchStream &stream) {
+    at::hip::setCurrentHIPStreamMasqueradingAsCUDA(stream);
+}
+#endif
 
 struct EventHandle {
     std::shared_ptr<torch::Event> event;
 
     EventHandle() {
         event = std::make_shared<torch::Event>(torch::kCUDA);
-        event->record(at::hip::getCurrentHIPStreamMasqueradingAsCUDA());
+        event->record(get_current_torch_stream());
     }
 
-    explicit EventHandle(const at::hip::HIPStreamMasqueradingAsCUDA &stream) {
+    explicit EventHandle(const TorchStream &stream) {
         event = std::make_shared<torch::Event>(torch::kCUDA);
         event->record(stream);
     }
@@ -24,23 +47,22 @@ struct EventHandle {
     EventHandle(const EventHandle &other) = default;
 
     void current_stream_wait() const {
-        at::hip::getCurrentHIPStreamMasqueradingAsCUDA().unwrap().wait(*event);
+        get_current_torch_stream().unwrap().wait(*event);
     }
 };
 
-inline torch::Event create_event(const at::hip::HIPStreamMasqueradingAsCUDA &s) {
+inline torch::Event create_event(const TorchStream &s) {
     auto event = torch::Event(torch::kCUDA);
     event.record(s);
     return event;
 }
 
-inline void stream_wait(const at::hip::HIPStreamMasqueradingAsCUDA &s_0,
-                        const at::hip::HIPStreamMasqueradingAsCUDA &s_1) {
+inline void stream_wait(const TorchStream &s_0, const TorchStream &s_1) {
     EP_HOST_ASSERT(s_0.id() != s_1.id());
     s_0.unwrap().wait(create_event(s_1));
 }
 
-inline void stream_wait(const at::hip::HIPStreamMasqueradingAsCUDA &s, const EventHandle &event) {
+inline void stream_wait(const TorchStream &s, const EventHandle &event) {
     s.unwrap().wait(*event.event);
 }
 

@@ -35,7 +35,7 @@ def get_version_add(sha: Optional[str] = None) -> str:
     result = subprocess.run(command, shell=True, capture_output=False, text=True)
     deepep_root = os.path.dirname(os.path.abspath(__file__))
     add_version_path = os.path.join(os.path.join(deepep_root, "deep_ep"), "version.py")
-    major, minor, _ = torch.__version__.split('.')
+    major, minor = torch.__version__.split('.')[:2]
     if add_git_version:
         if sha != 'Unknown':
             if sha is None:
