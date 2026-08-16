@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
 
 # Default values
 testmode="internode"
@@ -21,9 +23,10 @@ done
 
 test_extra_args="${extra_args[*]}"
 
-CURRENT_DIR=$(cd "$(dirname "$0")" && pwd)
-echo "CURRENT_DIR = ${CURRENT_DIR}"
-TEST_DIR=${CURRENT_DIR}/tests_mpi
+TEST_DIR=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "${TEST_DIR}/.." && pwd)
+echo "TEST_DIR = ${TEST_DIR}"
+echo "ROOT = ${ROOT}"
 
 DTK_ENV="/opt/dtk/env.sh"
 TEST_ENV=${TEST_DIR}/test_env.sh
@@ -35,7 +38,7 @@ PORT="${PORT:-1234}"
 echo "HOST=${HOST}, PORT=${PORT}, GPUS=${GPUS}"
 
 source "${TEST_ENV}"
-export PYTHONPATH="${CURRENT_DIR}:${PYTHONPATH:-}"
+export PYTHONPATH="${ROOT}:${PYTHONPATH:-}"
 export NCCL_SOCKET_IFNAME="${NCCL_SOCKET_IFNAME:-^lo,docker0}"
 export NCCL_NET_PLUGIN="${NCCL_NET_PLUGIN:-shca}"
 export RCCL_NET_PLUGIN="${RCCL_NET_PLUGIN:-shca}"
@@ -71,9 +74,9 @@ mpirun -np "${GPUS}" --hostfile "${HOSTFILE}" \
 wait
 
 # Modify hostfile to select the test mode:
-# ./run_test.sh --testmode=intranode
-# ./run_test.sh --testmode=internode
-# ./run_test.sh --testmode=lowlatency
+# ./tests_mpi/run_test.sh --testmode=intranode
+# ./tests_mpi/run_test.sh --testmode=internode
+# ./tests_mpi/run_test.sh --testmode=lowlatency
 
 # If scripts have CRLF line endings:
 # sed -i 's/\r$//' build.sh run_test.sh tests_mpi/*.sh tests_mpi/hostfile
