@@ -104,16 +104,19 @@ struct LowLatencyLaunchConfig {
 };
 
 inline LowLatencyLaunchConfig get_low_latency_launch_config(int num_experts,
-                                                            int num_device_sms, int min_num_sms,
+                                                            int num_device_sms, int preferred_min_num_sms,
                                                             int max_num_sms, int min_num_warps,
                                                             int max_num_warps = 16, int num_nodes = 1) {
+    EP_HOST_ASSERT(min_num_warps > 0 and min_num_warps <= max_num_warps);
     EP_HOST_ASSERT(num_nodes > 0);
     EP_HOST_ASSERT(num_experts % num_nodes == 0);
-    EP_HOST_ASSERT(num_device_sms >= min_num_sms);
 
     const int num_local_node_experts = num_experts / num_nodes;
     const int upper_num_sms = num_device_sms < max_num_sms ? num_device_sms : max_num_sms;
-    for (int effective_num_sms = upper_num_sms; effective_num_sms >= min_num_sms; --effective_num_sms) {
+
+    // Prefer balanced exact layouts in the tuned SM range before using a
+    // compatibility fallback.
+    for (int effective_num_sms = upper_num_sms; effective_num_sms >= preferred_min_num_sms; --effective_num_sms) {
         if (num_experts % effective_num_sms != 0 or effective_num_sms % num_nodes != 0)
             continue;
         const int num_warp_groups = num_experts / effective_num_sms;
@@ -123,6 +126,43 @@ inline LowLatencyLaunchConfig get_low_latency_launch_config(int num_experts,
             num_local_node_experts % num_warp_groups == 0 and
             min_num_warps <= num_warps and num_warps >= num_nodes) { // If num_warps is less than num_nodes, the first warp of a different block can also be used to initiate an IBGDA task.
             return {effective_num_sms, num_warp_groups, num_warps_per_group, num_warps};
+        }
+    }
+
+    if (num_nodes == 1) {
+        // Ordinary kernels and single-node layered kernels guard expert indices,
+        // so a partially filled last CTA is safe. Use the smallest valid group
+        // count to retain active SMs without launching expert-idle CTAs.
+        const int min_num_warp_groups = ceil_div(num_experts, upper_num_sms);
+        for (int num_warp_groups = min_num_warp_groups;
+             num_warp_groups <= max_num_warps; ++num_warp_groups) {
+            const int num_warps_per_group = max_num_warps / num_warp_groups;
+            const int num_warps = num_warp_groups * num_warps_per_group;
+            const int num_sms = ceil_div(num_experts, num_warp_groups);
+            if (num_warps_per_group > 0 and min_num_warps <= num_warps and
+                num_sms <= upper_num_sms) {
+                return {num_sms, num_warp_groups, num_warps_per_group, num_warps};
+            }
+        }
+    } else {
+        // Layered kernels divide grouped SMs evenly between nodes. Keep the
+        // exact per-node mapping, but allow a lower SM count as a correctness
+        // fallback when top-k needs more warps per block.
+        const int fallback_upper_num_sms =
+            upper_num_sms < preferred_min_num_sms ? upper_num_sms : preferred_min_num_sms - 1;
+        for (int effective_num_sms = fallback_upper_num_sms;
+             effective_num_sms > 0; --effective_num_sms) {
+            if (num_experts % effective_num_sms != 0 or effective_num_sms % num_nodes != 0)
+                continue;
+            const int num_warp_groups = num_experts / effective_num_sms;
+            const int num_warps_per_group =
+                num_warp_groups == 0 ? 0 : max_num_warps / num_warp_groups;
+            const int num_warps = num_warp_groups * num_warps_per_group;
+            if (num_warps_per_group > 0 and
+                num_local_node_experts % num_warp_groups == 0 and
+                min_num_warps <= num_warps and num_warps >= num_nodes) {
+                return {effective_num_sms, num_warp_groups, num_warps_per_group, num_warps};
+            }
         }
     }
 
@@ -641,14 +681,13 @@ void dispatch(void* packed_recv_x, void* packed_recv_x_scales,
     constexpr int kMinSms = 48;
     constexpr int kMaxSms = 80;
     constexpr int kNumMaxTopK = 16;
+    EP_HOST_ASSERT(num_topk <= kNumMaxTopK);
     const auto ll_cfg = get_low_latency_launch_config(
-        num_experts, num_device_sms, kMinSms, kMaxSms, kNumMaxTopK, kMaxNumWarps);
+        num_experts, num_device_sms, kMinSms, kMaxSms, num_topk, kMaxNumWarps);
     const auto num_warp_groups = ll_cfg.num_warp_groups;
     const auto num_warps_per_group = ll_cfg.num_warps_per_group;
     const auto num_warps = ll_cfg.num_warps;
     const auto num_sms = ll_cfg.num_sms;
-    EP_HOST_ASSERT(num_topk <= kNumMaxTopK);
-
     // Workspace checks
     auto atomic_counter_per_expert = reinterpret_cast<int*>(workspace);
     auto atomic_finish_counter_per_expert = atomic_counter_per_expert + num_experts;
@@ -2249,7 +2288,7 @@ void dispatch_ll_layered_opt(void* packed_recv_x, void* packed_recv_x_scales,
     const int num_nodes = num_ranks / NUM_MAX_NVL_PEERS;
     const auto ll_cfg = get_low_latency_launch_config(num_experts, num_device_sms,
                                                       kLayeredOptMinSms, kLayeredOptMaxSms,
-                                                      kNumMaxTopK, 16, num_nodes);
+                                                      num_topk, 16, num_nodes);
     const auto num_warp_groups = ll_cfg.num_warp_groups;
     const auto num_warps_per_group = ll_cfg.num_warps_per_group;
     const auto num_warps = ll_cfg.num_warps;

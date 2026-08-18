@@ -663,18 +663,22 @@ struct LayeredOptLaunchConfig {
 };
 
 inline LayeredOptLaunchConfig get_layered_opt_launch_config(int num_experts, int num_ranks,
-                                                            int num_device_sms, int min_num_sms,
-                                                            int max_num_sms, int max_num_topk,
+                                                            int num_device_sms, int preferred_min_num_sms,
+                                                            int max_num_sms, int min_num_warps,
                                                             int max_num_warps = 16) {
+    EP_HOST_ASSERT(num_experts > 0);
     EP_HOST_ASSERT(num_ranks % NUM_MAX_NVL_PEERS == 0);
     const int nodes_nums = num_ranks / NUM_MAX_NVL_PEERS;
     EP_HOST_ASSERT(nodes_nums > 0);
     EP_HOST_ASSERT(num_experts % nodes_nums == 0);
-    EP_HOST_ASSERT(num_device_sms > min_num_sms);
+    EP_HOST_ASSERT(num_device_sms > 0 and preferred_min_num_sms > 0 and
+                   max_num_sms >= preferred_min_num_sms);
+    EP_HOST_ASSERT(min_num_warps > 0 and min_num_warps <= max_num_warps);
 
     const int num_local_node_experts = num_experts / nodes_nums;
     const int upper_num_sms = num_device_sms < max_num_sms ? num_device_sms : max_num_sms;
-    for (int effective_num_sms = upper_num_sms; effective_num_sms >= min_num_sms; --effective_num_sms) {
+    for (int effective_num_sms = upper_num_sms;
+         effective_num_sms >= preferred_min_num_sms; --effective_num_sms) {
         if (num_experts % effective_num_sms != 0 or effective_num_sms % nodes_nums != 0)
             continue;
         const int num_warp_groups = num_experts / effective_num_sms;
@@ -682,8 +686,41 @@ inline LayeredOptLaunchConfig get_layered_opt_launch_config(int num_experts, int
         const int num_warps = num_warp_groups * num_warps_per_group;
         if (num_warps_per_group > 0 and
             num_local_node_experts % num_warp_groups == 0 and
-            max_num_topk + 1 <= num_warps and num_warps >= nodes_nums) { // If num_warps is less than nodes_nums, the first warp of a different block can also be used to initiate an IBGDA task.
+            min_num_warps <= num_warps and num_warps >= nodes_nums) { // If num_warps is less than nodes_nums, the first warp of a different block can also be used to initiate an IBGDA task.
             return {effective_num_sms, num_warp_groups, num_warps_per_group, num_warps};
+        }
+    }
+
+    if (nodes_nums == 1) {
+        const int min_num_warp_groups = ceil_div(num_experts, upper_num_sms);
+        for (int num_warp_groups = min_num_warp_groups;
+             num_warp_groups <= max_num_warps; ++num_warp_groups) {
+            const int num_warps_per_group = max_num_warps / num_warp_groups;
+            const int num_warps = num_warp_groups * num_warps_per_group;
+            const int num_sms = ceil_div(num_experts, num_warp_groups);
+            if (num_warps_per_group > 0 and min_num_warps <= num_warps and
+                num_sms <= upper_num_sms) {
+                return {num_sms, num_warp_groups, num_warps_per_group, num_warps};
+            }
+        }
+    } else {
+        // Multi-node layered kernels require an exact expert mapping per node.
+        // Keep that constraint, but allow fewer SMs when top-k needs more warps.
+        const int fallback_upper_num_sms =
+            upper_num_sms < preferred_min_num_sms ? upper_num_sms : preferred_min_num_sms - 1;
+        for (int effective_num_sms = fallback_upper_num_sms;
+             effective_num_sms > 0; --effective_num_sms) {
+            if (num_experts % effective_num_sms != 0 or effective_num_sms % nodes_nums != 0)
+                continue;
+            const int num_warp_groups = num_experts / effective_num_sms;
+            const int num_warps_per_group =
+                num_warp_groups == 0 ? 0 : max_num_warps / num_warp_groups;
+            const int num_warps = num_warp_groups * num_warps_per_group;
+            if (num_warps_per_group > 0 and
+                num_local_node_experts % num_warp_groups == 0 and
+                min_num_warps <= num_warps and num_warps >= nodes_nums) {
+                return {effective_num_sms, num_warp_groups, num_warps_per_group, num_warps};
+            }
         }
     }
 
@@ -1575,13 +1612,13 @@ void dispatch_ll_layered_develop(void* packed_recv_x, void* packed_recv_x_scales
 
     constexpr int kLayeredOptMinSms = 48;
     constexpr int kLayeredOptMaxSms = 80;
-    constexpr int kNumMaxTopK = 11;
-    EP_HOST_ASSERT(num_topk <= kNumMaxTopK);
+    constexpr int kNumMaxTopK = 16;
+    EP_HOST_ASSERT(num_topk > 0 and num_topk <= kNumMaxTopK);
     EP_HOST_ASSERT(quant_type >= 0 && quant_type <= 3);
     EP_HOST_ASSERT(quant_group_size == 0 || quant_group_size == QUANTIZATION_GROUPSIZE);
     EP_HOST_ASSERT(quant_type != 3 || (fp8_round_scale && quant_group_size == QUANTIZATION_GROUPSIZE));
     const auto ll_cfg = get_layered_opt_launch_config(num_experts, num_ranks, num_device_sms,
-                                                      kLayeredOptMinSms, kLayeredOptMaxSms, kNumMaxTopK);
+                                                      kLayeredOptMinSms, kLayeredOptMaxSms, num_topk);
     const auto num_warp_groups = ll_cfg.num_warp_groups;
     const auto num_warps_per_group = ll_cfg.num_warps_per_group;
     const auto num_warps = ll_cfg.num_warps;
@@ -2169,12 +2206,12 @@ void combine_ll_layered_develop(void* combined_x,
                             void* workspace, int num_device_sms, int num_sms, hipStream_t stream,
                             int low_latency_route_mode) {
 
-    constexpr int kNumMaxTopk = 11;
+    constexpr int kNumMaxTopk = 16;
     // Check workspace
     auto atomic_clean_flag = reinterpret_cast<int*>(workspace);
     EP_HOST_ASSERT((1 + num_experts) * sizeof(int) <= NUM_WORKSPACE_BYTES);
     // EP_HOST_ASSERT(sizeof(int) <= NUM_WORKSPACE_BYTES);
-    EP_HOST_ASSERT(num_topk <= kNumMaxTopk);
+    EP_HOST_ASSERT(num_topk > 0 and num_topk <= kNumMaxTopk);
     const bool route_override = low_latency_route_mode >= 0;
     EP_HOST_ASSERT(!route_override || low_latency_route_mode <= 4);
     const char* develop_env = std::getenv("DEEPEP_ENABLE_LL_LAYERED_DEVELOP");
