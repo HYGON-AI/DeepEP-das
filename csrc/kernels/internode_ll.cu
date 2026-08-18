@@ -1178,7 +1178,7 @@ combine_sbo(bool disable_ll_layered,
     const auto warp_group_id = warp_id / num_warps_per_group;  // 0 0 0 ...  0
     const auto sub_warp_id = warp_id % num_warps_per_group;    // 0 1 2 ...  15
     const auto responsible_expert_idx = sm_id * num_warp_groups + warp_group_id;
-    
+
     int* next_clean_data_ready_counter = reinterpret_cast<int*>(next_clean + num_experts);
     const auto num_nvl_ranks = NUM_MAX_NVL_PEERS;
     const auto num_nodes = num_ranks / num_nvl_ranks;
@@ -1269,10 +1269,10 @@ combine_sbo(bool disable_ll_layered,
 
         const auto local_expert_idx = shared_local_expert_idx;
         const auto global_expert_idx = rank * num_local_experts + local_expert_idx;
-        const auto local_x = static_cast<const int4*>(x) + 
+        const auto local_x = static_cast<const int4*>(x) +
                                 local_expert_idx * num_ranks * num_max_dispatch_tokens_per_rank * hidden_bf16_int4;
         const auto local_src_info = src_info + local_expert_idx * num_ranks * num_max_dispatch_tokens_per_rank;
-        const auto rdma_send_x_vec = static_cast<uint8_t*>(rdma_send_x) + 
+        const auto rdma_send_x_vec = static_cast<uint8_t*>(rdma_send_x) +
                                         local_expert_idx * num_ranks * num_max_dispatch_tokens_per_rank * num_bytes_per_slot;
 
         int num_tokens_per_expert, num_signal_per_expert, local_expert_signal_idx;
@@ -1296,13 +1296,13 @@ combine_sbo(bool disable_ll_layered,
             const auto x_int4 = local_x + token_idx * hidden_bf16_int4;
             const auto rdma_send_type_row = reinterpret_cast<int*>(rdma_send_x_vec + token_idx * num_bytes_per_slot);
             const auto rdma_send_x_vec_row = reinterpret_cast<uint8_t*>(rdma_send_type_row);
-    
-            const auto dst_rank = static_cast<int>(__ldg(local_src_info + token_idx) >> 32);         
+
+            const auto dst_rank = static_cast<int>(__ldg(local_src_info + token_idx) >> 32);
             const auto src_idx = static_cast<int>(__ldg(local_src_info + token_idx) & 0xffffffff);
 
             const auto buf_ptr = reinterpret_cast<int64_t>(rdma_send_x_vec_row);
             const auto dst_ptr = reinterpret_cast<uint64_t>(rdma_recv_x) + (global_expert_idx * num_max_dispatch_tokens_per_rank + src_idx) * num_bytes_per_slot;
-        
+
             uint64_t p2p_ptr = internode::shmem_get_p2p_ptr((void*)dst_ptr, rank, dst_rank);
             if (p2p_ptr == 0) {  // RDMA
                 const auto buf_int4_ptr = reinterpret_cast<int4*>(buf_ptr);
@@ -1324,7 +1324,7 @@ combine_sbo(bool disable_ll_layered,
         __syncthreads();
 
         bool put_finish_flag = false;
-        if (sub_warp_id == 0) {  // 
+        if (sub_warp_id == 0) {  //
             if (lane_id == 0) {
                 const auto finish_counter = (num_tokens_per_expert == 0 ? 1 : ceil_div(num_tokens_per_expert, block_m));
                 if ((atomicAdd(atomic_finish_counter_per_expert + local_expert_idx, 1) + 1) == finish_counter)
