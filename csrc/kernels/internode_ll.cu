@@ -587,7 +587,8 @@ LOW_LATENCY_DISPATCH_RECV:
         int num_recv_tokens, recv_token_begin_idx;
         // EP_DEVICE_ASSERT(num_warps_per_group > 1);
 
-        if (sub_warp_id == 1 and lane_id == 0) {
+        const auto recv_wait_warp_id = num_warps_per_group > 1 ? 1 : 0;
+        if (sub_warp_id == recv_wait_warp_id and lane_id == 0) {
             while ((num_recv_tokens = ld_acquire_global(reinterpret_cast<int*>(rdma_recv_count + local_expert_idx * num_ranks + src_rank))) == 0);
             num_recv_tokens = -num_recv_tokens - 1;
             recv_token_begin_idx = atomicAdd(packed_recv_count + local_expert_idx, num_recv_tokens);

@@ -122,6 +122,8 @@ inline void LAUNCH_KERNEL_NON_COOPERATIVE(T &&config, Kern &&kernel, Args &&...a
         case_macro(2560);                                                                          \
     case 3072:                                                                                     \
         case_macro(3072); /* for gpt-oss */                                                        \
+    case 3584:                                                                                     \
+        case_macro(3584);                                                                          \
     case 4096:                                                                                     \
         case_macro(4096);                                                                          \
     case 5120:                                                                                     \
