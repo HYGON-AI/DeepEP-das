@@ -236,7 +236,7 @@ struct LowLatencyLayout {
         size_t recv_buffer_stride = recv_buffer_bytes + signaling_buffer_bytes_aligned + signaling_node_buffer_bytes_aligned;
         send_total_bytes = send_buffer_stride * 2;
         recv_total_bytes = recv_buffer_stride * 2;
-        total_bytes += max(send_total_bytes, recv_total_bytes);
+        total_bytes += std::max(send_total_bytes, recv_total_bytes);
 
         // Assign pointers
         // NOTES: we still leave some space for distinguishing dispatch/combine buffer,
