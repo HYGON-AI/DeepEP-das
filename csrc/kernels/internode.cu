@@ -356,8 +356,8 @@ void notify_dispatch(const int *num_tokens_per_rank, int *moe_recv_counter_mappe
     }                                                                                              \
     break
 
-    constexpr int kNumThreads    = 256;
     const auto    num_rdma_ranks = num_ranks / NUM_MAX_NVL_PEERS;
+    const int     kNumThreads   = num_experts / num_rdma_ranks > 256 ? 512 : 256;
 
     // Get clean meta
     auto rdma_clean_meta =
