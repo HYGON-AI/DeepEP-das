@@ -101,7 +101,7 @@ dushmem_barrier_with_same_gpu_idx(const shmem_team_t &rdma_team) {
 }
 
 template <bool kLowLatencyMode, int kNumRDMARanks>
-__global__ void
+__global__ void __launch_bounds__(512, 1)
 notify_dispatch(const int *num_tokens_per_rank, int *moe_recv_counter_mapped, int num_ranks,
                 const int *num_tokens_per_rdma_rank, int *moe_recv_rdma_counter_mapped,
                 const int *num_tokens_per_expert, int *moe_recv_expert_counter_mapped,
