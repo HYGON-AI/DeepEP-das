@@ -372,7 +372,7 @@ void notify_dispatch(const int *num_tokens_per_rank, int *moe_recv_counter_mappe
     EP_HOST_ASSERT(num_nvl_bytes < std::numeric_limits<int>::max());
     // add assert origin kernel
     EP_HOST_ASSERT(num_rdma_ranks <= kNumThreads);
-    EP_STATIC_ASSERT(NUM_MAX_NVL_PEERS <= kNumThreads, "Assert NUM_MAX_NVL_PEERS <= kNumThreads");
+    EP_HOST_ASSERT(NUM_MAX_NVL_PEERS <= kNumThreads);
 
     // Launch kernel
     SETUP_LAUNCH_CONFIG(1 + num_rdma_ranks, kNumThreads, stream);
