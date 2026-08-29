@@ -210,11 +210,11 @@ class Buffer:
         if group_size <= 8:
             return False
         return _get_env_bool("DEEPEP_ENABLE_LL_LAYERED_DEVELOP", False)
-
+    
     @staticmethod
     def ll_layered_opt_token_nums_threshold() -> bool:
         """
-        When DEEPEP_ENABLE_LL_LAYERED_OPT is set, optimization will only be enabled if this environment variable
+        When DEEPEP_ENABLE_LL_LAYERED_OPT is set, optimization will only be enabled if this environment variable 
         is set to be greater than or equal to that value.
         A value of 0 means all are enabled by default.
         """
@@ -1087,8 +1087,7 @@ class Buffer:
                                                                    num_max_dispatch_tokens_per_rank, num_experts,
                                                                    use_logfmt, zero_copy, async_finish, return_recv_hook, out,
                                                                    int(route_mode))
-        tensors_to_record = (x, topk_idx, topk_weights, src_info, layout_range, combined_x,
-                             packed_recv_count, comp_signal)
+        tensors_to_record = (x, topk_idx, topk_weights, src_info, layout_range, combined_x)
         return combined_x, EventOverlap(event, tensors_to_record if async_finish else None), hook
 
     def get_next_low_latency_combine_buffer(self, handle: object):
