@@ -29,6 +29,9 @@ class LowLatencyRouteMode(IntEnum):
     DEVELOP_SPARSE_PEER = 2
     DEVELOP_COMPACT_DISPATCH = 3
     DEVELOP_COMPACT = 4
+    # Unified hardware-cost backend. Legacy IDs above remain import-compatible
+    # but are no longer emitted by Buffer's production selector.
+    DEVELOP_ADAPTIVE = 5
 
 
 class LowLatencyDemandClass(IntEnum):

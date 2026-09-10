@@ -16,15 +16,78 @@
 
 namespace deep_ep {
 
+LayeredDevelopRuntimeConfig LayeredDevelopRuntimeConfig::from_environment() {
+    const auto read_bool = [](const char* name) {
+        const char* raw = std::getenv(name);
+        if (raw == nullptr)
+            return false;
+
+        std::string value(raw);
+        for (auto& ch : value) {
+            if (ch >= 'A' && ch <= 'Z')
+                ch = static_cast<char>(ch - 'A' + 'a');
+        }
+        if (value == "1" || value == "true" || value == "t" ||
+            value == "yes" || value == "y" || value == "on")
+            return true;
+        if (value.empty() || value == "0" || value == "false" ||
+            value == "f" || value == "no" || value == "n" ||
+            value == "off")
+            return false;
+        EP_HOST_ASSERT(false &&
+                       "invalid boolean low-latency environment value");
+        return false;
+    };
+
+    return {
+        read_bool("DEEPEP_ENABLE_LL_LAYERED_DEVELOP"),
+        read_bool("DEEPEP_ENABLE_LL_LAYERED_OPT"),
+    };
+}
+
 namespace {
 
 bool is_valid_low_latency_route_mode(int mode) {
     return mode >= static_cast<int>(LowLatencyRouteMode::kLegacyEnvironment) &&
-           mode <= static_cast<int>(LowLatencyRouteMode::kDevelopCompact);
+           mode <= static_cast<int>(LowLatencyRouteMode::kDevelopAdaptive);
 }
 
-bool route_mode_uses_develop(int mode) {
-    return mode != static_cast<int>(LowLatencyRouteMode::kLayeredOpt);
+enum class LayeredDevelopStage {
+    kDispatch,
+    kCombine,
+};
+
+struct LayeredDevelopRouteDecision {
+    bool enabled;
+    int backend_route_mode;
+};
+
+bool route_mode_uses_develop(int mode, LayeredDevelopStage stage) {
+    switch (stage) {
+        case LayeredDevelopStage::kDispatch:
+        case LayeredDevelopStage::kCombine:
+            return mode ==
+                   static_cast<int>(LowLatencyRouteMode::kDevelopAdaptive);
+    }
+    return false;
+}
+
+LayeredDevelopRouteDecision resolve_layered_develop_route(
+        int route_mode, LayeredDevelopStage stage,
+        const LayeredDevelopRuntimeConfig& runtime_config) {
+    const bool route_override =
+        route_mode != static_cast<int>(LowLatencyRouteMode::kLegacyEnvironment);
+    const bool enabled = route_override
+        ? route_mode_uses_develop(route_mode, stage)
+        : (runtime_config.environment_develop_enabled &&
+           !runtime_config.environment_opt_enabled);
+    if (!enabled)
+        return {false, route_mode};
+
+    return {
+        true,
+        static_cast<int>(LowLatencyRouteMode::kDevelopAdaptive),
+    };
 }
 
 } // namespace
@@ -192,6 +255,18 @@ torch::Tensor Buffer::get_local_buffer_tensor(const pybind11::object &dtype, int
 
 torch::Stream Buffer::get_comm_stream() const {
     return comm_stream;
+}
+
+pybind11::tuple Buffer::measure_low_latency_data_plane() {
+    EP_HOST_ASSERT(low_latency_mode && available);
+    const auto measured = internode_ll::measure_layered_data_plane(
+        rdma_buffer_ptr, rdma_buffer_ptr_hdp,
+        static_cast<size_t>(num_rdma_bytes), workspace, rank, num_ranks,
+        comm_stream);
+    return pybind11::make_tuple(
+        measured.valid, measured.notify_us, measured.transfer_fixed_us,
+        measured.transfer_gbps, measured.uncertainty_us,
+        measured.small_us, measured.large_us);
 }
 
 void Buffer::destroy() {
@@ -1308,11 +1383,15 @@ Buffer::internode_combine(
 #endif
 }
 
-void Buffer::clean_low_latency_buffer(int num_max_dispatch_tokens_per_rank, int hidden, int num_experts, int quant_group_size) {
+void Buffer::clean_low_latency_buffer(int num_max_dispatch_tokens_per_rank,
+                                      int hidden, int num_experts,
+                                      int quant_group_size) {
     EP_HOST_ASSERT(low_latency_mode);
 
     auto layout = LowLatencyLayout(rdma_buffer_ptr, rdma_buffer_ptr_hdp, num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts, 
-                                   quant_group_size, enable_ll_layered_opt, ll_layered_opt_token_nums_threshold);
+                                   quant_group_size, enable_ll_layered_opt,
+                                   ll_layered_opt_token_nums_threshold,
+                                   /*num_topk=*/8);
     auto clean_meta_0 = layout.buffers[0].clean_meta();
     auto clean_meta_1 = layout.buffers[1].clean_meta();
 
@@ -1440,20 +1519,10 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
         packed_recv_x_scales_ptr = packed_recv_x_scales->data_ptr();
     }
     if (enable_ll_layered_opt && num_tokens >= ll_layered_opt_token_nums_threshold) {
-        const bool route_override =
-            low_latency_route_mode != static_cast<int>(LowLatencyRouteMode::kLegacyEnvironment);
-        const char* layered_develop_env = std::getenv("DEEPEP_ENABLE_LL_LAYERED_DEVELOP");
-        const char* layered_opt_env = std::getenv("DEEPEP_ENABLE_LL_LAYERED_OPT");
-        const bool env_develop = layered_develop_env != nullptr &&
-            std::atoi(layered_develop_env) != 0;
-        const bool env_opt = layered_opt_env != nullptr &&
-            std::atoi(layered_opt_env) != 0;
-        // A per-call policy override has priority.  Without one, both public
-        // environment switches default to disabled and OPT wins if a caller
-        // accidentally enables both.
-        const bool enable_ll_layered_develop = route_override
-            ? route_mode_uses_develop(low_latency_route_mode)
-            : (env_develop && !env_opt);
+        const auto layered_develop_route = resolve_layered_develop_route(
+            low_latency_route_mode, LayeredDevelopStage::kDispatch,
+            layered_develop_runtime_config);
+        const bool enable_ll_layered_develop = layered_develop_route.enabled;
         packed_recv_weights_info = torch::empty({recv_src_info_line_nums, num_ranks * num_max_dispatch_tokens_per_rank}, torch::dtype(torch::kFloat).device(torch::kCUDA)); // The last line is used to record the meaningful location of local experts.
         packed_recv_weights_info_ptr = packed_recv_weights_info->data_ptr<float>();
         recv_token_unique_map = torch::empty({num_ranks * num_max_dispatch_tokens_per_rank}, torch::dtype(torch::kInt32).device(torch::kCUDA));
@@ -1473,7 +1542,7 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
         if (enable_ll_layered_develop) {
             EP_HOST_ASSERT(!return_recv_hook &&
                            "layered_develop dispatch requires return_recv_hook=false");
-            internode_ll::dispatch_ll_layered_develop(
+            internode_ll::dispatch_ll_layered_develop_facade(
                 packed_recv_x.data_ptr(), packed_recv_x_scales_ptr,
                 packed_recv_src_info.data_ptr<int64_t>(), packed_recv_weights_info_ptr, packed_recv_layout_range.data_ptr<int64_t>(),
                 packed_recv_count.data_ptr<int>(),
@@ -1488,7 +1557,8 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
                 nvl_buffer_ptrs_gpu, buffer_idx, buffer.signaling_buffer_bytes_aligned,
                 buffer.send_buffer_bytes, buffer.send_buffer_stride, buffer.recv_buffer_stride,
                 quant_type, quant_group_size, fp8_round_scale,
-                workspace, num_device_sms, launch_stream, low_latency_route_mode);
+                workspace, num_device_sms, launch_stream,
+                layered_develop_route.backend_route_mode);
             std::optional<EventHandle> event;
             if (async)
                 event = EventHandle(launch_stream);
@@ -1687,21 +1757,14 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
         atomic_counter_per_node = torch::empty({num_rdma_ranks}, torch::dtype(torch::kInt32).device(torch::kCUDA));
         atomic_counter_per_node_ptr = atomic_counter_per_node->data_ptr<int>();
 
-        const bool route_override =
-            low_latency_route_mode != static_cast<int>(LowLatencyRouteMode::kLegacyEnvironment);
-        const char* layered_develop_env = std::getenv("DEEPEP_ENABLE_LL_LAYERED_DEVELOP");
-        const char* layered_opt_env = std::getenv("DEEPEP_ENABLE_LL_LAYERED_OPT");
-        const bool env_develop = layered_develop_env != nullptr &&
-            std::atoi(layered_develop_env) != 0;
-        const bool env_opt = layered_opt_env != nullptr &&
-            std::atoi(layered_opt_env) != 0;
-        const bool enable_ll_layered_develop = route_override
-            ? route_mode_uses_develop(low_latency_route_mode)
-            : (env_develop && !env_opt);
+        const auto layered_develop_route = resolve_layered_develop_route(
+            low_latency_route_mode, LayeredDevelopStage::kCombine,
+            layered_develop_runtime_config);
+        const bool enable_ll_layered_develop = layered_develop_route.enabled;
         if (enable_ll_layered_develop) {
             EP_HOST_ASSERT(!return_recv_hook &&
                            "layered_develop combine requires return_recv_hook=false");
-            internode_ll::combine_ll_layered_develop(
+            internode_ll::combine_ll_layered_develop_facade(
                 combined_x.data_ptr(),
                 buffer.combine_rdma_recv_data_buffer, buffer.combine_rdma_recv_flag_buffer, buffer.combine_rdma_node_recv_flag_buffer,
                 buffer.combine_rdma_send_buffer,
@@ -1713,7 +1776,8 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
                 num_topk, num_experts, rank, num_ranks, curr_xdp_reg,
                 nvl_buffer_ptrs_gpu, buffer_idx, buffer.signaling_buffer_bytes_aligned,
                 buffer.send_buffer_bytes, buffer.send_buffer_stride, buffer.recv_buffer_stride,
-                workspace, num_device_sms, num_sms, launch_stream, low_latency_route_mode);
+                workspace, num_device_sms, num_sms, launch_stream,
+                layered_develop_route.backend_route_mode);
             std::optional<EventHandle> event;
             if (async)
                 event = EventHandle(launch_stream);
@@ -1883,6 +1947,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("get_local_dushmem_unique_id", &deep_ep::Buffer::get_local_dushmem_unique_id)
         .def("get_local_buffer_tensor", &deep_ep::Buffer::get_local_buffer_tensor)
         .def("get_comm_stream", &deep_ep::Buffer::get_comm_stream)
+        .def("measure_low_latency_data_plane",
+             &deep_ep::Buffer::measure_low_latency_data_plane)
         .def("sync", &deep_ep::Buffer::sync)
         .def("destroy", &deep_ep::Buffer::destroy)
         .def("get_dispatch_layout", &deep_ep::Buffer::get_dispatch_layout)

@@ -22,17 +22,31 @@ namespace deep_ep {
 enum class LowLatencyRouteMode : int {
     kLegacyEnvironment = -1,
     kLayeredOpt = 0,
-    // The remaining values are internal strategies of the single public
-    // layered_develop backend; callers select the backend with one environment
-    // variable and do not enable these strategies independently.
+    // Preserve first-generation route IDs for ABI/handle compatibility.
+    // Production selection no longer emits them; native routing treats them
+    // as fail-closed canonical Layered Opt.
     kDevelopDense = 1,
     kDevelopSparsePeer = 2,
     kDevelopCompactDispatch = 3,
     kDevelopCompact = 4,
+    kDevelopAdaptive = 5,
+};
+
+struct LayeredDevelopRuntimeConfig {
+    bool environment_develop_enabled;
+    bool environment_opt_enabled;
+
+    static LayeredDevelopRuntimeConfig from_environment();
 };
 
 struct Buffer {
     EP_STATIC_ASSERT(NUM_MAX_NVL_PEERS == 8, "The number of maximum NVLink peers must be 8");
+
+    // Public low-latency backend switches are process-startup contracts. Cache
+    // one native snapshot per Buffer so Dispatch and Combine cannot observe
+    // different environment state within the same handle lifetime.
+    LayeredDevelopRuntimeConfig layered_develop_runtime_config =
+        LayeredDevelopRuntimeConfig::from_environment();
 
 private:
     // Low-latency mode buffer
@@ -129,6 +143,8 @@ public:
 
     torch::Stream get_comm_stream() const;
 
+    pybind11::tuple measure_low_latency_data_plane();
+
     void sync(const std::vector<int>                                &device_ids,
               const std::vector<std::optional<pybind11::bytearray>> &all_gathered_handles,
               const std::optional<pybind11::bytearray>              &root_unique_id_opt);
@@ -210,7 +226,7 @@ public:
 
     std::tuple<torch::Tensor, std::optional<EventHandle>, std::optional<std::function<void()>>>
     low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_idx, const torch::Tensor& topk_weights,
-                        const torch::Tensor& src_info, const std::optional<torch::Tensor>& weight_info, const std::optional<torch::Tensor>& token_unique_counter, const std::optional<torch::Tensor>& token_meta,
+                        const torch::Tensor& src_info, const std::optional<torch::Tensor>& weight_info, const std::optional<torch::Tensor>& token_unique_counter, const std::optional<torch::Tensor>& token_meta, 
                         const std::optional<torch::Tensor>& other_node_topk_idx, const std::optional<torch::Tensor>& node_tokens,
                         const torch::Tensor& layout_range,
                         const std::optional<torch::Tensor>& packed_recv_count,
