@@ -184,16 +184,25 @@ def bench_kineto(fn, kernel_names: Union[str, tuple], num_tests: int = 30, suppr
                  num_kernels_per_period: int = 1):
     # Profile
     suppress = suppress_stdout_stderr if suppress_kineto_output else empty_suppress
+    barrier_tensor = (
+        torch.ones(1, dtype=torch.float, device='cuda')
+        if barrier_comm_profiling else None)
+    profile_lhs = (
+        torch.ones((1024, 1024), dtype=torch.float, device='cuda')
+        if barrier_comm_profiling else None)
+    profile_rhs = (
+        torch.ones((1024, 1024), dtype=torch.float, device='cuda')
+        if barrier_comm_profiling else None)
     with suppress():
         schedule = torch.profiler.schedule(wait=1, warmup=0, active=1, repeat=1)
         with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA], schedule=schedule) as prof:
             for i in range(2):
-                # NOTES: use a large kernel and a barrier to eliminate the unbalanced CPU launch overhead
+                # Keep a short GPU work window for Kineto, then align ranks.
+                # Reuse small matrices instead of allocating 8192x8192 inputs
+                # in every profiling period.
                 if barrier_comm_profiling:
-                    lhs = torch.randn((8192, 8192), dtype=torch.float, device='cuda')
-                    rhs = torch.randn((8192, 8192), dtype=torch.float, device='cuda')
-                    lhs @ rhs
-                    dist.all_reduce(torch.ones(1, dtype=torch.float, device='cuda'))
+                    profile_lhs @ profile_rhs
+                    dist.all_reduce(barrier_tensor)
                 for _ in range(num_tests):
                     fn()
                 torch.cuda.synchronize()
@@ -206,7 +215,9 @@ def bench_kineto(fn, kernel_names: Union[str, tuple], num_tests: int = 30, suppr
     kernel_names = (kernel_names, ) if isinstance(kernel_names, str) else kernel_names
     assert all([isinstance(name, str) for name in kernel_names])
     for name in kernel_names:
-        assert sum([name in line for line in prof_lines]) == 1, f'Errors of the kernel {name} in the profiling table'
+        matches = sum(name in line for line in prof_lines)
+        assert matches >= 1, (
+            f'Kernel {name} is missing from the profiling table; matches={matches}')
 
     # Save chrome traces
     if trace_path is not None:

@@ -10,19 +10,30 @@ export PYTHONPATH=$(pwd)
 export TORCH_CPP_LOG_LEVEL=${TORCH_CPP_LOG_LEVEL:-ERROR}
 export TORCH_DISTRIBUTED_DEBUG=${TORCH_DISTRIBUTED_DEBUG:-OFF}
 export NCCL_DEBUG=${NCCL_DEBUG:-WARN}
+export RCCL_DEBUG=${RCCL_DEBUG:-${NCCL_DEBUG}}
 export GLOG_minloglevel=${GLOG_minloglevel:-2}
 
 # rocSHMEM
-export ROCSHMEM_GDA_NUM_QPS_DEFAULT_CTX=288
+export ROCSHMEM_GDA_NUM_QPS_DEFAULT_CTX=${ROCSHMEM_GDA_NUM_QPS_DEFAULT_CTX:-288}
 
 # SHCA environment.
-export ROCSHMEM_ALLOWED_IBV_DEVICES=mlx5_0,mlx5_1,mlx5_2,mlx5_3
-export ROCSHMEM_HEAP_SIZE=3737418240
-export ROCSHMEM_TOPO_FILE_FORCE=$(pwd)/tests_mpi/topo.config
+if [[ -z "${ROCSHMEM_ALLOWED_IBV_DEVICES:-}" ]]; then
+    if compgen -G '/sys/class/infiniband/shca_*' >/dev/null; then
+        export ROCSHMEM_ALLOWED_IBV_DEVICES=shca_0,shca_1,shca_2,shca_3
+    else
+        export ROCSHMEM_ALLOWED_IBV_DEVICES=mlx5_0,mlx5_1,mlx5_2,mlx5_3
+    fi
+fi
+export ROCSHMEM_HEAP_SIZE=${ROCSHMEM_HEAP_SIZE:-3737418240}
+export ROCSHMEM_TOPO_FILE_FORCE=${ROCSHMEM_TOPO_FILE_FORCE:-$(pwd)/tests_mpi/topo.config}
 
-# Low-latency layered backends are opt-in and mutually exclusive.
+# Low-latency layered backends are opt-in. Canonical OPT wins if both public
+# switches are enabled, so an ambiguous deployment fails closed.
 export DEEPEP_ENABLE_LL_LAYERED_OPT=${DEEPEP_ENABLE_LL_LAYERED_OPT:-0}
 export DEEPEP_ENABLE_LL_LAYERED_DEVELOP=${DEEPEP_ENABLE_LL_LAYERED_DEVELOP:-0}
+export DEEPEP_ENABLE_LL_LAYERED_DEVELOP_OPTIM=${DEEPEP_ENABLE_LL_LAYERED_DEVELOP_OPTIM:-0}
+export DEEPEP_TEST_PATTERN=${DEEPEP_TEST_PATTERN:-balanced}
+export DEEPEP_TEST_LL_ROUTE_TELEMETRY=${DEEPEP_TEST_LL_ROUTE_TELEMETRY:-0}
 
 export HSA_USE_SVM=0
 export HSA_FORCE_FINE_GRAIN_PCIE=1

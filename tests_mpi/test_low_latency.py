@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 import argparse
+import json
 import os
 import random
 import torch
@@ -53,7 +54,11 @@ def test_main(num_tokens: int,
               buffer: deep_ep.Buffer,
               enable_combine_overlap: bool = False,
               use_logfmt: bool = False,
-              seed: int = 0):
+              seed: int = 0,
+              perf_quant_type: int = 2,
+              perf_quant_group_size: int = 128,
+              perf_warmups: int = 50,
+              perf_tests: int = 50):
     enable_ll_layered_opt = deep_ep.Buffer.is_ll_layered_opt_enabled(num_ranks)
     enable_ll_layered_develop = deep_ep.Buffer.is_ll_layered_develop_enabled(num_ranks)
     enable_ll_layered_backend = enable_ll_layered_opt or enable_ll_layered_develop
@@ -90,7 +95,18 @@ def test_main(num_tokens: int,
 
     # Optional deterministic traffic-shape control for the layered A/B tests.
     # The default remains the historical random (approximately balanced) case.
-    if test_pattern in ('node_hot', 'unbalanced'):
+    deterministic_patterns = {
+        'balanced', 'peer_r100', 'peer_r75', 'peer_r67', 'peer_r50',
+        'peer_r33', 'peer_r25', 'peer_skew_25_75_75',
+        'peer_skew_25_25_75',
+    }
+    if test_pattern in deterministic_patterns:
+        from layered_perf.generate_layered_distributions import build_layered_topk
+        topk_idx = build_layered_topk(
+            num_tokens=num_tokens, num_experts=num_experts,
+            num_topk=num_topk, num_ranks=num_ranks, rank=rank,
+            pattern=test_pattern, device=torch.device('cuda'), seed=seed)
+    elif test_pattern in ('node_hot', 'unbalanced'):
         num_nodes = num_ranks // 8
         experts_per_node = num_experts // num_nodes
         source_node = rank // 8
@@ -98,12 +114,13 @@ def test_main(num_tokens: int,
         hot_start = hot_node * experts_per_node
         hot_experts = hot_start + torch.arange(num_topk, device='cuda') % experts_per_node
         topk_idx = hot_experts.view(1, -1).expand(num_tokens, -1).clone()
-    elif test_pattern != 'balanced':
+    else:
         raise ValueError(f'Unsupported DEEPEP_TEST_PATTERN={test_pattern}')
 
-    # Randomly mask some positions
-    for _ in range(10):
-        topk_idx[random.randint(0, num_tokens - 1), random.randint(0, num_topk - 1)] = -1
+    # Deterministic layered patterns must retain their exact record ratios.
+    if test_pattern not in deterministic_patterns:
+        for _ in range(10):
+            topk_idx[random.randint(0, num_tokens - 1), random.randint(0, num_topk - 1)] = -1
 
     all_topk_idx = torch.empty((num_ranks, num_tokens, num_topk), dtype=topk_idx.dtype, device='cuda')
     dist.all_gather_into_tensor(all_topk_idx, topk_idx, group=group)
@@ -132,8 +149,7 @@ def test_main(num_tokens: int,
                             packed_recv_x, packed_recv_count, handle, event, hook = \
                                 buffer.low_latency_dispatch(current_x, topk_idx, topk_weights, num_tokens, num_experts,
                                                             quant_type=quant_type, fp8_round_scale=fp8_round_scale, quant_group_size=quant_group_size,
-                                                            async_finish=not return_recv_hook, return_recv_hook=return_recv_hook,
-                                                            ll_route_hint=test_pattern if enable_ll_layered_develop else None)
+                                                            async_finish=not return_recv_hook, return_recv_hook=return_recv_hook)
                             hook() if return_recv_hook else event.current_stream_wait()
                         packed_recv_x = (packed_recv_x[0], packed_recv_x[1].contiguous()) if dispatch_use_quant else packed_recv_x
                         if not dispatch_use_quant:
@@ -257,6 +273,7 @@ def test_main(num_tokens: int,
                                   f"fp8_round_scale:{fp8_round_scale}, quant_group_size:{quant_group_size} pass")
 
     print("deep_ep 全部正确性测试完成")
+    print(f'DEEPEP_CORRECTNESS rank={rank} status=PASS', flush=True)
     if enable_combine_overlap:
         return hash_value
 
@@ -272,9 +289,9 @@ def test_main(num_tokens: int,
     def test_func(return_recv_hook: bool):
         recv_x, recv_count, handle, event, hook = \
             buffer.low_latency_dispatch(current_x, topk_idx, topk_weights, num_tokens, num_experts,
-                                        quant_type=2, quant_group_size=128,
-                                        async_finish=False, return_recv_hook=return_recv_hook,
-                                        ll_route_hint=test_pattern if enable_ll_layered_develop else None)
+                                        quant_type=perf_quant_type,
+                                        quant_group_size=perf_quant_group_size,
+                                        async_finish=False, return_recv_hook=return_recv_hook)
         large_gemm_with_hook(hook) if return_recv_hook else None
         combined_x, event, hook = buffer.low_latency_combine(simulated_gemm_x,
                                                              topk_idx,
@@ -285,21 +302,39 @@ def test_main(num_tokens: int,
         large_gemm_with_hook(hook) if return_recv_hook else None
 
     # Calculate bandwidth
-    num_fp8_bytes, num_bf16_bytes = (hidden + hidden / 128 * 4 + 16), hidden * 2
-    num_logfmt10_bytes = hidden * 10 / 8 + hidden / 128 * 4
+    if perf_quant_type == 0:
+        dispatch_payload_bytes = hidden * 2 + 16
+    elif perf_quant_type in (1, 2):
+        scale_bytes = 4 if perf_quant_group_size == 0 else (
+            (hidden + perf_quant_group_size - 1) // perf_quant_group_size) * 4
+        dispatch_payload_bytes = hidden + scale_bytes + 16
+    elif perf_quant_type == 3:
+        dispatch_payload_bytes = hidden // 2 + ((hidden + 511) // 512) * 4 + 16
+    else:
+        raise ValueError(f'Unsupported perf quant type: {perf_quant_type}')
+    num_bf16_bytes = hidden * 2
     num_dispatch_comm_bytes, num_combine_comm_bytes = 0, 0
     for i in range(num_tokens):
         num_selections = (topk_idx[i] != -1).sum().item()
-        num_dispatch_comm_bytes += num_fp8_bytes * num_selections
+        num_dispatch_comm_bytes += dispatch_payload_bytes * num_selections
         num_combine_comm_bytes += num_bf16_bytes * num_selections
 
     # Dispatch + combine testing
-    avg_t, min_t, max_t = bench(partial(test_func, return_recv_hook=False))
+    avg_t, min_t, max_t = bench(
+        partial(test_func, return_recv_hook=False),
+        num_warmups=perf_warmups, num_tests=perf_tests)
+    critical_total = torch.tensor(avg_t, dtype=torch.float64, device='cuda')
+    dist.all_reduce(critical_total, op=dist.ReduceOp.MAX, group=group)
+    local_total_bw = (num_dispatch_comm_bytes + num_combine_comm_bytes) / 1e9 / avg_t
+    critical_total_bw = torch.tensor(local_total_bw, dtype=torch.float64, device='cuda')
+    dist.all_reduce(critical_total_bw, op=dist.ReduceOp.MIN, group=group)
     print(f'[rank {rank}] Dispatch + combine bandwidth: {(num_dispatch_comm_bytes + num_combine_comm_bytes) / 1e9 / avg_t:.2f} GB/s, '
           f'avg_t={avg_t * 1e6:.2f} us, min_t={min_t * 1e6:.2f} us, max_t={max_t * 1e6:.2f} us',
           flush=True)
 
     # Separate profiling
+    critical_dispatch_us = None
+    critical_combine_us = None
     for return_recv_hook in recv_hook_modes:
         group.barrier()
         dispatch_t, combine_t = bench_kineto(partial(test_func, return_recv_hook=return_recv_hook),
@@ -308,6 +343,11 @@ def test_main(num_tokens: int,
                                              suppress_kineto_output=True,
                                              num_kernels_per_period=2 if return_recv_hook else 1)
         if not return_recv_hook:
+            critical_components = torch.tensor(
+                [dispatch_t, combine_t], dtype=torch.float64, device='cuda')
+            dist.all_reduce(critical_components, op=dist.ReduceOp.MAX, group=group)
+            critical_dispatch_us = critical_components[0].item() * 1e6
+            critical_combine_us = critical_components[1].item() * 1e6
             print(f'[rank {rank}] Dispatch bandwidth: {num_dispatch_comm_bytes / 1e9 / dispatch_t:.2f} GB/s, avg_t={dispatch_t * 1e6:.2f} us | '
                   f'Combine bandwidth: {num_combine_comm_bytes / 1e9 / combine_t:.2f} GB/s, avg_t={combine_t * 1e6:.2f} us',
                   flush=True)
@@ -315,6 +355,25 @@ def test_main(num_tokens: int,
             print(f'[rank {rank}] Dispatch send/recv time: {dispatch_t[0] * 1e6:.2f} + {dispatch_t[1] * 1e6:.2f} us | '
                   f'Combine send/recv time: {combine_t[0] * 1e6:.2f} + {combine_t[1] * 1e6:.2f} us',
                   flush=True)
+    if rank == 0:
+        result = {
+            'schema_version': 1,
+            'world_size': num_ranks,
+            'tokens': num_tokens,
+            'hidden': hidden,
+            'experts': num_experts,
+            'topk': num_topk,
+            'pattern': test_pattern,
+            'quant_type': perf_quant_type,
+            'quant_group_size': perf_quant_group_size,
+            'warmups': perf_warmups,
+            'tests': perf_tests,
+            'endpoint_all_rank_max_us': critical_total.item() * 1e6,
+            'endpoint_min_rank_bw_gbps': critical_total_bw.item(),
+            'dispatch_all_rank_max_us': critical_dispatch_us,
+            'combine_all_rank_max_us': critical_combine_us,
+        }
+        print('DEEPEP_PERF_RESULT ' + json.dumps(result, sort_keys=True), flush=True)
     return hash_value
 
 
@@ -356,7 +415,11 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
               buffer,
               use_logfmt=args.use_logfmt,
               enable_combine_overlap=enable_combine_overlap,
-              seed=1)
+              seed=1,
+              perf_quant_type=args.perf_quant_type,
+              perf_quant_group_size=args.perf_quant_group_size,
+              perf_warmups=args.perf_warmups,
+              perf_tests=args.perf_tests)
 
     do_pressure_test = args.pressure_test
     for seed in range(int(100) if do_pressure_test else 0):
@@ -411,6 +474,14 @@ if __name__ == '__main__':
     parser.add_argument('--hidden', type=int, default=7168, help='Hidden dimension size (default: 7168)')
     parser.add_argument('--num-topk', type=int, default=8, help='Number of top-k experts (default: 8)')
     parser.add_argument('--num-experts', type=int, default=288, help='Number of experts (default: 288)')
+    parser.add_argument('--perf-quant-type', type=int, default=2,
+                        choices=(0, 1, 2, 3), help='Quant type used by the timed dispatch')
+    parser.add_argument('--perf-quant-group-size', type=int, default=128,
+                        choices=(0, 128), help='Quant group size used by the timed dispatch')
+    parser.add_argument('--perf-warmups', type=int, default=50,
+                        help='Warmup iterations before timing')
+    parser.add_argument('--perf-tests', type=int, default=50,
+                        help='Measured iterations per MPI lifetime')
     parser.add_argument('--allow-mnnvl', action="store_true", help='Allow MNNVL for communication')
     parser.add_argument('--disable-nvlink', action='store_true', help='Whether to disable NVLink for testing')
     parser.add_argument("--pressure-test", action='store_true', help='Whether to do pressure test')

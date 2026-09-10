@@ -122,7 +122,11 @@ if __name__ == '__main__':
         version=get_deepep_version(),
         packages=setuptools.find_packages(include=['deep_ep']),
         include_package_data=True,
-        package_data={"deep_ep": [f"deep_ep_cpp{sysconfig.get_config_var('EXT_SUFFIX')}"]},
+        package_data={"deep_ep": [
+            f"deep_ep_cpp{sysconfig.get_config_var('EXT_SUFFIX')}",
+            "deepep_generate_hardware_calibration.sh",
+        ]},
+        scripts=["deep_ep/deepep_generate_hardware_calibration.sh"],
         zip_safe=False,
         distclass=BinaryDistribution,
     )
