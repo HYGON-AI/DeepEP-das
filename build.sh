@@ -179,6 +179,7 @@ SOURCES=(
     "csrc/kernels/internode.cu"
     "csrc/kernels/internode_ll.cu"
     "csrc/kernels/internode_ll_layered.cu"
+    "csrc/kernels/internode_ll_develop.cu"
 )
 
 # 初始化对象文件列表

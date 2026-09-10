@@ -37,6 +37,11 @@ static constexpr uint64_t kFullWarpMask     = 0xffffffffffffffff;
 static constexpr uint64_t kFirstHalfMask    = 0x00000000ffffffff;
 static constexpr uint64_t kSecondHalfMask   = 0xffffffff00000000;
 
+// Shared metadata ABI for the isolated adaptive low-latency backend.
+using LowLatencyExpertMask = unsigned long long;
+static_assert(sizeof(LowLatencyExpertMask) == sizeof(int64_t),
+              "low-latency expert mask must occupy one int64 metadata slot");
+
 template <typename T> constexpr inline __host__ __device__ T DIVUP(const T &x, const T &y) {
     return (((x) + ((y) -1)) / (y));
 }

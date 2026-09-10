@@ -141,6 +141,20 @@ void combine(hipDataType type, void *combined_x, float *combined_topk_weights,
 
 // Internode low-latency kernels
 namespace internode_ll {
+struct LayeredDataPlaneCalibrationResult {
+    bool valid = false;
+    float notify_us = 0.0f;
+    float transfer_fixed_us = 0.0f;
+    float transfer_gbps = 0.0f;
+    float uncertainty_us = 0.0f;
+    float small_us = 0.0f;
+    float large_us = 0.0f;
+};
+
+LayeredDataPlaneCalibrationResult measure_layered_data_plane(
+    void* rdma_buffer, void* rdma_buffer_hdp, size_t num_rdma_bytes,
+    void* workspace, int rank, int num_ranks, hipStream_t stream);
+
 void clean_low_latency_buffer(int64_t* clean_0, int num_clean_int_0,
                                 int64_t* clean_1, int num_clean_int_1,
                                 hipStream_t stream);
