@@ -185,7 +185,7 @@ SOURCES=(
 OBJECTS=()
 
 # 检查是否需要强制重新编译（如果 shmem 库有更新）
-FORCE_REBUILD=true
+FORCE_REBUILD=false
 
 # 编译每个源文件
 for src in "${SOURCES[@]}"; do
@@ -207,7 +207,7 @@ ext_suffix=$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("EXT_S
 OUTPUT="deep_ep/deep_ep_cpp$ext_suffix"
 
 # 检查是否需要重新链接
-need_link=false
+# need_link=false
 if [[ "$FORCE_REBUILD" == true ]] || [[ ! -f "$OUTPUT" ]]; then
     need_link=true
 else
@@ -218,7 +218,7 @@ else
         fi
     done
 fi
-
+need_link=true
 if [[ "$need_link" == true ]]; then
     echo "Linking -> $OUTPUT"
     if [ "$BUILD_SHCA" == "ON" ]; then
@@ -243,7 +243,7 @@ if [ "$USE_NVSHMEM" == "ON" ]; then
 fi
 if [ "$USE_ROCSHMEM" == "ON" ]; then
     if [ "$BUILD_SHCA" == "ON" ]; then
-        python setup.py bdist_wheel --shmem=rocm --build_shca
+ #       python setup.py bdist_wheel --shmem=rocm --build_shca
     else
         python setup.py bdist_wheel --shmem=rocm
     fi
