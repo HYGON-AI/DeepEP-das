@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <cmath>
 
 namespace deep_ep {
 namespace internode_ll {
@@ -67,7 +68,15 @@ inline LayeredPeerCostModel load_layered_peer_cost_model() {
     model.uncertainty_us = layered_peer_env_float(
         "DEEPEP_CALIBRATION_UNCERTAINTY_US");
     if (model.pack_gbps <= 0.0f || model.scatter_gbps <= 0.0f ||
-            model.rdma_gbps <= 0.0f)
+            model.rdma_gbps <= 0.0f ||
+            !std::isfinite(model.pack_gbps) ||
+            !std::isfinite(model.scatter_gbps) ||
+            !std::isfinite(model.rdma_gbps) ||
+            !std::isfinite(model.plan_launch_us) ||
+            !std::isfinite(model.uncertainty_us) ||
+            !std::isfinite(model.rdma_fixed_us) ||
+            !std::isfinite(model.notify_us) ||
+            model.plan_launch_us < 0.0f || model.uncertainty_us < 0.0f)
         model.valid = 0;
     return model;
 }
@@ -79,7 +88,8 @@ inline const LayeredPeerCostModel& cached_layered_peer_cost_model() {
 
 __host__ __device__ __forceinline__ bool layered_peer_compact_is_cheaper(
         const LayeredPeerCostModel& model, uint32_t dense_records,
-        uint32_t compact_records, uint32_t record_bytes) {
+        uint32_t compact_records, uint32_t record_bytes,
+        float plan_cost_us) {
     // A zero-record Compact peer still participates in the generation/ready
     // protocol. Until zero-payload notification has an independently proven
     // lifecycle, keep it Dense. One-record spans cannot amortize plan/pack and
@@ -91,38 +101,40 @@ __host__ __device__ __forceinline__ bool layered_peer_compact_is_cheaper(
     const float compact_bytes = static_cast<float>(compact_records) * record_bytes;
     const float dense_us = model.rdma_fixed_us + model.notify_us +
         dense_bytes / (model.rdma_gbps * 1000.0f);
-    const float compact_us = model.plan_launch_us + model.rdma_fixed_us +
+    const float compact_us = plan_cost_us + model.rdma_fixed_us +
         model.notify_us + model.uncertainty_us +
         compact_bytes / (model.rdma_gbps * 1000.0f) +
         compact_bytes / (model.pack_gbps * 1000.0f) +
         compact_bytes / (model.scatter_gbps * 1000.0f);
     // compact_us already contains uncertainty_us.  Keep a separate launch
     // margin without charging calibration uncertainty twice.
-    const float safety_margin_us = model.plan_launch_us * 0.10f;
+    const float safety_margin_us = plan_cost_us * 0.10f;
     return compact_us + safety_margin_us < dense_us;
 }
 
 inline uint32_t layered_peer_compact_record_limit(
         const LayeredPeerCostModel& model, uint32_t dense_records,
-        uint32_t record_bytes) {
+        uint32_t record_bytes, bool separate_plan_launch) {
     if (!model.valid || dense_records <= 1 ||
             dense_records < layered_peer_min_develop_admission_tokens())
         return 0;
+    const float plan_cost_us =
+        separate_plan_launch ? model.plan_launch_us : 0.0f;
     uint32_t first = 1;
     uint32_t last = dense_records - 1;
     uint32_t result = 0;
     while (first <= last) {
         const uint32_t middle = first + (last - first) / 2;
         if (layered_peer_compact_is_cheaper(
-                model, dense_records, middle, record_bytes)) {
+                model, dense_records, middle, record_bytes,
+                plan_cost_us)) {
             result = middle;
             first = middle + 1;
         } else {
             last = middle - 1;
         }
     }
-    const uint32_t admission_records = (dense_records + 3) / 4;
-    return result >= admission_records ? result : 0;
+    return result;
 }
 
 } // namespace layered_adaptive_detail

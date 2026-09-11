@@ -63,7 +63,7 @@ def test_main(num_tokens: int,
     enable_ll_layered_develop = deep_ep.Buffer.is_ll_layered_develop_enabled(num_ranks)
     enable_ll_layered_backend = enable_ll_layered_opt or enable_ll_layered_develop
     recv_hook_modes = (False,) if enable_ll_layered_backend else (False, True)
-    test_pattern = os.getenv('DEEPEP_TEST_PATTERN', 'balanced').lower()
+    test_pattern = os.getenv('DEEPEP_TEST_PATTERN', 'peer_r100').lower()
     torch.manual_seed(seed + rank)
     random.seed(seed + rank)
     if rank == 0:
@@ -291,6 +291,7 @@ def test_main(num_tokens: int,
             buffer.low_latency_dispatch(current_x, topk_idx, topk_weights, num_tokens, num_experts,
                                         quant_type=perf_quant_type,
                                         quant_group_size=perf_quant_group_size,
+                                        fp8_round_scale=(perf_quant_type == 3),
                                         async_finish=False, return_recv_hook=return_recv_hook)
         large_gemm_with_hook(hook) if return_recv_hook else None
         combined_x, event, hook = buffer.low_latency_combine(simulated_gemm_x,
@@ -309,7 +310,8 @@ def test_main(num_tokens: int,
             (hidden + perf_quant_group_size - 1) // perf_quant_group_size) * 4
         dispatch_payload_bytes = hidden + scale_bytes + 16
     elif perf_quant_type == 3:
-        dispatch_payload_bytes = hidden // 2 + ((hidden + 511) // 512) * 4 + 16
+        dispatch_payload_bytes = hidden + (
+            (hidden + perf_quant_group_size - 1) // perf_quant_group_size) * 4 + 16
     else:
         raise ValueError(f'Unsupported perf quant type: {perf_quant_type}')
     num_bf16_bytes = hidden * 2

@@ -79,7 +79,6 @@ mpirun -np "${GPUS}" --hostfile "${HOSTFILE}" --wdir "${ROOT}" \
     -x ROCSHMEM_GDA_NUM_QPS_DEFAULT_CTX \
     -x DEEPEP_ENABLE_LL_LAYERED_OPT \
     -x DEEPEP_ENABLE_LL_LAYERED_DEVELOP \
-    -x DEEPEP_ENABLE_LL_LAYERED_DEVELOP_OPTIM \
     -x DEEPEP_TEST_PATTERN \
     -x DEEPEP_TEST_LL_ROUTE_TELEMETRY \
     "${optional_exports[@]}" \

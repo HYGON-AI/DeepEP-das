@@ -223,18 +223,18 @@ def bench_kineto(fn, kernel_names: Union[str, tuple], num_tests: int = 30, suppr
     if trace_path is not None:
         prof.export_chrome_trace(trace_path)
 
-    # Return average kernel durations
-    units = {'ms': 1e3, 'us': 1e6}
+    # Sum every GPU kernel for this stage, including a standalone Plan.
+    # Divide total device time by calls rather than returning the first row.
+    gpu_events = [
+        event for event in prof.events()
+        if event.device_type == torch.autograd.DeviceType.CUDA
+    ]
     kernel_durations = []
     for name in kernel_names:
-        for line in prof_lines:
-            if name in line:
-                time_str = line.split()[-2]
-                for unit, scale in units.items():
-                    if unit in time_str:
-                        kernel_durations.append(float(time_str.replace(unit, '')) / scale)
-                        break
-                break
+        matched = [event for event in gpu_events if name in event.name]
+        assert matched, f"Missing GPU events for {name}"
+        kernel_durations.append(
+            sum(event.device_time_total for event in matched) / num_tests / 1e6)
 
     # Expand the kernels by periods
     if num_kernels_per_period > 1:

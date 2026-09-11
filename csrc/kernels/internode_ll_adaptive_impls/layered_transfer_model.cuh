@@ -18,17 +18,12 @@ __host__ __device__ __forceinline__ uint64_t layered_dispatch_encoded_bytes(
         const LayeredTransferShape& shape) {
     if (shape.quant_type == 0)
         return static_cast<uint64_t>(shape.hidden) * 2;
-    if (shape.quant_type == 1 || shape.quant_type == 2) {
+    if (shape.quant_type >= 1 && shape.quant_type <= 3) {
         const uint64_t scales = shape.quant_group_size == 0
             ? 4
             : (shape.hidden + shape.quant_group_size - 1) /
                 shape.quant_group_size;
         return static_cast<uint64_t>(shape.hidden) + scales * sizeof(float);
-    }
-    if (shape.quant_type == 3) {
-        const uint64_t scales = (shape.hidden + 511) / 512;
-        return static_cast<uint64_t>(shape.hidden) / 2 +
-            scales * sizeof(uint32_t);
     }
     return static_cast<uint64_t>(shape.hidden) * 2;
 }

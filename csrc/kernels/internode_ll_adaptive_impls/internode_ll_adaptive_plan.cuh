@@ -20,14 +20,13 @@ struct DispatchCompactPlanView {
     int* token_node_slots;
     uint32_t* compact_mode;
     uint32_t* plan_ready;
-    uint32_t* combine_compact_mode;
 };
 
 __host__ __device__ constexpr size_t dispatch_compact_plan_words(
         int num_experts, int num_sms, int num_max_tokens) {
     return 2 * static_cast<size_t>(num_experts) + num_sms +
         static_cast<size_t>(num_max_tokens) + 4 * NUM_MAX_NODES +
-        NUM_MAX_NODES * static_cast<size_t>(num_max_tokens) + 3;
+        NUM_MAX_NODES * static_cast<size_t>(num_max_tokens) + 2;
 }
 
 __host__ __device__ __forceinline__ DispatchCompactPlanView
@@ -49,8 +48,7 @@ dispatch_compact_plan_view(void* workspace, int num_experts, int num_sms,
     view.token_node_slots = reinterpret_cast<int*>(cursor);
     cursor += NUM_MAX_NODES * num_max_dispatch_tokens_per_rank;
     view.compact_mode = cursor++;
-    view.plan_ready = cursor++;
-    view.combine_compact_mode = cursor;
+    view.plan_ready = cursor;
     return view;
 }
 

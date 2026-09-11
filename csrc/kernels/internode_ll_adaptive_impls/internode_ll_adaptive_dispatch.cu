@@ -13,10 +13,8 @@ constexpr int kDispatchPlanThreads = 256;
 __global__ __launch_bounds__(kDispatchPlanThreads, 1) void dispatch_ll_layered_adaptive_plan(
         void* workspace, const int64_t* topk_idx, int num_tokens, int num_topk,
         int num_experts, int num_sms, int num_max_dispatch_tokens_per_rank,
-        int nodes_nums, int local_node, bool dispatch_auto_compact,
-        bool combine_auto_compact,
-        uint32_t record_bytes, uint32_t combine_record_bytes,
-        LayeredPeerCostModel cost_model) {
+        int nodes_nums, int local_node,
+        uint32_t dispatch_compact_record_limit) {
     const int thread_id = static_cast<int>(threadIdx.x);
     const int lane_id = thread_id % kWarpSize;
     const int warp_id = thread_id / kWarpSize;
@@ -25,7 +23,6 @@ __global__ __launch_bounds__(kDispatchPlanThreads, 1) void dispatch_ll_layered_a
                      "Plan threads must contain whole waves");
     const auto plan = dispatch_compact_plan_view(
         workspace, num_experts, num_sms, num_max_dispatch_tokens_per_rank);
-    __shared__ uint32_t node_combine_compact[NUM_MAX_NODES];
 
     if (thread_id < NUM_MAX_NODES) {
         plan.peer_record_counts[thread_id] = 0;
@@ -34,7 +31,6 @@ __global__ __launch_bounds__(kDispatchPlanThreads, 1) void dispatch_ll_layered_a
             static_cast<int>(LayeredPeerLayoutMode::kDense);
         plan.recv_layout_modes[thread_id] =
             static_cast<int>(LayeredPeerLayoutMode::kDense);
-        node_combine_compact[thread_id] = 0;
     }
     const int num_local_node_experts = num_experts / nodes_nums;
     for (int token = thread_id; token < num_tokens; token += blockDim.x) {
@@ -64,19 +60,14 @@ __global__ __launch_bounds__(kDispatchPlanThreads, 1) void dispatch_ll_layered_a
         int compact_flag = 0;
         if (lane_id == 0) {
             const bool use_compact = node != local_node &&
-                dispatch_auto_compact && layered_peer_compact_is_cheaper(
-                    cost_model, static_cast<uint32_t>(num_tokens),
-                    static_cast<uint32_t>(count), record_bytes);
+                count > 0 &&
+                static_cast<uint32_t>(count) <=
+                    dispatch_compact_record_limit;
             compact_flag = use_compact ? 1 : 0;
             plan.peer_record_counts[node] = count;
             plan.peer_layout_modes[node] = static_cast<int>(
                 use_compact ? LayeredPeerLayoutMode::kCompact
                             : LayeredPeerLayoutMode::kDense);
-            node_combine_compact[node] = static_cast<uint32_t>(
-                node != local_node && combine_auto_compact &&
-                layered_peer_compact_is_cheaper(
-                    cost_model, static_cast<uint32_t>(num_tokens),
-                    static_cast<uint32_t>(count), combine_record_bytes));
         }
         compact_flag = __shfl(compact_flag, 0);
 
@@ -102,14 +93,11 @@ __global__ __launch_bounds__(kDispatchPlanThreads, 1) void dispatch_ll_layered_a
 
     if (thread_id == 0) {
         bool any_compact = false;
-        bool any_combine_compact = false;
         for (int node = 0; node < nodes_nums; ++node) {
             any_compact |= plan.peer_layout_modes[node] == static_cast<int>(
                 LayeredPeerLayoutMode::kCompact);
-            any_combine_compact |= node_combine_compact[node] != 0;
         }
         *plan.compact_mode = any_compact;
-        *plan.combine_compact_mode = any_combine_compact;
         st_na_release(plan.plan_ready, 1);
     }
 }
@@ -237,6 +225,117 @@ using layered_adaptive_detail::internode_ll_long_atomic_add_thread;
 using layered_adaptive_detail::pack_quantized_values;
 using layered_adaptive_detail::DispatchCompactPlanView;
 using layered_adaptive_detail::dispatch_compact_plan_view;
+
+void report_dispatch_adaptive_plan(
+        void* workspace, int num_experts, int num_sms,
+        int num_max_dispatch_tokens_per_rank, int rank, int num_nodes,
+        hipStream_t stream) {
+    const auto plan = dispatch_compact_plan_view(
+        workspace, num_experts, num_sms,
+        num_max_dispatch_tokens_per_rank);
+    std::vector<int> counts(num_nodes), modes(num_nodes);
+    CUDA_CHECK(hipMemcpyAsync(
+        counts.data(), plan.peer_record_counts, num_nodes * sizeof(int),
+        hipMemcpyDeviceToHost, stream));
+    CUDA_CHECK(hipMemcpyAsync(
+        modes.data(), plan.peer_layout_modes, num_nodes * sizeof(int),
+        hipMemcpyDeviceToHost, stream));
+    CUDA_CHECK(hipStreamSynchronize(stream));
+    std::string line = "DEEPEP_LL_PEER_LAYOUT stage=dispatch rank=" +
+        std::to_string(rank) + " counts=";
+    for (int node = 0; node < num_nodes; ++node)
+        line += (node == 0 ? "" : ",") + std::to_string(counts[node]);
+    line += " modes=";
+    for (int node = 0; node < num_nodes; ++node)
+        line += (node == 0 ? "" : ",") + std::to_string(modes[node]);
+    std::fprintf(stderr, "%s\n", line.c_str());
+    std::fflush(stderr);
+}
+
+float measure_layered_plan(
+        int rank, int num_ranks, int num_device_sms, hipStream_t stream) {
+    constexpr int kCalibrationTokens = 128;
+    constexpr int kCalibrationTopk = NUM_MAX_NVL_PEERS;
+    constexpr int kCalibrationWarmups = 3;
+    constexpr int kCalibrationRepeats = 9;
+    const int num_nodes = num_ranks / NUM_MAX_NVL_PEERS;
+    if (num_ranks <= NUM_MAX_NVL_PEERS ||
+            num_ranks % NUM_MAX_NVL_PEERS != 0 ||
+            num_nodes > NUM_MAX_NODES || num_device_sms <= 0)
+        return 0.0f;
+
+    const int num_experts = num_nodes * kCalibrationTopk;
+    const size_t topk_bytes =
+        static_cast<size_t>(kCalibrationTokens) * kCalibrationTopk *
+        sizeof(int64_t);
+    const int local_node = rank / NUM_MAX_NVL_PEERS;
+    std::vector<int64_t> host_topk(
+        static_cast<size_t>(kCalibrationTokens) * kCalibrationTopk);
+    for (int token = 0; token < kCalibrationTokens; ++token) {
+        int slot = 0;
+        if (token < kCalibrationTokens / 4) {
+            for (int node = 0; node < num_nodes; ++node) {
+                if (node != local_node) {
+                    host_topk[token * kCalibrationTopk + slot] =
+                        node * kCalibrationTopk +
+                        (token + slot) % kCalibrationTopk;
+                    ++slot;
+                }
+            }
+        }
+        while (slot < kCalibrationTopk) {
+            host_topk[token * kCalibrationTopk + slot] =
+                local_node * kCalibrationTopk +
+                (token + slot) % kCalibrationTopk;
+            ++slot;
+        }
+    }
+
+    int64_t* calibration_topk = nullptr;
+    void* calibration_workspace = nullptr;
+    CUDA_CHECK(hipMalloc(
+        reinterpret_cast<void**>(&calibration_topk), topk_bytes));
+    CUDA_CHECK(hipMalloc(&calibration_workspace, NUM_WORKSPACE_BYTES));
+    CUDA_CHECK(hipMemcpyAsync(
+        calibration_topk, host_topk.data(), topk_bytes,
+        hipMemcpyHostToDevice, stream));
+    CUDA_CHECK(hipMemsetAsync(
+        calibration_workspace, 0, NUM_WORKSPACE_BYTES, stream));
+    CUDA_CHECK(hipStreamSynchronize(stream));
+
+    hipEvent_t begin = nullptr;
+    hipEvent_t end = nullptr;
+    CUDA_CHECK(hipEventCreate(&begin));
+    CUDA_CHECK(hipEventCreate(&end));
+    std::vector<float> samples;
+    samples.reserve(kCalibrationRepeats);
+    for (int iteration = 0;
+         iteration < kCalibrationWarmups + kCalibrationRepeats;
+         ++iteration) {
+        CUDA_CHECK(hipEventRecord(begin, stream));
+        SETUP_LAUNCH_CONFIG(
+            1, layered_adaptive_detail::kDispatchPlanThreads, stream);
+        LAUNCH_KERNEL_NON_COOPERATIVE(
+            &cfg,
+            layered_adaptive_detail::dispatch_ll_layered_adaptive_plan,
+            calibration_workspace, calibration_topk,
+            kCalibrationTokens, kCalibrationTopk, num_experts,
+            num_device_sms, kCalibrationTokens, num_nodes, local_node,
+            static_cast<uint32_t>(kCalibrationTokens - 1));
+        CUDA_CHECK(hipEventRecord(end, stream));
+        CUDA_CHECK(hipEventSynchronize(end));
+        float elapsed_ms = 0.0f;
+        CUDA_CHECK(hipEventElapsedTime(&elapsed_ms, begin, end));
+        if (iteration >= kCalibrationWarmups)
+            samples.push_back(elapsed_ms * 1000.0f);
+    }
+    CUDA_CHECK(hipEventDestroy(begin));
+    CUDA_CHECK(hipEventDestroy(end));
+    CUDA_CHECK(hipFree(calibration_topk));
+    CUDA_CHECK(hipFree(calibration_workspace));
+    std::sort(samples.begin(), samples.end());
+    return samples.empty() ? 0.0f : samples[samples.size() / 2];
+}
 
 __device__ __attribute__((noinline)) void dispatch_adaptive_recv_header_lane0_device(
         int64_t* rdma_node_recv_flag, int* node_tokens,
@@ -550,8 +649,7 @@ dispatch_overlap_wave_classifier_device(
         void* workspace, const int64_t* topk_idx, int num_tokens,
         int num_topk, int num_experts, int num_sms,
         int num_max_dispatch_tokens_per_rank, int nodes_nums, int local_node,
-        uint64_t compact_record_mask,
-        uint64_t combine_compact_record_mask) {
+        uint64_t compact_record_mask) {
     const int lane_id = get_lane_id();
     const auto plan = dispatch_compact_plan_view(
         workspace, num_experts, num_sms,
@@ -584,7 +682,6 @@ dispatch_overlap_wave_classifier_device(
         plan.token_node_masks[token] = token_node_mask;
     }
     uint32_t any_compact = 0;
-    uint32_t any_combine_compact = 0;
     for (int node = 0; node < nodes_nums; ++node) {
         const bool selected = token < num_tokens && node != local_node &&
             (token_node_mask & (1U << node));
@@ -601,10 +698,6 @@ dispatch_overlap_wave_classifier_device(
                     ? layered_adaptive_detail::LayeredPeerLayoutMode::kCompact
                     : layered_adaptive_detail::LayeredPeerLayoutMode::kDense);
             any_compact |= static_cast<uint32_t>(compact_flag);
-            any_combine_compact |= static_cast<uint32_t>(
-                node != local_node && count > 0 && count < num_tokens &&
-                count < kWarpSize &&
-                ((combine_compact_record_mask >> count) & 1U));
         }
         compact_flag = __shfl(compact_flag, 0);
         if (compact_flag != 0) {
@@ -619,7 +712,6 @@ dispatch_overlap_wave_classifier_device(
     }
     if (lane_id == 0) {
         *plan.compact_mode = any_compact != 0;
-        *plan.combine_compact_mode = any_combine_compact != 0;
         st_na_release(plan.plan_ready, 1);
     }
 }
@@ -644,7 +736,6 @@ dispatch_ll_layered_adaptive(void* packed_recv_x, void* packed_recv_x_scales,
            size_t send_buffer_bytes, size_t send_buffer_stride, size_t recv_buffer_stride,
            int num_warp_groups, int num_warps_per_group, int grouped_sms,
            void* workspace, uint64_t classifier_compact_record_mask,
-           uint64_t classifier_combine_compact_record_mask,
            bool fp8_round_scale) {
     const auto sm_id = static_cast<int>(blockIdx.x);
     const auto thread_id = static_cast<int>(threadIdx.x);
@@ -717,8 +808,7 @@ dispatch_ll_layered_adaptive(void* packed_recv_x, void* packed_recv_x_scales,
             dispatch_overlap_wave_classifier_device(
                 workspace, topk_idx, num_tokens, num_topk, num_experts,
                 num_sms, num_max_dispatch_tokens_per_rank, nodes_nums,
-                local_node, classifier_compact_record_mask,
-                classifier_combine_compact_record_mask);
+                local_node, classifier_compact_record_mask);
         }
     }
     if constexpr (!kOverlapClassifier) {
@@ -1324,7 +1414,6 @@ void dispatch_ll_layered_adaptive_impl(void* packed_recv_x, void* packed_recv_x_
     const bool use_overlap_classifier =
         num_tokens > 0 && num_tokens <= kWarpSize;
     uint64_t classifier_compact_record_mask = 0;
-    uint64_t classifier_combine_compact_record_mask = 0;
     const layered_adaptive_detail::LayeredTransferShape transfer_shape = {
         static_cast<uint32_t>(hidden),
         static_cast<uint32_t>(num_topk),
@@ -1336,30 +1425,38 @@ void dispatch_ll_layered_adaptive_impl(void* packed_recv_x, void* packed_recv_x_
             transfer_shape));
     const auto& cost_model =
         layered_adaptive_detail::cached_layered_peer_cost_model();
-    const auto compact_record_limit =
+    uint32_t compact_record_limit =
         layered_adaptive_detail::layered_peer_compact_record_limit(
-            cost_model, static_cast<uint32_t>(num_tokens), record_bytes);
-    const auto combine_compact_record_limit =
-        layered_adaptive_detail::layered_peer_compact_record_limit(
-            cost_model, static_cast<uint32_t>(num_tokens),
-            static_cast<uint32_t>(hidden * sizeof(hip_bfloat16)));
+            cost_model, static_cast<uint32_t>(num_tokens), record_bytes,
+            !use_overlap_classifier);
+    const bool test_force_adaptive =
+        layered_adaptive_detail::test_force_dispatch_adaptive_enabled();
+    if (test_force_adaptive &&
+            layered_adaptive_detail::test_force_dispatch_compact_enabled() &&
+            num_tokens > 1) {
+        compact_record_limit = static_cast<uint32_t>(num_tokens - 1);
+    }
     if (use_overlap_classifier) {
         classifier_compact_record_mask =
             compact_record_limit == 0 ? uint64_t{0} :
             compact_record_limit >= kWarpSize - 1 ? ~uint64_t{1} :
             (uint64_t{1} << (compact_record_limit + 1)) - 2;
-        classifier_combine_compact_record_mask =
-            combine_compact_record_limit == 0 ? uint64_t{0} :
-            combine_compact_record_limit >= kWarpSize - 1 ? ~uint64_t{1} :
-            (uint64_t{1} << (combine_compact_record_limit + 1)) - 2;
     }
-    // If neither stage can select Compact for any non-empty peer count, keep
+    // Dispatch owns only its own admission. Combine builds its own Plan.
+    // If Dispatch cannot select Compact for any non-empty peer count, keep
     // the canonical Dense kernel completely outside the Adaptive call graph.
     // This is the only branch that removes Compact register allocation and
     // device-call ABI overhead rather than merely skipping it at runtime.
     const bool use_canonical_dense_hot_path =
-        compact_record_limit == 0 && combine_compact_record_limit == 0;
+        compact_record_limit == 0 && !test_force_adaptive;
     if (use_canonical_dense_hot_path) {
+        if (layered_adaptive_detail::test_peer_layout_telemetry_enabled()) {
+            std::fprintf(
+                stderr,
+                "DEEPEP_LL_STAGE_ROUTE stage=dispatch rank=%d "
+                "backend=layered_opt limit=0\n", rank);
+            std::fflush(stderr);
+        }
         dispatch_ll_layered_opt(
             packed_recv_x, packed_recv_x_scales, packed_recv_src_info,
             packed_recv_weight_info, packed_recv_layout_range,
@@ -1387,10 +1484,7 @@ void dispatch_ll_layered_adaptive_impl(void* packed_recv_x, void* packed_recv_x_
             workspace, topk_idx, num_tokens, num_topk, num_experts,
             num_sms, num_max_dispatch_tokens_per_rank,
             num_ranks / NUM_MAX_NVL_PEERS,
-            rank / NUM_MAX_NVL_PEERS, compact_record_limit != 0,
-            combine_compact_record_limit != 0, record_bytes,
-            static_cast<uint32_t>(hidden * sizeof(hip_bfloat16)),
-            cost_model);
+            rank / NUM_MAX_NVL_PEERS, compact_record_limit);
     }
     constexpr int magic = 0;
 
@@ -1428,10 +1522,21 @@ void dispatch_ll_layered_adaptive_impl(void* packed_recv_x, void* packed_recv_x_
               num_tokens, num_max_dispatch_tokens_per_rank, \
               num_topk, num_experts, rank, num_ranks, curr_xdp_reg, \
               nvl_buffer_ptrs, low_latency_buffer_idx, signaling_buffer_bytes_aligned, send_buffer_bytes, send_buffer_stride, recv_buffer_stride, \
-              num_warp_groups, num_warps_per_group, grouped_sms, workspace, classifier_compact_record_mask, classifier_combine_compact_record_mask, fp8_round_scale); } break
+              num_warp_groups, num_warps_per_group, grouped_sms, workspace, classifier_compact_record_mask, fp8_round_scale); } break
 
     SETUP_LAUNCH_CONFIG(num_sms, num_warps * kWarpSize, stream);
     SWITCH_HIDDEN(DISPATCH_LAUNCH_CASE_ADAPTIVE);
+    if (layered_adaptive_detail::test_peer_layout_telemetry_enabled()) {
+        std::fprintf(
+            stderr,
+            "DEEPEP_LL_STAGE_ROUTE stage=dispatch rank=%d "
+            "backend=adaptive limit=%u forced=%d\n",
+            rank, compact_record_limit, test_force_adaptive ? 1 : 0);
+        report_dispatch_adaptive_plan(
+            workspace, num_experts, num_sms,
+            num_max_dispatch_tokens_per_rank, rank,
+            num_ranks / NUM_MAX_NVL_PEERS, stream);
+    }
 #undef DISPATCH_LAUNCH_CASE_ADAPTIVE
 #undef SELECT_DISPATCH_ADAPTIVE_VARIANT
 }

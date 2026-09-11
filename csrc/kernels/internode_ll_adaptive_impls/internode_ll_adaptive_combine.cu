@@ -102,12 +102,13 @@ __device__ __forceinline__ void combine_ll_layered_adaptive_plan_body(
                 layered_peer_compact_is_cheaper(
                     owner_cost_model,
                     static_cast<uint32_t>(dense_peer_records),
-                    static_cast<uint32_t>(peer_count), record_bytes);
+                    static_cast<uint32_t>(peer_count), record_bytes, 0.0f);
             incoming_compact = node != local_node &&
                 num_combined_tokens > 0 && layered_peer_compact_is_cheaper(
                     owner_cost_model,
                     static_cast<uint32_t>(num_combined_tokens),
-                    static_cast<uint32_t>(incoming_count), record_bytes);
+                    static_cast<uint32_t>(incoming_count), record_bytes,
+                    0.0f);
             plan.peer_compact_modes[node] = peer_compact;
             plan.incoming_compact_modes[node] = incoming_compact;
         }
@@ -173,6 +174,38 @@ using layered_adaptive_detail::grid_barrier;
 using layered_adaptive_detail::internode_ll_putmem_nbi;
 using layered_adaptive_detail::internode_ll_long_atomic_add_thread;
 
+void report_combine_adaptive_plan(
+        void* workspace, int num_max_dispatch_tokens_per_rank,
+        int rank, int num_nodes, hipStream_t stream) {
+    const auto plan = layered_adaptive_detail::combine_compact_plan_view(
+        workspace, num_max_dispatch_tokens_per_rank);
+    std::vector<int> counts(num_nodes);
+    std::vector<uint32_t> modes(num_nodes), incoming_modes(num_nodes);
+    CUDA_CHECK(hipMemcpyAsync(
+        counts.data(), plan.peer_record_counts, num_nodes * sizeof(int),
+        hipMemcpyDeviceToHost, stream));
+    CUDA_CHECK(hipMemcpyAsync(
+        modes.data(), plan.peer_compact_modes,
+        num_nodes * sizeof(uint32_t), hipMemcpyDeviceToHost, stream));
+    CUDA_CHECK(hipMemcpyAsync(
+        incoming_modes.data(), plan.incoming_compact_modes,
+        num_nodes * sizeof(uint32_t), hipMemcpyDeviceToHost, stream));
+    CUDA_CHECK(hipStreamSynchronize(stream));
+    std::string line = "DEEPEP_LL_PEER_LAYOUT stage=combine rank=" +
+        std::to_string(rank) + " counts=";
+    for (int node = 0; node < num_nodes; ++node)
+        line += (node == 0 ? "" : ",") + std::to_string(counts[node]);
+    line += " modes=";
+    for (int node = 0; node < num_nodes; ++node)
+        line += (node == 0 ? "" : ",") + std::to_string(modes[node]);
+    line += " incoming_modes=";
+    for (int node = 0; node < num_nodes; ++node)
+        line += (node == 0 ? "" : ",") +
+            std::to_string(incoming_modes[node]);
+    std::fprintf(stderr, "%s\n", line.c_str());
+    std::fflush(stderr);
+}
+
 template <int kHidden, int kNumMaxTopk, int kNumNodes = 0>
 __global__ __launch_bounds__(1024, 1) void
 combine_ll_layered_adaptive(void* combined_x,
@@ -213,22 +246,16 @@ combine_ll_layered_adaptive(void* combined_x,
         nvl_buffer_ptrs_shared[thread_id] = reinterpret_cast<uint64_t>(nvl_buffer_ptrs[thread_id]);
     // __syncthreads();
 
-    bool scheme3_compact_enabled = true;
-    {
-        const auto dispatch_plan =
-            layered_adaptive_detail::dispatch_compact_plan_view(
-                reinterpret_cast<void*>(atomic_clean_flag), num_experts,
-                num_sms, num_max_dispatch_tokens_per_rank);
-        scheme3_compact_enabled =
-            __ldg(dispatch_plan.combine_compact_mode) != 0;
-        if (scheme3_compact_enabled && sm_id == 0) {
-            layered_adaptive_detail::combine_ll_layered_adaptive_plan_body(
-                reinterpret_cast<void*>(atomic_clean_flag),
-                node_topk_froward_rank_mask, topk_idx, node_tokens, num_topk,
-                num_experts, num_combined_tokens,
-                num_max_dispatch_tokens_per_rank, nodes_nums, local_node,
-                plan_record_bytes, plan_cost_model);
-        }
+    // Every admitted Combine constructs its own current-call Plan. Dispatch
+    // may have used canonical Opt and must not be a workspace-state producer.
+    // The existing first grid barrier publishes this Plan to the other CTAs.
+    if (sm_id == 0) {
+        layered_adaptive_detail::combine_ll_layered_adaptive_plan_body(
+            reinterpret_cast<void*>(atomic_clean_flag),
+            node_topk_froward_rank_mask, topk_idx, node_tokens, num_topk,
+            num_experts, num_combined_tokens,
+            num_max_dispatch_tokens_per_rank, nodes_nums, local_node,
+            plan_record_bytes, plan_cost_model);
     }
 
     // Data type staffs
@@ -364,7 +391,7 @@ combine_ll_layered_adaptive(void* combined_x,
                 layered_adaptive_detail::combine_compact_plan_view(
                     reinterpret_cast<void*>(atomic_clean_flag),
                     num_max_dispatch_tokens_per_rank);
-            compact_peer = scheme3_compact_enabled &&
+            compact_peer =
                 __ldg(compact_plan.peer_compact_modes + remote_node) != 0;
         }
         int process_tokens = __ldg(node_tokens + remote_node);
@@ -665,7 +692,6 @@ for (int hidden_idx = thread_id; hidden_idx < hidden_bf16_int4; hidden_idx += nu
                                 reinterpret_cast<void*>(atomic_clean_flag),
                                 num_max_dispatch_tokens_per_rank);
                         compact_incoming =
-                            scheme3_compact_enabled &&
                             __ldg(compact_plan.incoming_compact_modes +
                                   dst_node) != 0;
                     }
@@ -756,8 +782,16 @@ void combine_ll_layered_adaptive_impl(void* combined_x,
     const uint32_t combine_compact_record_limit =
         layered_adaptive_detail::layered_peer_compact_record_limit(
             combine_cost_model,
-            static_cast<uint32_t>(num_combined_tokens), record_stride);
+            static_cast<uint32_t>(num_combined_tokens), record_stride,
+            /*separate_plan_launch=*/false);
     if (combine_compact_record_limit == 0) {
+        if (layered_adaptive_detail::test_peer_layout_telemetry_enabled()) {
+            std::fprintf(
+                stderr,
+                "DEEPEP_LL_STAGE_ROUTE stage=combine rank=%d "
+                "backend=layered_opt limit=0\n", rank);
+            std::fflush(stderr);
+        }
         combine_ll_layered_opt(
             combined_x, rdma_recv_x, rdma_recv_flag, rdma_node_recv_flag,
             rdma_send_x, x, topk_idx, topk_weights,
@@ -814,6 +848,16 @@ void combine_ll_layered_adaptive_impl(void* combined_x,
         SWITCH_HIDDEN(COMBINE_LAUNCH_CASE_4N_ADAPTIVE);
     } else {
         SWITCH_HIDDEN(COMBINE_LAUNCH_CASE_GENERIC_ADAPTIVE);
+    }
+    if (layered_adaptive_detail::test_peer_layout_telemetry_enabled()) {
+        std::fprintf(
+            stderr,
+            "DEEPEP_LL_STAGE_ROUTE stage=combine rank=%d "
+            "backend=adaptive limit=%u\n",
+            rank, combine_compact_record_limit);
+        report_combine_adaptive_plan(
+            workspace, num_max_dispatch_tokens_per_rank,
+            rank, num_nodes, stream);
     }
     #undef COMBINE_LAUNCH_CASE_GENERIC_ADAPTIVE
     #undef COMBINE_LAUNCH_CASE_4N_ADAPTIVE

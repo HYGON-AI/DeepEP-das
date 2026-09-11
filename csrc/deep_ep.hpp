@@ -144,6 +144,7 @@ public:
     torch::Stream get_comm_stream() const;
 
     pybind11::tuple measure_low_latency_data_plane();
+    float measure_low_latency_plan();
 
     void sync(const std::vector<int>                                &device_ids,
               const std::vector<std::optional<pybind11::bytearray>> &all_gathered_handles,

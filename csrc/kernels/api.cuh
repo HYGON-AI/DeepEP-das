@@ -155,6 +155,9 @@ LayeredDataPlaneCalibrationResult measure_layered_data_plane(
     void* rdma_buffer, void* rdma_buffer_hdp, size_t num_rdma_bytes,
     void* workspace, int rank, int num_ranks, hipStream_t stream);
 
+float measure_layered_plan(
+    int rank, int num_ranks, int num_device_sms, hipStream_t stream);
+
 void clean_low_latency_buffer(int64_t* clean_0, int num_clean_int_0,
                                 int64_t* clean_1, int num_clean_int_1,
                                 hipStream_t stream);

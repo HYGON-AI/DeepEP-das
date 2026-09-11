@@ -89,10 +89,10 @@ class Buffer:
             "DEEPEP_ENABLE_LL_LAYERED_OPT", False)
         self._low_latency_develop_requested = _get_env_bool(
             "DEEPEP_ENABLE_LL_LAYERED_DEVELOP", False)
-        self._low_latency_develop_only = _get_env_bool(
-            "DEEPEP_ENABLE_LL_LAYERED_DEVELOP_OPTIM", False)
         self._low_latency_test_forced_route = os.getenv(
             "DEEPEP_TEST_FORCE_ROUTE_MODE", "").strip()
+        self._low_latency_test_force_combine_opt = _get_env_bool(
+            "DEEPEP_TEST_FORCE_COMBINE_LAYERED_OPT", False)
         enable_ll_layered_opt = (
             self.is_ll_layered_opt_enabled(self.group_size) or
             self.is_ll_layered_develop_enabled(self.group_size)
@@ -908,12 +908,6 @@ class Buffer:
 
         opt_requested = self._low_latency_opt_requested
         develop_requested = self._low_latency_develop_requested
-        develop_only = self._low_latency_develop_only
-        if develop_only and not develop_requested:
-            raise ValueError(
-                "DEEPEP_ENABLE_LL_LAYERED_DEVELOP_OPTIM requires "
-                "DEEPEP_ENABLE_LL_LAYERED_DEVELOP=1")
-
         test_forced_route = self._low_latency_test_forced_route
         if test_forced_route:
             if not _get_env_bool(
@@ -965,9 +959,7 @@ class Buffer:
                 reason = "single_node_layered_opt"
             else:
                 route_mode = LowLatencyRouteMode.DEVELOP_ADAPTIVE
-                reason = (
-                    "explicit_force_develop_adaptive" if develop_only
-                    else "cpp_record_limit_auto_develop")
+            reason = "cpp_record_limit_auto_develop"
         else:
             route_mode = LowLatencyRouteMode.LEGACY_ENV
 
@@ -1066,6 +1058,16 @@ class Buffer:
         _ = ll_route_hint
         dispatch_mode = combine_mode = self._resolve_low_latency_route(
             emit_telemetry=True, quant_group_size=quant_group_size)
+        if self._low_latency_test_force_combine_opt:
+            if not _get_env_bool(
+                    "DEEPEP_TEST_ALLOW_FORCE_ROUTE_MODE", False):
+                raise ValueError(
+                    "DEEPEP_TEST_FORCE_COMBINE_LAYERED_OPT requires "
+                    "DEEPEP_TEST_ALLOW_FORCE_ROUTE_MODE=1")
+            if dispatch_mode != LowLatencyRouteMode.DEVELOP_ADAPTIVE:
+                raise ValueError(
+                    "test-only Combine Opt requires Develop Dispatch")
+            combine_mode = LowLatencyRouteMode.LAYERED_OPT
         # Every layered_develop route is deliberately recv-hook=False only.
         # Fail closed before reaching the native Develop assertion when a
         # recv hook is requested together with an admitted Develop route.
@@ -1080,7 +1082,7 @@ class Buffer:
                                               quant_type, quant_group_size, fp8_round_scale,
                                               async_finish, return_recv_hook, x_scales,
                                               int(dispatch_mode))
-        handle = (packed_recv_src_info, packed_recv_weights_info, recv_token_unique_counter, recv_token_meta, recv_node_topk_froward_rank_mask, recv_node_tokens, packed_recv_layout_range, num_max_dispatch_tokens_per_rank, x.size(1), num_experts, int(dispatch_mode), int(combine_mode), quant_type, quant_group_size)
+        handle = (packed_recv_src_info, packed_recv_weights_info, recv_token_unique_counter, recv_token_meta, recv_node_topk_froward_rank_mask, recv_node_tokens, packed_recv_layout_range, num_max_dispatch_tokens_per_rank, x.size(1), num_experts, int(dispatch_mode), int(combine_mode))
         tensors_to_record = (x, x_scales, topk_idx, topk_weight,
                              packed_recv_x, packed_recv_x_scales, packed_recv_count,
                              packed_recv_src_info, packed_recv_layout_range)
@@ -1145,10 +1147,6 @@ class Buffer:
             src_info, weight_info, recv_token_unique_counter, recv_token_meta, recv_node_topk_froward_rank_mask, recv_node_tokens, layout_range, num_max_dispatch_tokens_per_rank, hidden, num_experts, dispatch_mode, combine_mode = handle
             dispatch_mode = LowLatencyRouteMode(dispatch_mode)
             combine_mode = LowLatencyRouteMode(combine_mode)
-        elif len(handle) == 14:
-            src_info, weight_info, recv_token_unique_counter, recv_token_meta, recv_node_topk_froward_rank_mask, recv_node_tokens, layout_range, num_max_dispatch_tokens_per_rank, hidden, num_experts, dispatch_mode, combine_mode, _, _ = handle
-            dispatch_mode = LowLatencyRouteMode(dispatch_mode)
-            combine_mode = LowLatencyRouteMode(combine_mode)
         else:
             raise ValueError(f"Unexpected low-latency handle length: {len(handle)}")
         if (return_recv_hook and
@@ -1179,9 +1177,7 @@ class Buffer:
                 `[num_local_experts, num_ranks * num_max_dispatch_tokens_per_rank, hidden]`, you should fill this buffer
                 by yourself.
         """
-        if len(handle) == 14:
-            src_info, weight_info, recv_token_unique_counter, recv_token_meta, recv_node_topk_froward_rank_mask, recv_node_tokens, layout_range, num_max_dispatch_tokens_per_rank, hidden, num_experts, _, _, _, _ = handle
-        elif len(handle) == 12:
+        if len(handle) == 12:
             src_info, weight_info, recv_token_unique_counter, recv_token_meta, recv_node_topk_froward_rank_mask, recv_node_tokens, layout_range, num_max_dispatch_tokens_per_rank, hidden, num_experts, _, _ = handle
         elif len(handle) == 11:
             src_info, weight_info, recv_token_unique_counter, recv_token_meta, recv_node_topk_froward_rank_mask, recv_node_tokens, layout_range, num_max_dispatch_tokens_per_rank, hidden, num_experts, _ = handle

@@ -52,33 +52,22 @@ bool is_valid_low_latency_route_mode(int mode) {
            mode <= static_cast<int>(LowLatencyRouteMode::kDevelopAdaptive);
 }
 
-enum class LayeredDevelopStage {
-    kDispatch,
-    kCombine,
-};
-
 struct LayeredDevelopRouteDecision {
     bool enabled;
     int backend_route_mode;
 };
 
-bool route_mode_uses_develop(int mode, LayeredDevelopStage stage) {
-    switch (stage) {
-        case LayeredDevelopStage::kDispatch:
-        case LayeredDevelopStage::kCombine:
-            return mode ==
-                   static_cast<int>(LowLatencyRouteMode::kDevelopAdaptive);
-    }
-    return false;
+bool route_mode_uses_develop(int mode) {
+    return mode == static_cast<int>(LowLatencyRouteMode::kDevelopAdaptive);
 }
 
 LayeredDevelopRouteDecision resolve_layered_develop_route(
-        int route_mode, LayeredDevelopStage stage,
+        int route_mode,
         const LayeredDevelopRuntimeConfig& runtime_config) {
     const bool route_override =
         route_mode != static_cast<int>(LowLatencyRouteMode::kLegacyEnvironment);
     const bool enabled = route_override
-        ? route_mode_uses_develop(route_mode, stage)
+        ? route_mode_uses_develop(route_mode)
         : (runtime_config.environment_develop_enabled &&
            !runtime_config.environment_opt_enabled);
     if (!enabled)
@@ -267,6 +256,12 @@ pybind11::tuple Buffer::measure_low_latency_data_plane() {
         measured.valid, measured.notify_us, measured.transfer_fixed_us,
         measured.transfer_gbps, measured.uncertainty_us,
         measured.small_us, measured.large_us);
+}
+
+float Buffer::measure_low_latency_plan() {
+    EP_HOST_ASSERT(low_latency_mode && available);
+    return internode_ll::measure_layered_plan(
+        rank, num_ranks, num_device_sms, comm_stream);
 }
 
 void Buffer::destroy() {
@@ -1520,8 +1515,7 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
     }
     if (enable_ll_layered_opt && num_tokens >= ll_layered_opt_token_nums_threshold) {
         const auto layered_develop_route = resolve_layered_develop_route(
-            low_latency_route_mode, LayeredDevelopStage::kDispatch,
-            layered_develop_runtime_config);
+            low_latency_route_mode, layered_develop_runtime_config);
         const bool enable_ll_layered_develop = layered_develop_route.enabled;
         packed_recv_weights_info = torch::empty({recv_src_info_line_nums, num_ranks * num_max_dispatch_tokens_per_rank}, torch::dtype(torch::kFloat).device(torch::kCUDA)); // The last line is used to record the meaningful location of local experts.
         packed_recv_weights_info_ptr = packed_recv_weights_info->data_ptr<float>();
@@ -1758,8 +1752,7 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
         atomic_counter_per_node_ptr = atomic_counter_per_node->data_ptr<int>();
 
         const auto layered_develop_route = resolve_layered_develop_route(
-            low_latency_route_mode, LayeredDevelopStage::kCombine,
-            layered_develop_runtime_config);
+            low_latency_route_mode, layered_develop_runtime_config);
         const bool enable_ll_layered_develop = layered_develop_route.enabled;
         if (enable_ll_layered_develop) {
             EP_HOST_ASSERT(!return_recv_hook &&
@@ -1949,6 +1942,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("get_comm_stream", &deep_ep::Buffer::get_comm_stream)
         .def("measure_low_latency_data_plane",
              &deep_ep::Buffer::measure_low_latency_data_plane)
+        .def("measure_low_latency_plan", &deep_ep::Buffer::measure_low_latency_plan)
         .def("sync", &deep_ep::Buffer::sync)
         .def("destroy", &deep_ep::Buffer::destroy)
         .def("get_dispatch_layout", &deep_ep::Buffer::get_dispatch_layout)

@@ -30,6 +30,25 @@ namespace deep_ep {
 
 namespace internode_ll {
 namespace layered_adaptive_detail {
+inline bool test_peer_layout_telemetry_enabled() {
+    const char* value =
+        std::getenv("DEEPEP_TEST_LL_PEER_LAYOUT_TELEMETRY");
+    return value != nullptr && std::atoi(value) != 0;
+}
+
+inline bool test_force_dispatch_adaptive_enabled() {
+    const char* allow = std::getenv("DEEPEP_TEST_ALLOW_FORCE_ROUTE_MODE");
+    const char* value = std::getenv("DEEPEP_TEST_FORCE_DISPATCH_ADAPTIVE");
+    return allow != nullptr && std::atoi(allow) != 0 &&
+        value != nullptr && std::atoi(value) != 0;
+}
+
+inline bool test_force_dispatch_compact_enabled() {
+    const char* value = std::getenv("DEEPEP_TEST_FORCE_DISPATCH_COMPACT");
+    return test_force_dispatch_adaptive_enabled() && value != nullptr &&
+        std::atoi(value) != 0;
+}
+
 __device__ __forceinline__ uint64_t get_nvl_buffer_p2p_ptr(
     const uint64_t* nvl_buffer_ptrs, int dst_rank, int low_latency_buffer_idx,
     size_t send_buffer_stride, size_t recv_buffer_stride, size_t member_offset,
