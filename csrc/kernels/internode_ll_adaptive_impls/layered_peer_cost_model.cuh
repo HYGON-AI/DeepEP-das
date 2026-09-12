@@ -137,6 +137,62 @@ inline uint32_t layered_peer_compact_record_limit(
     return result;
 }
 
+// Dispatch owns one Plan launch for the whole call, whereas the generic
+// helper above is intentionally conservative for an independently selected
+// peer.  Do not charge the same launch to every remote peer here.  The
+// calibration MAD is confidence information, not a protocol operation, so it
+// must not be modeled as a per-peer latency either.
+inline bool layered_dispatch_peer_compact_is_cheaper(
+        const LayeredPeerCostModel& model, uint32_t dense_records,
+        uint32_t compact_records, uint32_t record_bytes,
+        uint32_t remote_peer_count, bool separate_plan_launch) {
+    if (!model.valid || dense_records <= 1 || compact_records == 0 ||
+            compact_records >= dense_records || remote_peer_count == 0)
+        return false;
+
+    const float amortized_plan_us = separate_plan_launch
+        ? model.plan_launch_us / static_cast<float>(remote_peer_count)
+        : 0.0f;
+    const float safety_margin_us = amortized_plan_us * 0.10f;
+    const float dense_payload_us =
+        static_cast<float>(dense_records) * record_bytes /
+        (model.rdma_gbps * 1000.0f);
+    const float compact_payload_us =
+        static_cast<float>(compact_records) * record_bytes /
+            (model.rdma_gbps * 1000.0f) +
+        static_cast<float>(compact_records) * record_bytes /
+            (model.pack_gbps * 1000.0f) +
+        static_cast<float>(compact_records) * record_bytes /
+            (model.scatter_gbps * 1000.0f);
+    return compact_payload_us + amortized_plan_us + safety_margin_us <
+        dense_payload_us;
+}
+
+inline uint32_t layered_dispatch_compact_record_limit(
+        const LayeredPeerCostModel& model, uint32_t dense_records,
+        uint32_t record_bytes, uint32_t remote_peer_count,
+        bool separate_plan_launch) {
+    if (!model.valid || dense_records <= 1 || remote_peer_count == 0 ||
+            dense_records < layered_peer_min_develop_admission_tokens())
+        return 0;
+
+    uint32_t first = 1;
+    uint32_t last = dense_records - 1;
+    uint32_t result = 0;
+    while (first <= last) {
+        const uint32_t middle = first + (last - first) / 2;
+        if (layered_dispatch_peer_compact_is_cheaper(
+                model, dense_records, middle, record_bytes,
+                remote_peer_count, separate_plan_launch)) {
+            result = middle;
+            first = middle + 1;
+        } else {
+            last = middle - 1;
+        }
+    }
+    return result;
+}
+
 } // namespace layered_adaptive_detail
 } // namespace internode_ll
 } // namespace deep_ep

@@ -1425,10 +1425,13 @@ void dispatch_ll_layered_adaptive_impl(void* packed_recv_x, void* packed_recv_x_
             transfer_shape));
     const auto& cost_model =
         layered_adaptive_detail::cached_layered_peer_cost_model();
+    const uint32_t num_nodes = static_cast<uint32_t>(
+        num_ranks / NUM_MAX_NVL_PEERS);
+    const uint32_t remote_peer_count = num_nodes > 1 ? num_nodes - 1 : 0;
     uint32_t compact_record_limit =
-        layered_adaptive_detail::layered_peer_compact_record_limit(
+        layered_adaptive_detail::layered_dispatch_compact_record_limit(
             cost_model, static_cast<uint32_t>(num_tokens), record_bytes,
-            !use_overlap_classifier);
+            remote_peer_count, !use_overlap_classifier);
     const bool test_force_adaptive =
         layered_adaptive_detail::test_force_dispatch_adaptive_enabled();
     if (test_force_adaptive &&
