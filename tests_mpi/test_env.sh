@@ -26,6 +26,9 @@ if [[ -z "${ROCSHMEM_ALLOWED_IBV_DEVICES:-}" ]]; then
 fi
 export ROCSHMEM_HEAP_SIZE=${ROCSHMEM_HEAP_SIZE:-3737418240}
 export ROCSHMEM_TOPO_FILE_FORCE=${ROCSHMEM_TOPO_FILE_FORCE:-$(pwd)/tests_mpi/topo.config}
+# This test environment always supplies an explicit topology. Keep rocSHMEM's
+# automatic OAM discovery from taking precedence over that deterministic map.
+export ROCSHMEM_DISABLE_AUTOTOPO=${ROCSHMEM_DISABLE_AUTOTOPO:-1}
 
 # Low-latency layered backends are opt-in. Canonical OPT wins if both public
 # switches are enabled, so an ambiguous deployment fails closed.

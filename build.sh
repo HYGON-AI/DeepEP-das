@@ -59,6 +59,15 @@ for arg in "$@"; do
 done
 
 detect_offload_arch() {
+    if [ -n "${DEEPEP_GPU_TARGET:-}" ]; then
+        if [[ ! "$DEEPEP_GPU_TARGET" =~ ^gfx[0-9]+$ ]]; then
+            echo "Invalid DEEPEP_GPU_TARGET: $DEEPEP_GPU_TARGET" >&2
+            return 1
+        fi
+        echo "--offload-arch=$DEEPEP_GPU_TARGET"
+        return 0
+    fi
+
     if ! command -v rocm_agent_enumerator >/dev/null 2>&1; then
         return 1
     fi
@@ -97,11 +106,18 @@ build_rocshmem()
         return 1
     }
     echo "cd third-party/rocshmem/build"
+    rocshmem_target_args=()
+    if [ -n "${DEEPEP_GPU_TARGET:-}" ]; then
+        rocshmem_target_args=(
+            "-DDEFAULT_GPU_TARGETS=$DEEPEP_GPU_TARGET"
+            "-DGPU_TARGETS=$DEEPEP_GPU_TARGET"
+        )
+    fi
     if [ "$BUILD_SHCA" == "ON" ]; then
-        bash ../scripts/build_configs/gda_shca
+        bash ../scripts/build_configs/gda_shca "${rocshmem_target_args[@]}"
         echo "编译SHCA rocshmem 成功"
     else
-        bash ../scripts/build_configs/gda_mlx5
+        bash ../scripts/build_configs/gda_mlx5 "${rocshmem_target_args[@]}"
         echo "编译MLX rocshmem 成功"
     fi
     cd "$src_path"
