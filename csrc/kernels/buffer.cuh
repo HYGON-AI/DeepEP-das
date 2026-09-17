@@ -153,8 +153,8 @@ public:
 
         int per_channel_bytes = num_bytes * num_ranks;
         total_bytes           = per_channel_bytes * num_sms * (static_cast<int>(kDecoupled) + 1);
-        send_ptr              = reinterpret_cast<uint8_t *>(gbl_ptr_hdp) + per_channel_bytes * sm_id;
-        recv_ptr = reinterpret_cast<uint8_t *>(gbl_ptr_hdp) + per_channel_bytes * (sm_id + num_sms);
+        send_ptr              = reinterpret_cast<uint8_t *>(gbl_ptr) + per_channel_bytes * sm_id;
+        recv_ptr = reinterpret_cast<uint8_t *>(gbl_ptr) + per_channel_bytes * (sm_id + num_sms);
         gbl_ptr_hdp  = reinterpret_cast<uint8_t *>(gbl_ptr_hdp) + total_bytes;
         gbl_ptr  = reinterpret_cast<uint8_t *>(gbl_ptr) + total_bytes;
     }
