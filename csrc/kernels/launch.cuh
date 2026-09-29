@@ -64,8 +64,25 @@ inline void LAUNCH_KERNEL_NON_COOPERATIVE(T &&config, Kern &&kernel, Args &&...a
         case_macro(4);                                                                             \
     case 8:                                                                                        \
         case_macro(8);                                                                             \
+    case 16:                                                                                       \
+        case_macro(16);                                                                            \
+    case 32:                                                                                       \
+        case_macro(32);                                                                            \
     default:                                                                                       \
         EP_HOST_ASSERT(false and "Unsupported ranks");                                             \
+    }                                                                                              \
+    while (false)
+
+#define SWITCH_LEGACY_NVL_RANKS(case_macro)                                                        \
+    switch (num_ranks) {                                                                           \
+    case 2:                                                                                        \
+        case_macro(2);                                                                             \
+    case 4:                                                                                        \
+        case_macro(4);                                                                             \
+    case 8:                                                                                        \
+        case_macro(8);                                                                             \
+    default:                                                                                       \
+        EP_HOST_ASSERT(false and "Unsupported legacy NVL ranks");                                 \
     }                                                                                              \
     while (false)
 
@@ -98,8 +115,25 @@ inline void LAUNCH_KERNEL_NON_COOPERATIVE(T &&config, Kern &&kernel, Args &&...a
         case_macro(dtype, 4);                                                                      \
     case 8:                                                                                        \
         case_macro(dtype, 8);                                                                      \
+    case 16:                                                                                       \
+        case_macro(dtype, 16);                                                                     \
+    case 32:                                                                                       \
+        case_macro(dtype, 32);                                                                     \
     default:                                                                                       \
         EP_HOST_ASSERT(false and "Unsupported ranks");                                             \
+    }                                                                                              \
+    while (false)
+
+#define SWITCH_LEGACY_NVL_RANKS_WITH_DTYPE(dtype, case_macro)                                     \
+    switch (num_ranks) {                                                                           \
+    case 2:                                                                                        \
+        case_macro(dtype, 2);                                                                      \
+    case 4:                                                                                        \
+        case_macro(dtype, 4);                                                                      \
+    case 8:                                                                                        \
+        case_macro(dtype, 8);                                                                      \
+    default:                                                                                       \
+        EP_HOST_ASSERT(false and "Unsupported legacy NVL ranks");                                 \
     }                                                                                              \
     while (false)
 

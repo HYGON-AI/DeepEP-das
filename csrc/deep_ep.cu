@@ -14,6 +14,51 @@
 #include "kernels/configs.cuh"
 #include "deep_ep.hpp"
 
+namespace shared_memory {
+
+void SharedMemoryAllocator::malloc(void **ptr, size_t size) const {
+    if (use_fabric) {
+        constexpr size_t kAlignment = 2 * 1024 * 1024;
+        size = (size + kAlignment - 1) & ~(kAlignment - 1);
+        CUDA_CHECK(hipExtMallocWithFlags(ptr, size, hipDeviceMallocFinegrained));
+        return;
+    }
+    CUDA_CHECK(hipExtMallocWithFlags(ptr, size, hipDeviceMallocUncached));
+}
+
+void SharedMemoryAllocator::free(void *ptr) const {
+    CUDA_CHECK(hipFree(ptr));
+}
+
+void SharedMemoryAllocator::get_mem_handle(MemHandle *mem_handle, void *ptr, size_t size) const {
+    if (use_fabric) {
+        CUDA_CHECK(p2pExportInterNodeBuffer(ptr, size, &mem_handle->hsa_mem_fabric_handle));
+        return;
+    }
+    CUDA_CHECK(hipIpcGetMemHandle(&mem_handle->hip_ipc_mem_handle, ptr));
+}
+
+void SharedMemoryAllocator::open_mem_handle(void **ptr, const MemHandle *mem_handle) const {
+    if (use_fabric) {
+        int device_id = 0;
+        CUDA_CHECK(hipGetDevice(&device_id));
+        CUDA_CHECK(p2pImportInterNodeBuffer(&mem_handle->hsa_mem_fabric_handle, device_id, ptr));
+        return;
+    }
+    CUDA_CHECK(hipIpcOpenMemHandle(ptr, mem_handle->hip_ipc_mem_handle,
+                                   hipIpcMemLazyEnablePeerAccess));
+}
+
+void SharedMemoryAllocator::close_mem_handle(void *ptr) const {
+    if (use_fabric) {
+        CUDA_CHECK(p2pFreeInterNodeBuffer(ptr));
+        return;
+    }
+    CUDA_CHECK(hipIpcCloseMemHandle(ptr));
+}
+
+} // namespace shared_memory
+
 namespace deep_ep {
 
 LayeredDevelopRuntimeConfig LayeredDevelopRuntimeConfig::from_environment() {
@@ -84,7 +129,8 @@ LayeredDevelopRouteDecision resolve_layered_develop_route(
 Buffer::Buffer(int rank, int num_ranks, int64_t num_nvl_bytes, int64_t num_rdma_bytes,
                bool low_latency_mode, bool explicitly_destroy, bool enable_shrink, 
                bool enable_combine_overlap, bool enable_ll_layered_opt,
-               bool reserved_layered_backend, int ll_layered_opt_token_nums_threshold)
+               bool reserved_layered_backend, int ll_layered_opt_token_nums_threshold,
+               bool normal_mnnvl)
     : rank(rank), num_ranks(num_ranks), num_nvl_bytes(num_nvl_bytes),
       num_rdma_bytes(num_rdma_bytes), low_latency_mode(low_latency_mode),
       explicitly_destroy(explicitly_destroy),
@@ -92,36 +138,47 @@ Buffer::Buffer(int rank, int num_ranks, int64_t num_nvl_bytes, int64_t num_rdma_
       enable_combine_overlap(enable_combine_overlap),
       enable_ll_layered_opt(enable_ll_layered_opt),
       ll_layered_opt_token_nums_threshold(ll_layered_opt_token_nums_threshold),
+      normal_mnnvl(normal_mnnvl),
+      shared_memory_allocator(normal_mnnvl),
       comm_stream(make_comm_stream()) {
     (void)reserved_layered_backend;
-    // Metadata memory
-    int64_t barrier_signal_bytes     = NUM_MAX_NVL_PEERS * sizeof(int);
-    int64_t buffer_ptr_bytes         = NUM_MAX_NVL_PEERS * sizeof(void *);
-    int64_t barrier_signal_ptr_bytes = NUM_MAX_NVL_PEERS * sizeof(int *);
 
     EP_HOST_ASSERT(enable_shrink == false);
 
     // Common checks
     EP_HOST_ASSERT(num_nvl_bytes % NUM_BUFFER_ALIGNMENT_BYTES == 0 and
-                       (num_nvl_bytes <= std::numeric_limits<int>::max() or num_rdma_bytes == 0));
+                       (normal_mnnvl or (num_nvl_bytes <= std::numeric_limits<int>::max() or num_rdma_bytes == 0)));
     EP_HOST_ASSERT(num_rdma_bytes % NUM_BUFFER_ALIGNMENT_BYTES == 0 and
-                       (low_latency_mode or num_rdma_bytes <= std::numeric_limits<int>::max()));
+                       (normal_mnnvl or (low_latency_mode or num_rdma_bytes <= std::numeric_limits<int>::max())));
     EP_HOST_ASSERT(0 <= rank and rank < num_ranks and
-                       (num_ranks <= NUM_MAX_NVL_PEERS * NUM_MAX_RDMA_PEERS or low_latency_mode));
-    EP_HOST_ASSERT(num_ranks < NUM_MAX_NVL_PEERS or num_ranks % NUM_MAX_NVL_PEERS == 0);
-    if (num_rdma_bytes > 0)
+                       (normal_mnnvl or num_ranks <= NUM_MAX_NVL_PEERS * NUM_MAX_RDMA_PEERS or low_latency_mode));
+    EP_HOST_ASSERT(normal_mnnvl or num_ranks < NUM_MAX_NVL_PEERS or num_ranks % NUM_MAX_NVL_PEERS == 0);
+    EP_HOST_ASSERT(not normal_mnnvl or num_ranks == 2 or num_ranks == 4 or num_ranks == 8 or
+                   num_ranks == 16 or num_ranks == 32);
+    if (num_rdma_bytes > 0 and not normal_mnnvl)
         EP_HOST_ASSERT(num_ranks > NUM_MAX_NVL_PEERS or low_latency_mode);
 
     // Get ranks
     CUDA_CHECK(hipGetDevice(&device_id));
-    rdma_rank = rank / NUM_MAX_NVL_PEERS, nvl_rank = rank % NUM_MAX_NVL_PEERS;
-    num_rdma_ranks = ::max(1, num_ranks / NUM_MAX_NVL_PEERS),
-    num_nvl_ranks  = ::min(num_ranks, NUM_MAX_NVL_PEERS);
+    if (normal_mnnvl) {
+        rdma_rank = 0;
+        nvl_rank = rank;
+        num_rdma_ranks = 1;
+        num_nvl_ranks = num_ranks;
+    } else {
+        rdma_rank = rank / NUM_MAX_NVL_PEERS;
+        nvl_rank = rank % NUM_MAX_NVL_PEERS;
+        num_rdma_ranks = ::max(1, num_ranks / NUM_MAX_NVL_PEERS);
+        num_nvl_ranks  = ::min(num_ranks, NUM_MAX_NVL_PEERS);
+    }
 #ifdef DISABLE_ROCSHMEM
     EP_HOST_ASSERT(num_rdma_ranks == 1 and not low_latency_mode and
                        "rocSHMEM is disabled during compilation, please install rocSHMEM by "
                        "following docs/install_dependencies.md");
 #endif
+    const int64_t barrier_signal_bytes     = num_nvl_ranks * sizeof(int);
+    const int64_t buffer_ptr_bytes         = num_nvl_ranks * sizeof(void *);
+    const int64_t barrier_signal_ptr_bytes = num_nvl_ranks * sizeof(int *);
     // Get device info
     hipDeviceProp_t device_prop = {};
     CUDA_CHECK(hipGetDeviceProperties(&device_prop, device_id));
@@ -129,11 +186,11 @@ Buffer::Buffer(int rank, int num_ranks, int64_t num_nvl_bytes, int64_t num_rdma_
 
     if (num_nvl_bytes > 0) {
         // Local IPC: alloc local memory and set local IPC handles
-        CUDA_CHECK(hipExtMallocWithFlags(
-            &buffer_ptrs[nvl_rank],
-            num_nvl_bytes + barrier_signal_bytes + buffer_ptr_bytes + barrier_signal_ptr_bytes,
-            hipDeviceMallocUncached));
-        CUDA_CHECK(hipIpcGetMemHandle(&ipc_handles[nvl_rank], buffer_ptrs[nvl_rank]));
+        const auto allocation_bytes = num_nvl_bytes + barrier_signal_bytes + buffer_ptr_bytes +
+                                      barrier_signal_ptr_bytes;
+        shared_memory_allocator.malloc(&buffer_ptrs[nvl_rank], allocation_bytes);
+        shared_memory_allocator.get_mem_handle(&ipc_handles[nvl_rank], buffer_ptrs[nvl_rank],
+                                               allocation_bytes);
         buffer_ptrs_gpu = reinterpret_cast<void **>(static_cast<uint8_t *>(buffer_ptrs[nvl_rank]) +
                                                     num_nvl_bytes + barrier_signal_bytes);
 
@@ -197,6 +254,8 @@ bool Buffer::is_available() const {
 }
 
 bool Buffer::is_internode_available() const {
+    if (normal_mnnvl)
+        return false;
     return is_available() and num_ranks > NUM_MAX_NVL_PEERS;
 }
 
@@ -217,7 +276,8 @@ int Buffer::get_local_device_id() const {
 }
 
 pybind11::bytearray Buffer::get_local_ipc_handle() const {
-    return {ipc_handles[nvl_rank].reserved, HIP_IPC_HANDLE_SIZE};
+    const auto handle_size = normal_mnnvl ? shared_memory::HANDLE_SIZE : HIP_IPC_HANDLE_SIZE;
+    return {reinterpret_cast<const char *>(&ipc_handles[nvl_rank]), handle_size};
 }
 
 pybind11::bytearray Buffer::get_local_dushmem_unique_id() const {
@@ -280,11 +340,11 @@ void Buffer::destroy() {
         if (is_available()) {
             for (int i = 0; i < num_nvl_ranks; ++i)
                 if (i != nvl_rank)
-                    CUDA_CHECK(hipIpcCloseMemHandle(buffer_ptrs[i]));
+                    shared_memory_allocator.close_mem_handle(buffer_ptrs[i]);
         }
 
         // Free local buffer and error flag
-        CUDA_CHECK(hipFree(buffer_ptrs[nvl_rank]));
+        shared_memory_allocator.free(buffer_ptrs[nvl_rank]);
     }
     if (nvl_buffer_ptrs_gpu != nullptr) {
         CUDA_CHECK(hipFree(nvl_buffer_ptrs_gpu));
@@ -321,28 +381,29 @@ void Buffer::sync(const std::vector<int>                                &device_
     if (num_nvl_bytes > 0) {
         EP_HOST_ASSERT(num_ranks == device_ids.size());
         EP_HOST_ASSERT(device_ids.size() == all_gathered_handles.size());
-        for (int i = 0, offset = rdma_rank * num_nvl_ranks; i < num_nvl_ranks; ++i) {
+        const int offset = normal_mnnvl ? 0 : rdma_rank * num_nvl_ranks;
+        const size_t handle_size = normal_mnnvl ? shared_memory::HANDLE_SIZE : HIP_IPC_HANDLE_SIZE;
+        for (int i = 0; i < num_nvl_ranks; ++i) {
             EP_HOST_ASSERT(all_gathered_handles[offset + i].has_value());
             auto handle_str = std::string(all_gathered_handles[offset + i].value());
-            EP_HOST_ASSERT(handle_str.size() == HIP_IPC_HANDLE_SIZE);
+            EP_HOST_ASSERT(handle_str.size() == handle_size);
             if (offset + i != rank) {
-                std::memcpy(ipc_handles[i].reserved, handle_str.c_str(), HIP_IPC_HANDLE_SIZE);
-                CUDA_CHECK(hipIpcOpenMemHandle(&buffer_ptrs[i], ipc_handles[i],
-                                                           hipIpcMemLazyEnablePeerAccess));
+                std::memcpy(&ipc_handles[i], handle_str.c_str(), handle_size);
+                shared_memory_allocator.open_mem_handle(&buffer_ptrs[i], &ipc_handles[i]);
                 barrier_signal_ptrs[i] =
                     reinterpret_cast<int *>(static_cast<uint8_t *>(buffer_ptrs[i]) + num_nvl_bytes);
             } else {
-                EP_HOST_ASSERT(std::memcmp(ipc_handles[i].reserved, handle_str.c_str(),
-                                               HIP_IPC_HANDLE_SIZE) == 0);
+                EP_HOST_ASSERT(std::memcmp(&ipc_handles[i], handle_str.c_str(), handle_size) == 0);
             }
         }
 
         // Copy all buffer and barrier signal pointers to GPU
+        const int pointer_count = normal_mnnvl ? num_nvl_ranks : NUM_MAX_NVL_PEERS;
         CUDA_CHECK(hipMemcpy(buffer_ptrs_gpu, buffer_ptrs,
-                                         sizeof(void *) * NUM_MAX_NVL_PEERS,
+                                         sizeof(void *) * pointer_count,
                                          hipMemcpyHostToDevice));
         CUDA_CHECK(hipMemcpy(barrier_signal_ptrs_gpu, barrier_signal_ptrs,
-                                         sizeof(int *) * NUM_MAX_NVL_PEERS, hipMemcpyHostToDevice));
+                                         sizeof(int *) * pointer_count, hipMemcpyHostToDevice));
         CUDA_CHECK(hipDeviceSynchronize());
     }
 
@@ -705,10 +766,11 @@ Buffer::intranode_dispatch(
                            num_channels * num_ranks * config.num_max_nvl_chunked_recv_tokens *
                                sizeof(float) * num_scales // FP8 scale buffer
                        <= num_nvl_bytes);
-    intranode::dispatch(
+    auto dispatch_launcher = normal_mnnvl ? intranode::dispatch_super_node : intranode::dispatch;
+    dispatch_launcher(
         recv_x.data_ptr(), recv_x_scales_ptr, recv_src_idx.data_ptr<int>(), recv_topk_idx_ptr,
-        recv_topk_weights_ptr, recv_channel_prefix_matrix.data_ptr<int>(),
-        send_head.data_ptr<int>(), x.data_ptr(), x_scales_ptr, topk_idx_ptr, topk_weights_ptr,
+        recv_topk_weights_ptr, recv_channel_prefix_matrix.data_ptr<int>(), send_head.data_ptr<int>(),
+        x.data_ptr(), x_scales_ptr, topk_idx_ptr, topk_weights_ptr,
         is_token_in_rank.data_ptr<bool>(), channel_prefix_matrix.data_ptr<int>(), num_tokens,
         num_worst_tokens, static_cast<int>(hidden * recv_x.element_size() / sizeof(int4)), num_topk,
         num_experts, num_scales, scale_token_stride, scale_hidden_stride, buffer_ptrs_gpu, rank,
@@ -822,7 +884,10 @@ Buffer::intranode_combine(const torch::Tensor &x, const std::optional<torch::Ten
 
     // Launch barrier and reset queue head and tail
     EP_HOST_ASSERT(num_channels * num_ranks * sizeof(int) * 2 <= num_nvl_bytes);
-    intranode::cached_notify_combine(
+    auto cached_notify_combine_launcher = normal_mnnvl
+                                              ? intranode::cached_notify_combine_super_node
+                                              : intranode::cached_notify_combine;
+    cached_notify_combine_launcher(
         buffer_ptrs_gpu, send_head.data_ptr<int>(), num_channels, num_recv_tokens,
         num_channels * num_ranks * 2, barrier_signal_ptrs_gpu, rank, num_ranks, comm_stream);
 
@@ -848,7 +913,8 @@ Buffer::intranode_combine(const torch::Tensor &x, const std::optional<torch::Ten
                            num_channels * num_ranks * config.num_max_nvl_chunked_recv_tokens *
                                num_topk * sizeof(float) // Top-k weight buffer
                        <= num_nvl_bytes);
-    intranode::combine(
+    auto combine_launcher = normal_mnnvl ? intranode::combine_super_node : intranode::combine;
+    combine_launcher(
         at::cuda::ScalarTypeToCudaDataType(x.scalar_type()), recv_x.data_ptr(),
         recv_topk_weights_ptr, x.data_ptr(), topk_weights_ptr, bias_ptrs[0], bias_ptrs[1],
         src_idx.data_ptr<int>(), rank_prefix_matrix.data_ptr<int>(),
@@ -1921,7 +1987,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
              py::arg("num_sms") = 20,
              py::arg("num_max_nvl_chunked_send_tokens") = 6, py::arg("num_max_nvl_chunked_recv_tokens") = 256,
              py::arg("num_max_rdma_chunked_send_tokens") = 6, py::arg("num_max_rdma_chunked_recv_tokens") = 256)
-        .def("get_nvl_buffer_size_hint", &deep_ep::Config::get_nvl_buffer_size_hint)
+        .def("get_nvl_buffer_size_hint", &deep_ep::Config::get_nvl_buffer_size_hint,
+             py::arg("hidden_bytes"), py::arg("num_ranks"),
+             py::arg("normal_mnnvl") = false)
         .def("get_rdma_buffer_size_hint", &deep_ep::Config::get_rdma_buffer_size_hint);
     m.def("get_low_latency_rdma_size_hint", &deep_ep::get_low_latency_rdma_size_hint);
 
@@ -1930,7 +1998,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("current_stream_wait", &deep_ep::EventHandle::current_stream_wait);
 
     pybind11::class_<deep_ep::Buffer>(m, "Buffer")
-        .def(pybind11::init<int, int, int64_t, int64_t, bool, bool, bool, bool, bool, bool, int>())
+        .def(pybind11::init<int, int, int64_t, int64_t, bool, bool, bool, bool, bool, bool, int, bool>())
         .def("is_available", &deep_ep::Buffer::is_available)
         .def("get_num_rdma_ranks", &deep_ep::Buffer::get_num_rdma_ranks)
         .def("get_rdma_rank", &deep_ep::Buffer::get_rdma_rank)

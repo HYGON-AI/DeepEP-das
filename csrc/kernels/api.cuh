@@ -72,9 +72,26 @@ void dispatch(void *recv_x, float *recv_x_scales, int *recv_src_idx, int64_t *re
               int num_ranks, hipStream_t stream, int num_sms, int num_max_send_tokens,
               int num_recv_buffer_tokens);
 
+void dispatch_super_node(void *recv_x, float *recv_x_scales, int *recv_src_idx,
+                         int64_t *recv_topk_idx, float *recv_topk_weights,
+                         int *recv_channel_offset, int *send_head, const void *x,
+                         const float *x_scales, const int64_t *topk_idx,
+                         const float *topk_weights, const bool *is_token_in_rank,
+                         const int *channel_prefix_matrix, int num_tokens,
+                         int num_worst_tokens, int hidden_int4, int num_topk,
+                         int num_experts, int num_scales, int scale_token_stride,
+                         int scale_hidden_stride, void **buffer_ptrs, int rank,
+                         int num_ranks, hipStream_t stream, int num_sms,
+                         int num_max_send_tokens, int num_recv_buffer_tokens);
+
 void cached_notify_combine(void **buffer_ptrs, int *send_head, int num_channels,
                            int num_recv_tokens, int num_memset_int, int **barrier_signal_ptrs,
                            int rank, int num_ranks, hipStream_t stream);
+
+void cached_notify_combine_super_node(void **buffer_ptrs, int *send_head, int num_channels,
+                                      int num_recv_tokens, int num_memset_int,
+                                      int **barrier_signal_ptrs, int rank, int num_ranks,
+                                      hipStream_t stream);
 
 void combine(hipDataType type, void *recv_x, float *recv_topk_weights, const void *x,
              const float *topk_weights, const void *bias_0, const void *bias_1, const int *src_idx,
@@ -82,6 +99,15 @@ void combine(hipDataType type, void *recv_x, float *recv_topk_weights, const voi
              int num_tokens, int num_recv_tokens, int hidden, int num_topk, void **buffer_ptrs,
              int rank, int num_ranks, hipStream_t stream, int num_sms, int num_max_send_tokens,
              int num_recv_buffer_tokens);
+
+void combine_super_node(hipDataType type, void *recv_x, float *recv_topk_weights,
+                        const void *x, const float *topk_weights, const void *bias_0,
+                        const void *bias_1, const int *src_idx,
+                        const int *rank_prefix_matrix, const int *channel_prefix_matrix,
+                        int *send_head, int num_tokens, int num_recv_tokens, int hidden,
+                        int num_topk, void **buffer_ptrs, int rank, int num_ranks,
+                        hipStream_t stream, int num_sms, int num_max_send_tokens,
+                        int num_recv_buffer_tokens);
 
 } // namespace intranode
 

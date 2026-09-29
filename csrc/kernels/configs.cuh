@@ -8,6 +8,7 @@
 #include <hip/hip_runtime.h>
 
 #define NUM_MAX_NVL_PEERS 8
+#define NUM_MAX_MNNVL_PEERS 32
 #define NUM_MAX_RDMA_PEERS 20
 #define NUM_MAX_NODES 8
 #define NUM_MAX_FIFO_SLOTS 32768

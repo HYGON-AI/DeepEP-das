@@ -5,6 +5,9 @@
 #include <ATen/dtk_macros.h>
 #pragma once
 
+#include <cstdlib>
+#include <cstring>
+
 #include "kernels/api.cuh"
 #include "kernels/configs.cuh"
 #include "kernels/exception.cuh"
@@ -41,16 +44,45 @@ struct Config {
                            num_max_rdma_chunked_recv_tokens / 2);
     }
 
-    size_t get_nvl_buffer_size_hint(size_t hidden_bytes, int num_ranks) const {
+    size_t get_nvl_buffer_size_hint(size_t hidden_bytes, int num_ranks,
+                                    bool normal_mnnvl = false) const {
+        const char *normal_mnnvl_env = std::getenv("DEEP_EP_NORMAL_MNVL");
+        normal_mnnvl = normal_mnnvl or
+                       (normal_mnnvl_env != nullptr and
+                        (std::strcmp(normal_mnnvl_env, "1") == 0 or
+                         std::strcmp(normal_mnnvl_env, "true") == 0 or
+                         std::strcmp(normal_mnnvl_env, "True") == 0 or
+                         std::strcmp(normal_mnnvl_env, "TRUE") == 0));
         // Below are some assumptions
         // TODO: add assertions
         constexpr int kNumMaxTopK   = 128;
         constexpr int kNumMaxScales = 128;
-        EP_HOST_ASSERT(num_ranks < NUM_MAX_NVL_PEERS or num_ranks % NUM_MAX_NVL_PEERS == 0);
-        EP_HOST_ASSERT(num_ranks <= NUM_MAX_NVL_PEERS or num_sms % (2 * NUM_INTERNODE_DISPATCH_BLOCKS_PER_CHANNEL) == 0);
-        const auto num_rdma_ranks = std::max(num_ranks / NUM_MAX_NVL_PEERS, 1);
-        const auto num_nvl_ranks  = std::min(num_ranks, NUM_MAX_NVL_PEERS);
-        const int  num_channels   = num_ranks <= NUM_MAX_NVL_PEERS ? num_sms / 2 : num_sms / NUM_INTERNODE_DISPATCH_BLOCKS_PER_CHANNEL;
+        if (normal_mnnvl) {
+            EP_HOST_ASSERT(num_ranks == 2 or num_ranks == 4 or num_ranks == 8 or
+                           num_ranks == 16 or num_ranks == 32);
+            EP_HOST_ASSERT(num_sms % 2 == 0);
+            const int num_channels = num_sms / 2;
+            size_t num_bytes = num_ranks * num_ranks * sizeof(int);
+            num_bytes += 4 * num_channels * num_ranks * sizeof(int);
+            num_bytes += num_channels * num_ranks * num_max_nvl_chunked_recv_tokens * hidden_bytes;
+            num_bytes += num_channels * num_ranks * num_max_nvl_chunked_recv_tokens * sizeof(int);
+            num_bytes += num_channels * num_ranks * num_max_nvl_chunked_recv_tokens *
+                         kNumMaxTopK * sizeof(int64_t);
+            num_bytes += num_channels * num_ranks * num_max_nvl_chunked_recv_tokens *
+                         kNumMaxTopK * sizeof(float);
+            num_bytes += num_channels * num_ranks * num_max_nvl_chunked_recv_tokens *
+                         kNumMaxScales * sizeof(float);
+            return ALIGN<size_t>(num_bytes, NUM_BUFFER_ALIGNMENT_BYTES);
+        }
+        const int nvl_peer_limit = normal_mnnvl ? NUM_MAX_MNNVL_PEERS : NUM_MAX_NVL_PEERS;
+        EP_HOST_ASSERT(num_ranks < nvl_peer_limit or num_ranks % nvl_peer_limit == 0);
+        EP_HOST_ASSERT(normal_mnnvl or num_ranks <= NUM_MAX_NVL_PEERS or
+                       num_sms % (2 * NUM_INTERNODE_DISPATCH_BLOCKS_PER_CHANNEL) == 0);
+        const auto num_rdma_ranks = std::max(num_ranks / nvl_peer_limit, 1);
+        const auto num_nvl_ranks  = std::min(num_ranks, nvl_peer_limit);
+        const int  num_channels   = normal_mnnvl || num_ranks <= NUM_MAX_NVL_PEERS
+                                        ? num_sms / 2
+                                        : num_sms / NUM_INTERNODE_DISPATCH_BLOCKS_PER_CHANNEL;
 
         size_t num_single_nvl_bag_bytes =
             hidden_bytes +

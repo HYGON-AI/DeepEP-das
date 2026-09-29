@@ -13,6 +13,32 @@
 #include "kernels/exception.cuh"
 #include "config.hpp"
 #include "event.hpp"
+#include "p2p_internode.hpp"
+
+namespace shared_memory {
+
+union MemHandle {
+    hipIpcMemHandle_t    hip_ipc_mem_handle;
+    hsa_ext_rpc_memory_t hsa_mem_fabric_handle;
+};
+
+constexpr size_t HANDLE_SIZE = sizeof(MemHandle);
+
+class SharedMemoryAllocator {
+public:
+    explicit SharedMemoryAllocator(bool use_fabric = false) : use_fabric(use_fabric) {}
+
+    void malloc(void **ptr, size_t size) const;
+    void free(void *ptr) const;
+    void get_mem_handle(MemHandle *mem_handle, void *ptr, size_t size) const;
+    void open_mem_handle(void **ptr, const MemHandle *mem_handle) const;
+    void close_mem_handle(void *ptr) const;
+
+private:
+    bool use_fabric;
+};
+
+} // namespace shared_memory
 
 namespace deep_ep {
 
@@ -40,7 +66,6 @@ struct LayeredDevelopRuntimeConfig {
 };
 
 struct Buffer {
-    EP_STATIC_ASSERT(NUM_MAX_NVL_PEERS == 8, "The number of maximum NVLink peers must be 8");
 
     // Public low-latency backend switches are process-startup contracts. Cache
     // one native snapshot per Buffer so Dispatch and Combine cannot observe
@@ -56,7 +81,7 @@ private:
 
     // NVLink Buffer
     int64_t num_nvl_bytes;
-    void   *buffer_ptrs[NUM_MAX_NVL_PEERS] = {nullptr};
+    void   *buffer_ptrs[NUM_MAX_MNNVL_PEERS] = {nullptr};
     void  **buffer_ptrs_gpu                = nullptr;
 
     void* nvl_buffer_ptrs[2 * NUM_MAX_NVL_PEERS] = {nullptr};
@@ -69,6 +94,7 @@ private:
 
     // Shrink mode buffer
     bool enable_shrink = false;
+    bool normal_mnnvl = false;
     bool enable_ll_layered_opt = false;
     bool enable_combine_overlap = false;
     int* mask_buffer_ptr = nullptr;
@@ -80,7 +106,7 @@ private:
     int               num_device_sms;
     int               rank, rdma_rank, nvl_rank;
     int               num_ranks, num_rdma_ranks, num_nvl_ranks;
-    hipIpcMemHandle_t ipc_handles[NUM_MAX_NVL_PEERS];
+    shared_memory::MemHandle ipc_handles[NUM_MAX_MNNVL_PEERS];
 
     // Stream for communication
     TorchStream comm_stream;
@@ -94,7 +120,7 @@ private:
     bool destroyed = false;
 
     // Barrier signals
-    int  *barrier_signal_ptrs[NUM_MAX_NVL_PEERS] = {nullptr};
+    int  *barrier_signal_ptrs[NUM_MAX_MNNVL_PEERS] = {nullptr};
     int **barrier_signal_ptrs_gpu                = nullptr;
 
     // Workspace
@@ -113,12 +139,14 @@ private:
     int          *moe_recv_rdma_counter_mapped = nullptr;
 
     volatile uint32_t* curr_xdp_reg = nullptr;
+    shared_memory::SharedMemoryAllocator shared_memory_allocator;
 
 public:
     Buffer(int rank, int num_ranks, int64_t num_nvl_bytes, int64_t num_rdma_bytes,
            bool low_latency_mode, bool explicitly_destroy, bool enable_shrink, 
            bool enable_combine_overlap, bool enable_ll_layered_opt = false,
-           bool reserved_layered_backend = false, int ll_layered_opt_token_nums_threshold = 32);
+           bool reserved_layered_backend = false, int ll_layered_opt_token_nums_threshold = 32,
+           bool normal_mnnvl = false);
 
     ~Buffer() noexcept(false);
 

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 import argparse
+import os
 import time
 import torch
 import torch.distributed as dist
@@ -253,7 +254,12 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     hidden_bytes = get_hidden_bytes(args)
     num_nvl_bytes = 0
     for config in (deep_ep.Buffer.get_dispatch_config(group.size()), deep_ep.Buffer.get_combine_config(group.size())):
-        num_nvl_bytes = max(config.get_nvl_buffer_size_hint(hidden_bytes, group.size()), num_nvl_bytes)
+        num_nvl_bytes = max(
+            config.get_nvl_buffer_size_hint(
+                hidden_bytes, group.size(), os.environ.get("DEEP_EP_NORMAL_MNVL") == "1"
+            ),
+            num_nvl_bytes,
+        )
 
     buffer = deep_ep.Buffer(group, num_nvl_bytes, num_rdma_bytes, low_latency_mode=test_ll_compatibility,
                             num_qps_per_rank=(ll_num_experts // num_ranks if test_ll_compatibility else 1), explicitly_destroy=True)

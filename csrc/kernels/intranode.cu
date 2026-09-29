@@ -173,7 +173,7 @@ void cached_notify_dispatch(const int *rank_prefix_matrix, int num_memset_int, v
 #undef CACHED_NOTIFY_DISPATCH_LAUNCH_CASE
 }
 
-template <int kNumRanks, int kNumThreads>
+template <int kNumRanks, int kNumThreads, bool kSuperNode>
 __global__ void __launch_bounds__(kNumThreads, 1)
     dispatch(int4 *recv_x, float *recv_x_scales, int *recv_src_idx, int64_t *recv_topk_idx,
              float *recv_topk_weights, int *recv_channel_offset, int *send_head, const int4 *x,
@@ -183,7 +183,9 @@ __global__ void __launch_bounds__(kNumThreads, 1)
              int scale_token_stride, int scale_hidden_stride, void **buffer_ptrs, int rank,
              int num_max_send_tokens, int num_recv_buffer_tokens) {
     const auto num_sms = static_cast<int>(gridDim.x), sm_id = static_cast<int>(blockIdx.x);
-    const auto thread_id = static_cast<int>(threadIdx.x), lane_id = get_lane_id();
+    constexpr int kGroupSize = kSuperNode ? kEmulatedWarpSize : kWarpSize;
+    const auto thread_id = static_cast<int>(threadIdx.x);
+    const auto lane_id = kSuperNode ? get_emulated_lane_id() : get_lane_id();
     const bool is_sender = sm_id % 2 == 0;
     EP_DEVICE_ASSERT(num_sms % 2 == 0);
 
@@ -196,7 +198,7 @@ __global__ void __launch_bounds__(kNumThreads, 1)
 
     int num_experts_per_rank = num_experts / kNumRanks;
     EP_DEVICE_ASSERT(num_experts_per_rank > 0 or num_topk == 0);
-    EP_DEVICE_ASSERT(num_topk <= kWarpSize);
+    EP_DEVICE_ASSERT(num_topk <= kGroupSize);
     EP_DEVICE_ASSERT((topk_idx == nullptr) == (topk_weights == nullptr));
     EP_DEVICE_ASSERT((recv_topk_idx == nullptr) == (recv_topk_weights == nullptr));
 
@@ -245,11 +247,11 @@ __global__ void __launch_bounds__(kNumThreads, 1)
 
     if (is_sender) {
         // Workers for sending
-        constexpr int num_send_warps          = kNumThreads / kWarpSize;
+        constexpr int num_send_warps          = kNumThreads / kGroupSize;
         constexpr int num_send_warps_per_rank = num_send_warps / kNumRanks;
         const auto    send_thread_id          = thread_id;
-        const auto    send_warp_id_in_rank    = send_thread_id % num_threads_per_rank / kWarpSize;
-        EP_DEVICE_ASSERT(kNumRanks <= kWarpSize);
+        const auto    send_warp_id_in_rank = send_thread_id % num_threads_per_rank / kGroupSize;
+        EP_DEVICE_ASSERT(kNumRanks <= kGroupSize);
         EP_DEVICE_ASSERT(num_send_warps % kNumRanks == 0);
 
         // Send offset by `-value - 1`, e.g. 0 -> -1, 1 -> -2
@@ -317,8 +319,14 @@ __global__ void __launch_bounds__(kNumThreads, 1)
                     auto shifted_channel_x_buffers =
                         channel_x_buffers.buffer() + dst_slot_idx * hidden_int4;
                     auto shifted_x = x + token_idx * hidden_int4;
-                    UNROLLED_WARP_COPY(2, lane_id, hidden_int4, shifted_channel_x_buffers,
-                                       shifted_x, __ldg, st_na_global);
+                    if constexpr (kSuperNode) {
+                        UNROLLED_WARP_COPY_EMULATED(2, lane_id, hidden_int4,
+                                                   shifted_channel_x_buffers, shifted_x, __ldg,
+                                                   st_na_global);
+                    } else {
+                        UNROLLED_WARP_COPY(2, lane_id, hidden_int4, shifted_channel_x_buffers,
+                                           shifted_x, __ldg, st_na_global);
+                    }
 
                     // Copy source index
                     if (lane_id == 0)
@@ -344,7 +352,7 @@ __global__ void __launch_bounds__(kNumThreads, 1)
 
 // Copy `x_scales`
 #pragma unroll
-                    for (int i = lane_id; i < num_scales; i += kWarpSize) {
+                    for (int i = lane_id; i < num_scales; i += kGroupSize) {
                         auto offset = token_idx * scale_token_stride + i * scale_hidden_stride;
                         channel_x_scales_buffers[dst_slot_idx * num_scales + i] =
                             __ldg(x_scales + offset);
@@ -357,7 +365,7 @@ __global__ void __launch_bounds__(kNumThreads, 1)
 
             // Move tail index
             // NOTES: here all warps should share the same new tail
-            if (num_threads_per_rank > kWarpSize) {
+            if (num_threads_per_rank > kGroupSize) {
                 __syncthreads();
             } else {
                 syncwarp();
@@ -367,12 +375,12 @@ __global__ void __launch_bounds__(kNumThreads, 1)
         }
     } else {
         // Workers for receiving and copying into buffer
-        constexpr int num_recv_warps          = kNumThreads / kWarpSize;
+        constexpr int num_recv_warps          = kNumThreads / kGroupSize;
         constexpr int num_recv_warps_per_rank = num_recv_warps / kNumRanks;
         const auto    recv_thread_id          = thread_id;
         const auto    recv_thread_id_in_rank  = recv_thread_id % num_threads_per_rank;
-        const auto    recv_warp_id_in_rank    = recv_thread_id_in_rank / kWarpSize;
-        EP_DEVICE_ASSERT(kNumRanks <= kWarpSize);
+        const auto    recv_warp_id_in_rank    = recv_thread_id_in_rank / kGroupSize;
+        EP_DEVICE_ASSERT(kNumRanks <= kGroupSize);
         EP_DEVICE_ASSERT(recv_thread_id >= 0 and num_recv_warps % kNumRanks == 0);
 
         // Calculate offset first
@@ -396,9 +404,9 @@ __global__ void __launch_bounds__(kNumThreads, 1)
                     total_offset;
             num_tokens_to_recv -= total_offset;
         }
-        total_offset = shfl_sync(total_offset, 0);
+        total_offset = shfl_sync(total_offset, 0, kGroupSize);
         total_offset += rank_offset;
-        num_tokens_to_recv = shfl_sync(num_tokens_to_recv, 0);
+        num_tokens_to_recv = shfl_sync(num_tokens_to_recv, 0, kGroupSize);
 
         // Shared tail indices for different warps
         __shared__ volatile int shared_channel_tail_idx[kNumRanks];
@@ -427,7 +435,7 @@ __global__ void __launch_bounds__(kNumThreads, 1)
             }
 
             // Synchronize queue tail
-            if (num_threads_per_rank > kWarpSize) {
+            if (num_threads_per_rank > kGroupSize) {
                 __syncthreads();
             } else {
                 syncwarp();
@@ -444,22 +452,27 @@ __global__ void __launch_bounds__(kNumThreads, 1)
                     channel_x_buffers.buffer() + token_idx_in_buffer * hidden_int4;
                 auto shifted_recv_x_int4 =
                     recv_x + static_cast<int64_t>(total_offset + chunk_idx) * hidden_int4;
-                UNROLLED_WARP_COPY(2, lane_id, hidden_int4, shifted_recv_x_int4,
-                                   shifted_buffer_x_int4, ld_nc_global, st_na_global);
+                if constexpr (kSuperNode) {
+                    UNROLLED_WARP_COPY_EMULATED(2, lane_id, hidden_int4, shifted_recv_x_int4,
+                                               shifted_buffer_x_int4, ld_nc_global, st_na_global);
+                } else {
+                    UNROLLED_WARP_COPY(2, lane_id, hidden_int4, shifted_recv_x_int4,
+                                       shifted_buffer_x_int4, ld_nc_global, st_na_global);
+                }
             }
 
 // Copy `src_idx`
 #pragma unroll 4
             for (int chunk_idx = cached_channel_head_idx + recv_thread_id_in_rank;
                  chunk_idx < cached_channel_tail_idx;
-                 chunk_idx += kWarpSize * num_recv_warps_per_rank)
+                 chunk_idx += kGroupSize * num_recv_warps_per_rank)
                 recv_src_idx[total_offset + chunk_idx - cached_channel_head_idx] = ld_nc_global(
                     channel_src_idx_buffers.buffer() + chunk_idx % num_recv_buffer_tokens);
 
 // Copy `topk_idx` and `topk_weights`
 #pragma unroll 4
             for (int idx = recv_thread_id_in_rank; idx < num_recv_tokens * num_topk;
-                 idx += kWarpSize * num_recv_warps_per_rank) {
+                 idx += kGroupSize * num_recv_warps_per_rank) {
                 int chunk_idx = idx / num_topk, token_topk_idx = idx % num_topk;
                 int token_idx_in_buffer =
                     (cached_channel_head_idx + chunk_idx) % num_recv_buffer_tokens;
@@ -475,7 +488,7 @@ __global__ void __launch_bounds__(kNumThreads, 1)
 // Copy `x_scales`
 #pragma unroll 4
             for (int i = recv_thread_id_in_rank; i < num_recv_tokens * num_scales;
-                 i += kWarpSize * num_recv_warps_per_rank) {
+                 i += kGroupSize * num_recv_warps_per_rank) {
                 int chunk_idx = i / num_scales, scales_idx = i % num_scales;
                 int token_idx_in_buffer =
                     (cached_channel_head_idx + chunk_idx) % num_recv_buffer_tokens;
@@ -488,7 +501,7 @@ __global__ void __launch_bounds__(kNumThreads, 1)
             // Move queue
             cached_channel_head_idx += num_recv_tokens;
             total_offset += num_recv_tokens;
-            if (num_threads_per_rank > kWarpSize) {
+            if (num_threads_per_rank > kGroupSize) {
                 __syncthreads();
             } else {
                 syncwarp();
@@ -531,7 +544,8 @@ void dispatch(void *recv_x, float *recv_x_scales, int *recv_src_idx, int64_t *re
 #define DISPATCH_LAUNCH_CASE(ranks)                                                                \
     {                                                                                              \
         LAUNCH_KERNEL_NON_COOPERATIVE(                                                             \
-            &cfg, dispatch<ranks, kNumThreads>, reinterpret_cast<int4 *>(recv_x), recv_x_scales,   \
+            &cfg, dispatch<ranks, kNumThreads, false>, reinterpret_cast<int4 *>(recv_x),          \
+            recv_x_scales,                                                                         \
             recv_src_idx, recv_topk_idx, recv_topk_weights, recv_channel_offset, send_head,        \
             reinterpret_cast<const int4 *>(x), x_scales, topk_idx, topk_weights, is_token_in_rank, \
             channel_prefix_matrix, num_tokens, num_worst_tokens, hidden_int4, num_topk,            \
@@ -543,14 +557,52 @@ void dispatch(void *recv_x, float *recv_x_scales, int *recv_src_idx, int64_t *re
     // Even-numbered blocks for sending, odd-numbered blocks for receiving.
     EP_HOST_ASSERT(num_sms % 2 == 0);
     SETUP_LAUNCH_CONFIG(num_sms, kNumThreads, stream);
-    SWITCH_RANKS(DISPATCH_LAUNCH_CASE);
+    SWITCH_LEGACY_NVL_RANKS(DISPATCH_LAUNCH_CASE);
 #undef DISPATCH_LAUNCH_CASE
 }
-template <int kNumRanks>
-__global__ void __launch_bounds__(kWarpSize * NUM_MAX_NVL_PEERS, 1)
-cached_notify_combine(void **buffer_ptrs, int *send_head, int num_channels,
-                                      int num_recv_tokens, int num_memset_int,
-                                      int **barrier_signal_ptrs, int rank) {
+
+void dispatch_super_node(void *recv_x, float *recv_x_scales, int *recv_src_idx,
+                         int64_t *recv_topk_idx, float *recv_topk_weights,
+                         int *recv_channel_offset, int *send_head, const void *x,
+                         const float *x_scales, const int64_t *topk_idx,
+                         const float *topk_weights, const bool *is_token_in_rank,
+                         const int *channel_prefix_matrix, int num_tokens,
+                         int num_worst_tokens, int hidden_int4, int num_topk,
+                         int num_experts, int num_scales, int scale_token_stride,
+                         int scale_hidden_stride, void **buffer_ptrs, int rank,
+                         int num_ranks, hipStream_t stream, int num_sms,
+                         int num_max_send_tokens, int num_recv_buffer_tokens) {
+    constexpr int kNumThreads = 1024;
+
+    EP_HOST_ASSERT(static_cast<int64_t>(num_scales) * scale_hidden_stride <
+                       std::numeric_limits<int>::max());
+    EP_HOST_ASSERT(num_ranks <= kEmulatedWarpSize);
+
+#define DISPATCH_SUPER_NODE_LAUNCH_CASE(ranks)                                                     \
+    {                                                                                              \
+        LAUNCH_KERNEL_NON_COOPERATIVE(                                                             \
+            &cfg, dispatch<ranks, kNumThreads, true>, reinterpret_cast<int4 *>(recv_x),            \
+            recv_x_scales, recv_src_idx, recv_topk_idx, recv_topk_weights, recv_channel_offset,    \
+            send_head, reinterpret_cast<const int4 *>(x), x_scales, topk_idx, topk_weights,       \
+            is_token_in_rank, channel_prefix_matrix, num_tokens, num_worst_tokens, hidden_int4,   \
+            num_topk, num_experts, num_scales, scale_token_stride, scale_hidden_stride,           \
+            buffer_ptrs, rank, num_max_send_tokens, num_recv_buffer_tokens);                       \
+    }                                                                                              \
+    break
+
+    EP_HOST_ASSERT(num_sms % 2 == 0);
+    SETUP_LAUNCH_CONFIG(num_sms, kNumThreads, stream);
+    SWITCH_RANKS(DISPATCH_SUPER_NODE_LAUNCH_CASE);
+#undef DISPATCH_SUPER_NODE_LAUNCH_CASE
+}
+template <int kNumRanks, bool kSuperNode>
+__global__ void __launch_bounds__(kSuperNode ? kEmulatedWarpSize * NUM_MAX_MNNVL_PEERS
+                                             : kWarpSize * NUM_MAX_NVL_PEERS,
+                                  1)
+    cached_notify_combine_kernel(void **buffer_ptrs, int *send_head, int num_channels,
+                                 int num_recv_tokens, int num_memset_int,
+                                 int **barrier_signal_ptrs, int rank) {
+    constexpr int kGroupSize = kSuperNode ? kEmulatedWarpSize : kWarpSize;
     const auto sm_id = static_cast<int>(blockIdx.x);
     if (sm_id == 0) {
         // Barrier before cleaning
@@ -568,8 +620,8 @@ cached_notify_combine(void **buffer_ptrs, int *send_head, int num_channels,
     } else {
         const auto channel_id = sm_id - 1;
         const auto thread_id  = static_cast<int>(threadIdx.x);
-        const auto rank_id    = thread_id / kWarpSize;
-        const auto lane_id    = thread_id % kWarpSize;
+        const auto rank_id    = thread_id / kGroupSize;
+        const auto lane_id    = thread_id % kGroupSize;
         if (rank_id >= kNumRanks)
             return;
 
@@ -581,13 +633,13 @@ cached_notify_combine(void **buffer_ptrs, int *send_head, int num_channels,
         int last_head = 1 << 25;
 #pragma unroll
         for (int token_idx_tail = token_end_idx - 1; token_idx_tail >= token_start_idx;
-             token_idx_tail -= kWarpSize) {
+             token_idx_tail -= kGroupSize) {
             int  token_idx = token_idx_tail - lane_id, expected_head = 0;
             auto current_head = (token_idx >= token_start_idx)
                                     ? __ldg(send_head + token_idx * kNumRanks + rank_id)
                                     : -1;
-            for (int i = 0; i < min(kWarpSize, token_idx_tail - token_start_idx + 1); ++i) {
-                const int head = shfl_sync(current_head, i);
+            for (int i = 0; i < min(kGroupSize, token_idx_tail - token_start_idx + 1); ++i) {
+                const int head = shfl_sync(current_head, i, kGroupSize);
                 if (head < 0) {
                     if (lane_id == i)
                         expected_head = -last_head - 1;
@@ -605,7 +657,8 @@ void cached_notify_combine(void **buffer_ptrs, int *send_head, int num_channels,
                            int num_recv_tokens, int num_memset_int, int **barrier_signal_ptrs,
                            int rank, int num_ranks, hipStream_t stream) {
 #define CACHED_NOTIFY_COMBINE(ranks)                                                               \
-    LAUNCH_KERNEL_NON_COOPERATIVE(&cfg, cached_notify_combine<ranks>, buffer_ptrs, send_head,      \
+    LAUNCH_KERNEL_NON_COOPERATIVE(&cfg, cached_notify_combine_kernel<ranks, false>, buffer_ptrs,   \
+                                  send_head,                                                       \
                                   num_channels, num_recv_tokens, num_memset_int,                   \
                                   barrier_signal_ptrs, rank);                                      \
     break
@@ -615,11 +668,30 @@ void cached_notify_combine(void **buffer_ptrs, int *send_head, int num_channels,
     EP_HOST_ASSERT(num_threads <= 1024);
     EP_HOST_ASSERT(1 + num_channels <= num_channels * 2);
     SETUP_LAUNCH_CONFIG(1 + num_channels, num_threads, stream);
-    SWITCH_RANKS(CACHED_NOTIFY_COMBINE);
+    SWITCH_LEGACY_NVL_RANKS(CACHED_NOTIFY_COMBINE);
 #undef CACHED_NOTIFY_COMBINE
 }
 
-template <typename dtype_t, int kNumRanks, int kNumThreads>
+void cached_notify_combine_super_node(void **buffer_ptrs, int *send_head, int num_channels,
+                                      int num_recv_tokens, int num_memset_int,
+                                      int **barrier_signal_ptrs, int rank, int num_ranks,
+                                      hipStream_t stream) {
+#define CACHED_NOTIFY_COMBINE_SUPER_NODE(ranks)                                                    \
+    LAUNCH_KERNEL_NON_COOPERATIVE(&cfg, cached_notify_combine_kernel<ranks, true>, buffer_ptrs,    \
+                                  send_head, num_channels, num_recv_tokens, num_memset_int,        \
+                                  barrier_signal_ptrs, rank);                                      \
+    break
+
+    const int num_threads = ::max(128, kEmulatedWarpSize * num_ranks);
+    EP_HOST_ASSERT(num_ranks <= kEmulatedWarpSize);
+    EP_HOST_ASSERT(num_threads <= 1024);
+    EP_HOST_ASSERT(1 + num_channels <= num_channels * 2);
+    SETUP_LAUNCH_CONFIG(1 + num_channels, num_threads, stream);
+    SWITCH_RANKS(CACHED_NOTIFY_COMBINE_SUPER_NODE);
+#undef CACHED_NOTIFY_COMBINE_SUPER_NODE
+}
+
+template <typename dtype_t, int kNumRanks, int kNumThreads, bool kSuperNode>
 __global__ void __launch_bounds__(kNumThreads, 1)
     combine(dtype_t *recv_x, float *recv_topk_weights, const dtype_t *x, const float *topk_weights,
             const dtype_t *bias_0, const dtype_t *bias_1, const int *src_idx,
@@ -628,11 +700,13 @@ __global__ void __launch_bounds__(kNumThreads, 1)
             int rank, int num_max_send_tokens, int num_recv_buffer_tokens) {
     const auto num_sms   = static_cast<int>(gridDim.x);
     const auto thread_id = static_cast<int>(threadIdx.x);
-    const auto sm_id = static_cast<int>(blockIdx.x), lane_id = get_lane_id();
+    constexpr int kSendWarpSize = kSuperNode ? kEmulatedWarpSize : kWarpSize;
+    const auto sm_id = static_cast<int>(blockIdx.x);
+    auto lane_id = kSuperNode ? get_emulated_lane_id() : get_lane_id();
     const auto num_channels        = num_sms / 2;
     const bool is_sender           = sm_id % 2 == 0;
     const int  responsible_channel = sm_id / 2;
-    EP_DEVICE_ASSERT(num_topk <= kWarpSize);
+    EP_DEVICE_ASSERT(num_topk <= kSendWarpSize);
 
     constexpr int kDtypePerInt4 = sizeof(int4) / sizeof(dtype_t);
     int           hidden_int4   = hidden * sizeof(dtype_t) / sizeof(int4);
@@ -644,14 +718,14 @@ __global__ void __launch_bounds__(kNumThreads, 1)
     if (is_sender) {
         // Workers for sending
         // Several warps are responsible for a single rank
-        constexpr int num_send_warps_per_rank = (kNumThreads / kWarpSize) / kNumRanks;
+        constexpr int num_send_warps_per_rank = (kNumThreads / kSendWarpSize) / kNumRanks;
         constexpr int num_send_warps          = num_send_warps_per_rank * kNumRanks;
-        const auto    num_threads_per_rank    = num_send_warps_per_rank * kWarpSize;
+        const auto    num_threads_per_rank    = num_send_warps_per_rank * kSendWarpSize;
         const auto    send_thread_id          = thread_id;
-        const auto    send_warp_id            = send_thread_id / kWarpSize;
+        const auto    send_warp_id            = send_thread_id / kSendWarpSize;
         const auto    send_rank_id            = (responsible_channel + send_warp_id) % kNumRanks;
         const auto    send_warp_id_in_rank    = send_warp_id / kNumRanks;
-        EP_STATIC_ASSERT(num_send_warps * kWarpSize == kNumThreads, "Invalid warp count");
+        EP_STATIC_ASSERT(num_send_warps * kSendWarpSize == kNumThreads, "Invalid warp count");
 
         // Calculate pointers by the specific layout
         auto ptr = reinterpret_cast<void *>(static_cast<int8_t *>(buffer_ptrs[send_rank_id]));
@@ -726,8 +800,13 @@ __global__ void __launch_bounds__(kNumThreads, 1)
                 // Copy data
                 auto shifted_x_buffers = channel_x_buffers.buffer() + dst_slot_idx * hidden_int4;
                 auto shifted_x         = x_int4 + (token_idx + i) * hidden_int4;
-                UNROLLED_WARP_COPY(2, lane_id, hidden_int4, shifted_x_buffers, shifted_x,
-                                   ld_nc_global, st_na_global);
+                if constexpr (kSuperNode) {
+                    UNROLLED_WARP_COPY_EMULATED(2, lane_id, hidden_int4, shifted_x_buffers,
+                                               shifted_x, ld_nc_global, st_na_global);
+                } else {
+                    UNROLLED_WARP_COPY(2, lane_id, hidden_int4, shifted_x_buffers, shifted_x,
+                                       ld_nc_global, st_na_global);
+                }
 
                 // Send source index
                 if (lane_id == 0)
@@ -742,7 +821,7 @@ __global__ void __launch_bounds__(kNumThreads, 1)
             current_channel_tail_idx += num_round_tokens;
 
             // Move tail index
-            if (num_threads_per_rank > kWarpSize) {
+            if (num_threads_per_rank > kSendWarpSize) {
                 __syncthreads();
             } else {
                 syncwarp();
@@ -753,6 +832,8 @@ __global__ void __launch_bounds__(kNumThreads, 1)
     } else {
         // Workers for receiving
         // One warp for moving the queue head, others for reduction
+        if constexpr (kSuperNode)
+            lane_id = get_lane_id();
         constexpr int num_recv_warps = kNumThreads / kWarpSize;
         const auto    recv_warp_id   = thread_id / kWarpSize;
         EP_DEVICE_ASSERT(kNumRanks <= kWarpSize and kNumThreads > kWarpSize);
@@ -944,7 +1025,7 @@ void combine(hipDataType type, void *recv_x, float *recv_topk_weights, const voi
 #define COMBINE_LAUNCH_CASE(dtype, ranks)                                                          \
     {                                                                                              \
         LAUNCH_KERNEL_NON_COOPERATIVE(                                                             \
-            &cfg, combine<dtype, ranks, kNumThreads>, reinterpret_cast<dtype *>(recv_x),           \
+            &cfg, combine<dtype, ranks, kNumThreads, false>, reinterpret_cast<dtype *>(recv_x),    \
             recv_topk_weights, reinterpret_cast<const dtype *>(x), topk_weights,                   \
             reinterpret_cast<const dtype *>(bias_0), reinterpret_cast<const dtype *>(bias_1),      \
             src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head, num_tokens,             \
@@ -953,7 +1034,7 @@ void combine(hipDataType type, void *recv_x, float *recv_topk_weights, const voi
     }                                                                                              \
     break
 #define COMBINE_DTYPE_LAUNCH_CASE(dtype)                                                           \
-    SWITCH_RANKS_WITH_DTYPE(dtype, COMBINE_LAUNCH_CASE);                                           \
+    SWITCH_LEGACY_NVL_RANKS_WITH_DTYPE(dtype, COMBINE_LAUNCH_CASE);                                \
     break
 
     // Even-numbered blocks for sending, odd-numbered blocks for receiving
@@ -963,6 +1044,40 @@ void combine(hipDataType type, void *recv_x, float *recv_topk_weights, const voi
     SWITCH_TYPES(COMBINE_DTYPE_LAUNCH_CASE);
 #undef COMBINE_DTYPE_LAUNCH_CASE
 #undef COMBINE_LAUNCH_CASE
+}
+
+void combine_super_node(hipDataType type, void *recv_x, float *recv_topk_weights,
+                        const void *x, const float *topk_weights, const void *bias_0,
+                        const void *bias_1, const int *src_idx,
+                        const int *rank_prefix_matrix, const int *channel_prefix_matrix,
+                        int *send_head, int num_tokens, int num_recv_tokens, int hidden,
+                        int num_topk, void **buffer_ptrs, int rank, int num_ranks,
+                        hipStream_t stream, int num_sms, int num_max_send_tokens,
+                        int num_recv_buffer_tokens) {
+    constexpr int kNumThreads = 1024;
+
+#define COMBINE_SUPER_NODE_LAUNCH_CASE(dtype, ranks)                                               \
+    {                                                                                              \
+        LAUNCH_KERNEL_NON_COOPERATIVE(                                                             \
+            &cfg, combine<dtype, ranks, kNumThreads, true>, reinterpret_cast<dtype *>(recv_x),     \
+            recv_topk_weights, reinterpret_cast<const dtype *>(x), topk_weights,                   \
+            reinterpret_cast<const dtype *>(bias_0), reinterpret_cast<const dtype *>(bias_1),      \
+            src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head, num_tokens,             \
+            num_recv_tokens, hidden, num_topk, buffer_ptrs, rank, num_max_send_tokens,             \
+            num_recv_buffer_tokens);                                                               \
+    }                                                                                              \
+    break
+#define COMBINE_SUPER_NODE_DTYPE_LAUNCH_CASE(dtype)                                                \
+    SWITCH_RANKS_WITH_DTYPE(dtype, COMBINE_SUPER_NODE_LAUNCH_CASE);                                \
+    break
+
+    EP_HOST_ASSERT(num_sms % 2 == 0);
+    EP_HOST_ASSERT(num_ranks <= kEmulatedWarpSize);
+    EP_HOST_ASSERT(kNumThreads >= num_ranks * kEmulatedWarpSize);
+    SETUP_LAUNCH_CONFIG(num_sms, kNumThreads, stream);
+    SWITCH_TYPES(COMBINE_SUPER_NODE_DTYPE_LAUNCH_CASE);
+#undef COMBINE_SUPER_NODE_DTYPE_LAUNCH_CASE
+#undef COMBINE_SUPER_NODE_LAUNCH_CASE
 }
 
 } // namespace intranode

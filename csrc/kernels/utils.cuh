@@ -449,6 +449,11 @@ __forceinline__ __device__ int get_lane_id() {
     return lane_id;
 }
 
+__forceinline__ __device__ int get_emulated_lane_id() {
+    int lane_id = threadIdx.x % kEmulatedWarpSize;
+    return lane_id;
+}
+
 template <int kNumRanks, bool kSyncOnly = false>
 __forceinline__ __device__ void barrier_block(int **barrier_signal_ptrs, int rank) {
     auto thread_id = static_cast<int>(threadIdx.x);
