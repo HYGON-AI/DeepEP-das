@@ -60,7 +60,7 @@ done
 
 detect_offload_arch() {
     if [ -n "${DEEPEP_GPU_TARGET:-}" ]; then
-        if [[ ! "$DEEPEP_GPU_TARGET" =~ ^gfx[0-9]+$ ]]; then
+        if [[ ! "$DEEPEP_GPU_TARGET" =~ ^gfx[0-9a-z]+$ ]]; then
             echo "Invalid DEEPEP_GPU_TARGET: $DEEPEP_GPU_TARGET" >&2
             return 1
         fi
@@ -68,20 +68,21 @@ detect_offload_arch() {
         return 0
     fi
 
-    if ! command -v rocm_agent_enumerator >/dev/null 2>&1; then
+    # e.g. export AMDGPU_TARGETS="gfx906;gfx926;gfx928;gfx936;gfx938;gfx92a;gfx946"
+    if [ -z "${AMDGPU_TARGETS:-}" ]; then
         return 1
     fi
 
-    supported_archs=$(rocm_agent_enumerator 2>/dev/null | grep -E '^gfx[0-9]+' | sort -r)
+    supported_archs=$(echo "$AMDGPU_TARGETS" | tr ';' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -E '^gfx[0-9a-z]+$')
     [ -z "$supported_archs" ] && return 1
 
-    top2_gfx=$(echo "$supported_archs" | head -n2 | sed 's/^/--offload-arch=/' | tr '\n' ' ')
-    current_gfx=$(rocminfo 2>/dev/null | grep -Eo 'gfx[0-9]+' | head -n1)
+    last3_gfx=$(echo "$supported_archs" | tail -n3 | sed 's/^/--offload-arch=/' | tr '\n' ' ')
+    current_gfx=$(rocminfo 2>/dev/null | grep -Eo 'gfx[0-9a-z]+' | head -n1)
 
-    if [ -n "$current_gfx" ] && ! echo "$top2_gfx" | grep -q "$current_gfx"; then
-        top2_gfx="$top2_gfx --offload-arch=$current_gfx"
+    if [ -n "$current_gfx" ] && ! echo "$last3_gfx" | grep -qw -- "--offload-arch=$current_gfx"; then
+        last3_gfx="$last3_gfx --offload-arch=$current_gfx"
     fi
-    echo "$top2_gfx"
+    echo "$last3_gfx"
 }
 DETECTED_ARCH=$(detect_offload_arch)
 echo "Current $DETECTED_ARCH"
