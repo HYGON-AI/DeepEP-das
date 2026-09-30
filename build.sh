@@ -76,7 +76,7 @@ detect_offload_arch() {
     supported_archs=$(echo "$AMDGPU_TARGETS" | tr ';' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -E '^gfx[0-9a-z]+$')
     [ -z "$supported_archs" ] && return 1
 
-    last3_gfx=$(echo "$supported_archs" | tail -n3 | sed 's/^/--offload-arch=/' | tr '\n' ' ')
+    last3_gfx=$(echo "$supported_archs" | tail -n2 | sed 's/^/--offload-arch=/' | tr '\n' ' ')
     current_gfx=$(rocminfo 2>/dev/null | grep -Eo 'gfx[0-9a-z]+' | head -n1)
 
     if [ -n "$current_gfx" ] && ! echo "$last3_gfx" | grep -qw -- "--offload-arch=$current_gfx"; then
@@ -204,7 +204,8 @@ OBJECTS=()
 # 检查是否需要强制重新编译（如果 shmem 库有更新）
 FORCE_REBUILD=true
 
-# 编译每个源文件
+# 编译每个源文件（并行：机器有大量核，hipcc 每个文件单进程，串行浪费 ~7x）
+pids=()
 for src in "${SOURCES[@]}"; do
     # 生成对应的 .o 文件名（保留目录结构或扁平化）
     obj="build_/$(basename "${src%.cu}.o")"
@@ -213,10 +214,14 @@ for src in "${SOURCES[@]}"; do
     # 检查是否需要重新编译
     if [[ "$FORCE_REBUILD" == true ]] || [[ ! -f "$obj" ]] || [[ "$src" -nt "$obj" ]]; then
         echo "Compiling $src -> $obj"
-        hipcc ${INCLUDE_PATHS} -c "$src" -o "$obj" ${COMPILE_OPTIONS}
+        hipcc ${INCLUDE_PATHS} -c "$src" -o "$obj" ${COMPILE_OPTIONS} &
+        pids+=("$!")
     else
         echo "Skipping $src (up to date)"
     fi
+done
+for pid in "${pids[@]}"; do
+    wait "$pid" || exit 1
 done
 
 # 链接阶段
