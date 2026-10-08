@@ -59,12 +59,22 @@ for arg in "$@"; do
 done
 
 detect_offload_arch() {
+    # 支持多个架构，分隔符可以是 ; , 或空格，例如 export DEEPEP_GPU_TARGET="gfx936;gfx938;gfx92a"
     if [ -n "${DEEPEP_GPU_TARGET:-}" ]; then
-        if [[ ! "$DEEPEP_GPU_TARGET" =~ ^gfx[0-9a-z]+$ ]]; then
-            echo "Invalid DEEPEP_GPU_TARGET: $DEEPEP_GPU_TARGET" >&2
+        local arch user_archs=""
+        for arch in $(echo "$DEEPEP_GPU_TARGET" | tr ';,' '  '); do
+            if [[ ! "$arch" =~ ^gfx[0-9a-z]+$ ]]; then
+                echo "Invalid DEEPEP_GPU_TARGET: '$arch' in '$DEEPEP_GPU_TARGET'" >&2
+                return 1
+            fi
+            # 去重
+            [[ " $user_archs " == *" --offload-arch=$arch "* ]] || user_archs="$user_archs --offload-arch=$arch"
+        done
+        if [ -z "$user_archs" ]; then
+            echo "Invalid DEEPEP_GPU_TARGET: '$DEEPEP_GPU_TARGET'" >&2
             return 1
         fi
-        echo "--offload-arch=$DEEPEP_GPU_TARGET"
+        echo "${user_archs# }"
         return 0
     fi
 
@@ -76,7 +86,7 @@ detect_offload_arch() {
     supported_archs=$(echo "$AMDGPU_TARGETS" | tr ';' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -E '^gfx[0-9a-z]+$')
     [ -z "$supported_archs" ] && return 1
 
-    last3_gfx=$(echo "$supported_archs" | tail -n2 | sed 's/^/--offload-arch=/' | tr '\n' ' ')
+    last3_gfx=$(echo "$supported_archs" | tail -n3 | sed 's/^/--offload-arch=/' | tr '\n' ' ')
     current_gfx=$(rocminfo 2>/dev/null | grep -Eo 'gfx[0-9a-z]+' | head -n1)
 
     if [ -n "$current_gfx" ] && ! echo "$last3_gfx" | grep -qw -- "--offload-arch=$current_gfx"; then
@@ -107,11 +117,14 @@ build_rocshmem()
         return 1
     }
     echo "cd third-party/rocshmem/build"
+    # 复用 detect_offload_arch 的结果: "--offload-arch=gfxA --offload-arch=gfxB" -> "gfxA;gfxB"
+    rocshmem_gpu_targets=$(echo "${DETECTED_ARCH:-}" | grep -Eo 'gfx[0-9a-z]+' | awk '!seen[$0]++' | paste -sd ';')
     rocshmem_target_args=()
-    if [ -n "${DEEPEP_GPU_TARGET:-}" ]; then
+    if [ -n "$rocshmem_gpu_targets" ]; then
+        echo "rocshmem GPU_TARGETS=$rocshmem_gpu_targets"
         rocshmem_target_args=(
-            "-DDEFAULT_GPU_TARGETS=$DEEPEP_GPU_TARGET"
-            "-DGPU_TARGETS=$DEEPEP_GPU_TARGET"
+            "-DDEFAULT_GPU_TARGETS=$rocshmem_gpu_targets"
+            "-DGPU_TARGETS=$rocshmem_gpu_targets"
         )
     fi
     if [ "$BUILD_SHCA" == "ON" ]; then
