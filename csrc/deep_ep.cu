@@ -92,7 +92,7 @@ Buffer::Buffer(int rank, int num_ranks, int64_t num_nvl_bytes, int64_t num_rdma_
       enable_combine_overlap(enable_combine_overlap),
       enable_ll_layered_opt(enable_ll_layered_opt),
       ll_layered_opt_token_nums_threshold(ll_layered_opt_token_nums_threshold),
-      comm_stream(at::hip::getStreamFromPoolMasqueradingAsCUDA(true)) {
+      comm_stream(make_comm_stream()) {
     (void)reserved_layered_backend;
     // Metadata memory
     int64_t barrier_signal_bytes     = NUM_MAX_NVL_PEERS * sizeof(int);

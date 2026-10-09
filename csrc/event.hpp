@@ -19,6 +19,10 @@ inline TorchStream get_current_torch_stream() {
 inline void set_current_torch_stream(const TorchStream &stream) {
     at::cuda::setCurrentCUDAStream(stream);
 }
+
+inline TorchStream make_comm_stream() {
+    return c10::cuda::getStreamFromPool(true);
+}
 #else
 using TorchStream = at::hip::HIPStreamMasqueradingAsCUDA;
 
@@ -28,6 +32,10 @@ inline TorchStream get_current_torch_stream() {
 
 inline void set_current_torch_stream(const TorchStream &stream) {
     at::hip::setCurrentHIPStreamMasqueradingAsCUDA(stream);
+}
+
+inline TorchStream make_comm_stream() {
+    return at::hip::getStreamFromPoolMasqueradingAsCUDA(true);
 }
 #endif
 
