@@ -10,6 +10,8 @@
 
 #include "p2p_internode.hpp"
 
+namespace deep_ep::p2p {
+
 namespace {
 
 struct DeviceAgentInfo {
@@ -88,3 +90,5 @@ hipError_t p2pImportInterNodeBuffer(const hsa_ext_rpc_memory_t *rpc_handle, int 
 hipError_t p2pFreeInterNodeBuffer(void *mapped_ptr) {
     return hsa_ext_rpc_memory_detach(mapped_ptr) == HSA_STATUS_SUCCESS ? hipSuccess : hipErrorUnknown;
 }
+
+} // namespace deep_ep::p2p

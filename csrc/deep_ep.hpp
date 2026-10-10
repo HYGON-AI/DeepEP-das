@@ -28,7 +28,8 @@ class SharedMemoryAllocator {
 public:
     explicit SharedMemoryAllocator(bool use_fabric = false) : use_fabric(use_fabric) {}
 
-    void malloc(void **ptr, size_t size) const;
+    // Returns the actually allocated size (may be rounded up for fabric handles)
+    size_t malloc(void **ptr, size_t size) const;
     void free(void *ptr) const;
     void get_mem_handle(MemHandle *mem_handle, void *ptr, size_t size) const;
     void open_mem_handle(void **ptr, const MemHandle *mem_handle) const;

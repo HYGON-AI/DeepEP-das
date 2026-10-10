@@ -5,14 +5,31 @@
 #include <ATen/dtk_macros.h>
 #pragma once
 
+#include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 #include "kernels/api.cuh"
 #include "kernels/configs.cuh"
 #include "kernels/exception.cuh"
 
 namespace deep_ep {
+
+// NOTES: keep consistent with `_get_env_bool` in `deep_ep/utils.py`
+inline bool env_flag_enabled(const char *name) {
+    const char *raw = std::getenv(name);
+    if (raw == nullptr)
+        return false;
+    std::string value(raw);
+    value.erase(0, value.find_first_not_of(" \t\r\n"));
+    value.erase(value.find_last_not_of(" \t\r\n") + 1);
+    std::transform(value.begin(), value.end(), value.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return value == "1" or value == "true" or value == "t" or value == "yes" or value == "y" or
+           value == "on";
+}
 
 struct Config {
     int num_sms;
@@ -46,13 +63,7 @@ struct Config {
 
     size_t get_nvl_buffer_size_hint(size_t hidden_bytes, int num_ranks,
                                     bool normal_mnnvl = false) const {
-        const char *normal_mnnvl_env = std::getenv("DEEP_EP_NORMAL_MNVL");
-        normal_mnnvl = normal_mnnvl or
-                       (normal_mnnvl_env != nullptr and
-                        (std::strcmp(normal_mnnvl_env, "1") == 0 or
-                         std::strcmp(normal_mnnvl_env, "true") == 0 or
-                         std::strcmp(normal_mnnvl_env, "True") == 0 or
-                         std::strcmp(normal_mnnvl_env, "TRUE") == 0));
+        normal_mnnvl = normal_mnnvl or env_flag_enabled("DEEP_EP_NORMAL_MNVL");
         // Below are some assumptions
         // TODO: add assertions
         constexpr int kNumMaxTopK   = 128;

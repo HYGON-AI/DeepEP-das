@@ -64,7 +64,7 @@ class Buffer:
                 this is somehow incompatible with the hook-based overlapping.
                 Warning: PCIe connections may lead to errors due to memory ordering issues,
                 please make sure all connections are via NVLink.
-            allow_mnnvl: whether to allow MNNVL
+            allow_mnnvl: whether to allow MNNVL, not used.
             explicitly_destroy: If this flag is set to True, you need to explicitly call `destroy()` to release resources;
                 otherwise, the resources will be released by the destructor.
                 Note: Releasing resources in the destructor may cause Python's exception handling process to hang.
@@ -102,12 +102,18 @@ class Buffer:
         if enable_ll_layered_opt and enable_shrink:
             print("DeepEP [ERROR] not support shrink, disable it", flush=True)
             enable_shrink = False
-        normal_mnnvl = os.environ.get("DEEP_EP_NORMAL_MNVL") == '1'
-        lowl_mnnvl = os.environ.get("ROCSHMEM_IPC_MNVL") == '1'
+        # NOTES: keep the parsing consistent with C++ (`Config::get_nvl_buffer_size_hint`) and rocSHMEM
+        # (`ROCSHMEM_IPC_MNVL` is parsed as an integer there)
+        normal_mnnvl = _get_env_bool("DEEP_EP_NORMAL_MNVL", False)
+        if normal_mnnvl and low_latency_mode and os.getenv("ROCSHMEM_IPC_MNVL") is None:
+            os.environ["ROCSHMEM_IPC_MNVL"] = "1"
+        lowl_mnnvl = _get_env_int("ROCSHMEM_IPC_MNVL", 0) == 1
         if normal_mnnvl and not low_latency_mode:
             num_rdma_bytes = 0
-        if normal_mnnvl or lowl_mnnvl:
+            self.num_rdma_bytes = 0
+        if lowl_mnnvl:
             os.environ["ROCSHMEM_BACKEND"] = "ipc"
+
         self.runtime = deep_ep_cpp.Buffer(
             self.rank,
             self.group_size,

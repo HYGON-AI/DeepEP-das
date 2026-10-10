@@ -16,14 +16,16 @@
 
 namespace shared_memory {
 
-void SharedMemoryAllocator::malloc(void **ptr, size_t size) const {
+size_t SharedMemoryAllocator::malloc(void **ptr, size_t size) const {
     if (use_fabric) {
+        // HSA fabric handles require 2 MiB granularity, the exported size must match
         constexpr size_t kAlignment = 2 * 1024 * 1024;
         size = (size + kAlignment - 1) & ~(kAlignment - 1);
         CUDA_CHECK(hipExtMallocWithFlags(ptr, size, hipDeviceMallocFinegrained));
-        return;
+        return size;
     }
     CUDA_CHECK(hipExtMallocWithFlags(ptr, size, hipDeviceMallocUncached));
+    return size;
 }
 
 void SharedMemoryAllocator::free(void *ptr) const {
@@ -32,7 +34,7 @@ void SharedMemoryAllocator::free(void *ptr) const {
 
 void SharedMemoryAllocator::get_mem_handle(MemHandle *mem_handle, void *ptr, size_t size) const {
     if (use_fabric) {
-        CUDA_CHECK(p2pExportInterNodeBuffer(ptr, size, &mem_handle->hsa_mem_fabric_handle));
+        CUDA_CHECK(deep_ep::p2p::p2pExportInterNodeBuffer(ptr, size, &mem_handle->hsa_mem_fabric_handle));
         return;
     }
     CUDA_CHECK(hipIpcGetMemHandle(&mem_handle->hip_ipc_mem_handle, ptr));
@@ -42,7 +44,7 @@ void SharedMemoryAllocator::open_mem_handle(void **ptr, const MemHandle *mem_han
     if (use_fabric) {
         int device_id = 0;
         CUDA_CHECK(hipGetDevice(&device_id));
-        CUDA_CHECK(p2pImportInterNodeBuffer(&mem_handle->hsa_mem_fabric_handle, device_id, ptr));
+        CUDA_CHECK(deep_ep::p2p::p2pImportInterNodeBuffer(&mem_handle->hsa_mem_fabric_handle, device_id, ptr));
         return;
     }
     CUDA_CHECK(hipIpcOpenMemHandle(ptr, mem_handle->hip_ipc_mem_handle,
@@ -51,7 +53,7 @@ void SharedMemoryAllocator::open_mem_handle(void **ptr, const MemHandle *mem_han
 
 void SharedMemoryAllocator::close_mem_handle(void *ptr) const {
     if (use_fabric) {
-        CUDA_CHECK(p2pFreeInterNodeBuffer(ptr));
+        CUDA_CHECK(deep_ep::p2p::p2pFreeInterNodeBuffer(ptr));
         return;
     }
     CUDA_CHECK(hipIpcCloseMemHandle(ptr));
@@ -176,9 +178,13 @@ Buffer::Buffer(int rank, int num_ranks, int64_t num_nvl_bytes, int64_t num_rdma_
                        "rocSHMEM is disabled during compilation, please install rocSHMEM by "
                        "following docs/install_dependencies.md");
 #endif
-    const int64_t barrier_signal_bytes     = num_nvl_ranks * sizeof(int);
-    const int64_t buffer_ptr_bytes         = num_nvl_ranks * sizeof(void *);
-    const int64_t barrier_signal_ptr_bytes = num_nvl_ranks * sizeof(int *);
+    // NOTES: `sync` copies `NUM_MAX_NVL_PEERS` pointers into the GPU pointer arrays when
+    // not in normal MNVL mode, so the slots must be sized the same way to avoid OOB writes
+    // (e.g. single node with fewer than `NUM_MAX_NVL_PEERS` ranks)
+    const int64_t num_ptr_slots            = normal_mnnvl ? num_nvl_ranks : NUM_MAX_NVL_PEERS;
+    const int64_t barrier_signal_bytes     = num_ptr_slots * sizeof(int);
+    const int64_t buffer_ptr_bytes         = num_ptr_slots * sizeof(void *);
+    const int64_t barrier_signal_ptr_bytes = num_ptr_slots * sizeof(int *);
     // Get device info
     hipDeviceProp_t device_prop = {};
     CUDA_CHECK(hipGetDeviceProperties(&device_prop, device_id));
@@ -188,9 +194,10 @@ Buffer::Buffer(int rank, int num_ranks, int64_t num_nvl_bytes, int64_t num_rdma_
         // Local IPC: alloc local memory and set local IPC handles
         const auto allocation_bytes = num_nvl_bytes + barrier_signal_bytes + buffer_ptr_bytes +
                                       barrier_signal_ptr_bytes;
-        shared_memory_allocator.malloc(&buffer_ptrs[nvl_rank], allocation_bytes);
+        const auto allocated_bytes =
+            shared_memory_allocator.malloc(&buffer_ptrs[nvl_rank], allocation_bytes);
         shared_memory_allocator.get_mem_handle(&ipc_handles[nvl_rank], buffer_ptrs[nvl_rank],
-                                               allocation_bytes);
+                                               allocated_bytes);
         buffer_ptrs_gpu = reinterpret_cast<void **>(static_cast<uint8_t *>(buffer_ptrs[nvl_rank]) +
                                                     num_nvl_bytes + barrier_signal_bytes);
 
@@ -398,6 +405,7 @@ void Buffer::sync(const std::vector<int>                                &device_
         }
 
         // Copy all buffer and barrier signal pointers to GPU
+        // NOTES: must match `num_ptr_slots` in the constructor
         const int pointer_count = normal_mnnvl ? num_nvl_ranks : NUM_MAX_NVL_PEERS;
         CUDA_CHECK(hipMemcpy(buffer_ptrs_gpu, buffer_ptrs,
                                          sizeof(void *) * pointer_count,
