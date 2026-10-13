@@ -162,7 +162,7 @@ class Buffer:
             os.environ["ROCSHMEM_MAX_NUM_CONTEXTS"] = str(max(32, Buffer.num_sms))
             if self.num_rdma_bytes > 0:
                 os.environ["ROCSHMEM_HEAP_SIZE"] = str(_get_rocshmem_heap_size(self.num_rdma_bytes))
-            if self.group_size <= 8:
+            if self.group_size <= 8 and os.environ.get("DEEPEP_NOT_MAX_NVL_PEERS") is None:
                 os.environ["ROCSHMEM_BACKEND"] = "ipc"
 
             # Synchronize using the root ID
