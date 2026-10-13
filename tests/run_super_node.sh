@@ -8,6 +8,12 @@ export GLOO_SOCKET_IFNAME=em2
 export HIP_BUFFER_EXTRA_SIZE=0
 export ROCSHMEM_GDR_DISABLE_XDP=1
 
+# if use shca nic in super node, open below env.
+# export ROCSHMEM_BACKEND=gda
+# export ROCSHMEM_GDA_PROVIDER=shca
+# unset ROCSHMEM_GDR_DISABLE_XDP
+# export DEEPEP_ENABLE_LL_LAYERED_OPT=1
+
 # common
 # export HIP_VISIBLE_DEVICES=0,1,2,3
 # export PYTHONPATH=$(pwd)/../
