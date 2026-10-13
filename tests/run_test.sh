@@ -3,8 +3,6 @@
 # SPDX-License-Identifier: MIT
 
 # rocSHMEM
-export ROCSHMEM_ALLOWED_IBV_DEVICES=mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7,mlx5_8,mlx5_9
-export ROCSHMEM_TOPO_FILE_FORCE=./topo.config
 export DEEPEP_ENABLE_LL_LAYERED_OPT=1
 
 # export ROCSHMEM_IB_GID_INDEX=0      # ROCE

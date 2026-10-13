@@ -131,7 +131,7 @@ build_rocshmem()
         bash ../scripts/build_configs/gda_shca "${rocshmem_target_args[@]}"
         echo "编译SHCA rocshmem 成功"
     else
-        bash ../scripts/build_configs/gda_mlx5_shca "-DSHCA_U16_LID=ON ${rocshmem_target_args[@]}"
+        bash ../scripts/build_configs/gda_mlx5_shca "-DU16_LID=ON ${rocshmem_target_args[@]}"
         echo "编译MLX rocshmem 成功"
     fi
     cd "$src_path"

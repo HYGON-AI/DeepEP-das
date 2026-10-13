@@ -40,11 +40,11 @@ fi
 if [ "$MODE" = "lowl" ]; then
     # 测试节点间低延迟
     export ROCSHMEM_IPC_MNVL=1
-    torchrun --nproc-per-node=1 --nnodes=$NNODES --node-rank=$NODE_RANK --master-addr="127.0.0.1" --master-port=12345 ./test_low_latency.py
+    torchrun --nproc-per-node=1 --nnodes=$NNODES --node-rank=$NODE_RANK --master-addr="127.0.0.1" --master-port=12345 ./test_low_latency.py --num-processes 4
 elif [ "$MODE" = "norm" ]; then
     # 测试节点间高吞吐
     export DEEP_EP_NORMAL_MNVL=1
-    torchrun --nproc-per-node=1 --nnodes=$NNODES --node-rank=$NODE_RANK --master-addr="127.0.0.1" --master-port=12345 ./test_intranode.py
+    torchrun --nproc-per-node=1 --nnodes=$NNODES --node-rank=$NODE_RANK --master-addr="127.0.0.1" --master-port=12345 ./test_intranode.py --num-processes 4
 else
     echo "Error: MODE must be 'lowl' or 'norm' (got '$MODE')"
     echo "Usage: $0 [nnodes] <node-rank> <lowl|norm>"
