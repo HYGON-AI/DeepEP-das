@@ -83,6 +83,9 @@ class Buffer:
         self.explicitly_destroy = explicitly_destroy
         self.enable_shrink = enable_shrink
         self._low_latency_calibration = LowLatencyCalibration()
+        # Fused scatter arguments, set for the duration of one dispatch_scatter call so that
+        # dispatch keeps its upstream signature.
+        self._fused_scatter = None
         # Public backend switches are process-startup contracts. Snapshot them
         # once so the hot selector does not repeatedly parse the environment.
         self._low_latency_opt_requested = _get_env_bool(
@@ -517,8 +520,25 @@ class Buffer:
         # Default config
         config = self.get_dispatch_config(self.group_size) if config is None else config
 
+        # Set for one call by dispatch_scatter, so dispatch keeps the upstream signature and a
+        # caller can feature-detect the fusion with hasattr(buffer, "dispatch_scatter").
+        scatter_x, scatter_x_scales, scatter_output_index, scatter_m_indices = (
+            self._fused_scatter if self._fused_scatter is not None else (None,) * 4
+        )
+
         # Internode
         if self.runtime.get_num_rdma_ranks() > 1:
+            # internode_dispatch has no scatter support; raise explicitly instead of relying on
+            # the num_worst_tokens assert below.
+            if (
+                scatter_x is not None
+                or scatter_x_scales is not None
+                or scatter_output_index is not None
+                or scatter_m_indices is not None
+            ):
+                raise NotImplementedError(
+                    "dispatch_scatter is only supported on the intranode path"
+                )
             assert num_worst_tokens == 0, "Internode dispatch does not support `num_worst_tokens > 0`"
             return self.internode_dispatch(
                 x,
@@ -539,6 +559,17 @@ class Buffer:
         # Launch the kernel with cached or non-cached mode
         x, x_scales = x if isinstance(x, tuple) else (x, None)
         if handle is not None:
+            # The cached path has no per-expert counts to seed the cursors; silent drop would
+            # leave scatter_x uninitialised for the grouped GEMM.
+            if (
+                scatter_x is not None
+                or scatter_x_scales is not None
+                or scatter_output_index is not None
+                or scatter_m_indices is not None
+            ):
+                raise NotImplementedError(
+                    "dispatch_scatter is only supported on the non-cached intranode path"
+                )
             assert topk_idx is None and topk_weights is None
             (
                 rank_prefix_matrix,
@@ -566,6 +597,10 @@ class Buffer:
                 getattr(previous_event, "event", None),
                 async_finish,
                 allocate_on_comm_stream,
+                None,
+                None,
+                None,
+                None,
             )
             return (
                 (recv_x, recv_x_scales) if x_scales is not None else recv_x,
@@ -611,6 +646,10 @@ class Buffer:
                 getattr(previous_event, "event", None),
                 async_finish,
                 allocate_on_comm_stream,
+                scatter_x,
+                scatter_x_scales,
+                scatter_output_index,
+                scatter_m_indices,
             )
             handle = (
                 rank_prefix_matrix,
@@ -695,6 +734,29 @@ class Buffer:
             allocate_on_comm_stream,
         )
         return recv_x, recv_topk_weights, EventOverlap(event)
+
+    def dispatch_scatter(
+        self,
+        x: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
+        scatter_x: torch.Tensor,
+        scatter_output_index: torch.Tensor,
+        scatter_x_scales: Optional[torch.Tensor] = None,
+        scatter_m_indices: Optional[torch.Tensor] = None,
+        **kwargs,
+    ):
+        """Dispatch that also writes the expert-major layout, replacing a separate ep_scatter.
+        With num_worst_tokens size scatter_x for that bound plus per-expert alignment slack; without it the buffers are grown from the host-synced counts."""
+        assert self._fused_scatter is None, "dispatch_scatter is not re-entrant"
+        self._fused_scatter = (
+            scatter_x,
+            scatter_x_scales,
+            scatter_output_index,
+            scatter_m_indices,
+        )
+        try:
+            return self.dispatch(x, **kwargs)
+        finally:
+            self._fused_scatter = None
 
     # noinspection PyTypeChecker
     def internode_dispatch(

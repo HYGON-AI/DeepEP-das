@@ -14,6 +14,9 @@
 #define NUM_MAX_FIFO_SLOTS 32768
 #define NUM_WORKSPACE_BYTES (32 * 1024 * 1024)
 #define NUM_MAX_LOCAL_EXPERTS 1024
+// notify_dispatch stashes one aligned count per local expert in shared memory to seed the
+// fused scatter's counters, so that path is capped tighter than NUM_MAX_LOCAL_EXPERTS.
+#define NUM_MAX_LOCAL_EXPERTS_FOR_SCATTER 128
 #define NUM_BUFFER_ALIGNMENT_BYTES 128
 
 #define FINISHED_SUM_TAG 1024

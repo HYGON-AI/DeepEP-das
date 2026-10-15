@@ -548,7 +548,10 @@ Buffer::intranode_dispatch(
     const std::optional<torch::Tensor> &cached_rank_prefix_matrix,
     const std::optional<torch::Tensor> &cached_channel_prefix_matrix, int expert_alignment,
     int num_worst_tokens, const Config &config, std::optional<EventHandle> &previous_event,
-    bool async, bool allocate_on_comm_stream) {
+    bool async, bool allocate_on_comm_stream, const std::optional<torch::Tensor> &scatter_x,
+    const std::optional<torch::Tensor> &scatter_x_scales,
+    const std::optional<torch::Tensor> &scatter_output_index,
+    const std::optional<torch::Tensor> &scatter_m_indices) {
     bool cached_mode = cached_rank_prefix_matrix.has_value();
 
     // One channel use two blocks, even-numbered blocks for sending, odd-numbered blocks for
@@ -634,6 +637,56 @@ Buffer::intranode_dispatch(
         scale_hidden_stride = static_cast<int>(x_scales->stride(1));
     }
 
+    // Validate the fused-scatter destination before the stream switch below: a throw from these
+    // must not leave the caller's current stream on our comm stream.
+    if (scatter_x.has_value()) {
+        // Needs notify_dispatch's counts (not the cached path). With num_worst_tokens the
+        // caller sizes the outputs for that bound and they are checked here, before any
+        // traffic; without it they are resized to the step's rows after the CPU sync below.
+        EP_HOST_ASSERT(not cached_mode);
+        // The scatter is part of the single-node dispatch kernel only.
+        EP_HOST_ASSERT(not normal_mnnvl);
+        // notify_dispatch seeds the counters out of shared memory, so reject the oversized case
+        // here instead of trapping the device mid-run.
+        EP_HOST_ASSERT(num_local_experts <= NUM_MAX_LOCAL_EXPERTS_FOR_SCATTER);
+        EP_HOST_ASSERT(topk_idx.has_value());
+        // The scatter resolves the top-k destinations in one lane-parallel pass (lane k owns
+        // topk k), so beyond kWarpSize the lanes wrap and scatter into the wrong rows.
+        EP_HOST_ASSERT(num_topk <= kWarpSize);
+        EP_HOST_ASSERT(scatter_output_index.has_value());
+        EP_HOST_ASSERT(scatter_x->dim() == 2 and scatter_x->is_contiguous());
+        EP_HOST_ASSERT(scatter_x->size(1) == hidden);
+        EP_HOST_ASSERT(scatter_x->element_size() == x.element_size());
+        // Each expert's rows are aligned up to `expert_alignment`, so the worst-token bound
+        // needs slack for the padding or the kernel writes past the caller's buffer.
+        EP_HOST_ASSERT(num_worst_tokens == 0 or
+                       scatter_x->size(0) >= num_worst_tokens +
+                           static_cast<int64_t>(num_local_experts) * (expert_alignment - 1));
+        EP_HOST_ASSERT(scatter_output_index->scalar_type() == torch::kInt32);
+        EP_HOST_ASSERT(scatter_output_index->dim() == 2 and
+                       scatter_output_index->is_contiguous());
+        EP_HOST_ASSERT(scatter_output_index->size(1) == num_topk);
+        EP_HOST_ASSERT(num_worst_tokens == 0 or
+                       scatter_output_index->size(0) >= num_worst_tokens);
+        if (num_scales > 0) {
+            EP_HOST_ASSERT(scatter_x_scales.has_value());
+            // The scatter writes float bits through a float pointer, so unlike `x_scales` (which
+            // also accepts kInt) this destination has to be kFloat32.
+            EP_HOST_ASSERT(scatter_x_scales->scalar_type() == torch::kFloat32);
+            EP_HOST_ASSERT(x_scales->scalar_type() == torch::kFloat32);
+            EP_HOST_ASSERT(scatter_x_scales->dim() == 2 and scatter_x_scales->is_contiguous());
+            EP_HOST_ASSERT(scatter_x_scales->size(1) == num_scales);
+            EP_HOST_ASSERT(num_worst_tokens == 0 or
+                           scatter_x_scales->size(0) == scatter_x->size(0));
+        }
+        if (scatter_m_indices.has_value()) {
+            // notify_dispatch fills it before the counts reach the host, so it needs the bound.
+            EP_HOST_ASSERT(num_worst_tokens > 0);
+            EP_HOST_ASSERT(scatter_m_indices->scalar_type() == torch::kInt32);
+            EP_HOST_ASSERT(scatter_m_indices->numel() >= scatter_x->size(0));
+        }
+    }
+
     // Allocate all tensors on comm stream if set
     // NOTES: do not allocate tensors upfront!
     auto compute_stream = get_current_torch_stream();
@@ -647,6 +700,29 @@ Buffer::intranode_dispatch(
         stream_wait(comm_stream, previous_event.value());
     } else {
         stream_wait(comm_stream, compute_stream);
+    }
+
+    // Set up the expert-major destination; notify_dispatch seeds `scatter_counters` with each
+    // local expert's first row.
+    void         *scatter_x_ptr            = nullptr;
+    int           scatter_rows             = 0;
+    float        *scatter_x_scales_ptr     = nullptr;
+    int          *scatter_output_index_ptr = nullptr;
+    int          *scatter_m_indices_ptr    = nullptr;
+    int          *scatter_counters_ptr     = nullptr;
+    // Full table length, so notify_dispatch defines every row, not just filled ones.
+    int           scatter_m_indices_len    = 0;
+    torch::Tensor scatter_counters;
+    if (scatter_x.has_value()) {
+        if (scatter_m_indices.has_value()) {
+            scatter_m_indices_ptr = scatter_m_indices->data_ptr<int>();
+            scatter_m_indices_len = static_cast<int>(scatter_m_indices->numel());
+        }
+        auto i32_opts = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+        // NOT torch::zeros: that memset would land on the compute stream, which the comm
+        // stream no longer waits for; notify_dispatch seeds it on the comm stream.
+        scatter_counters     = torch::empty({num_local_experts}, i32_opts);
+        scatter_counters_ptr = scatter_counters.data_ptr<int>();
     }
 
     // Create handles (only return for non-cached mode)
@@ -693,7 +769,8 @@ Buffer::intranode_dispatch(
             num_recv_tokens_per_expert.data_ptr<int64_t>(), num_experts, num_tokens,
             is_token_in_rank.data_ptr<bool>(), channel_prefix_matrix.data_ptr<int>(),
             rank_prefix_matrix.data_ptr<int>(), num_memset_int, expert_alignment, buffer_ptrs_gpu,
-            barrier_signal_ptrs_gpu, rank, comm_stream, num_channels);
+            barrier_signal_ptrs_gpu, rank, comm_stream, num_channels, scatter_counters_ptr,
+            scatter_m_indices_ptr, scatter_m_indices_len);
 
         if (num_worst_tokens > 0) {
             // No CPU sync, just allocate the worst case
@@ -726,6 +803,41 @@ Buffer::intranode_dispatch(
             num_recv_tokens_per_expert_list = std::vector<int>(
                 moe_recv_expert_counter, moe_recv_expert_counter + num_local_experts);
         }
+    }
+
+    if (scatter_x.has_value()) {
+        if (num_worst_tokens == 0) {
+            // Grow only, so a caller may reuse one buffer across steps; rows = sum of the aligned
+            // per-expert counts. On the compute stream: per-stream pools strand 3.3 GB otherwise.
+            if (allocate_on_comm_stream)
+                set_current_torch_stream(compute_stream);
+            int64_t     rows      = 0;
+            const void *was_x     = scatter_x->data_ptr();
+            const void *was_scale = num_scales > 0 ? scatter_x_scales->data_ptr() : nullptr;
+            const void *was_index = scatter_output_index->data_ptr();
+            for (const int count : num_recv_tokens_per_expert_list)
+                rows += count;
+            if (scatter_x->size(0) < rows)
+                scatter_x->resize_({rows, hidden});
+            if (num_scales > 0 and scatter_x_scales->size(0) < rows)
+                scatter_x_scales->resize_({rows, num_scales});
+            scatter_output_index->resize_({num_recv_tokens, num_topk});
+            const bool fresh = scatter_x->data_ptr() != was_x or
+                               scatter_output_index->data_ptr() != was_index or
+                               (num_scales > 0 and scatter_x_scales->data_ptr() != was_scale);
+            if (allocate_on_comm_stream) {
+                set_current_torch_stream(comm_stream);
+                // A block just taken from the compute pool may still be under an in-flight kernel
+                // there, while the comm stream only waited for `previous_event`.
+                if (fresh)
+                    stream_wait(comm_stream, compute_stream);
+            }
+        }
+        scatter_x_ptr            = scatter_x->data_ptr();
+        scatter_rows             = static_cast<int>(scatter_x->size(0));
+        scatter_output_index_ptr = scatter_output_index->data_ptr<int>();
+        if (num_scales > 0)
+            scatter_x_scales_ptr = static_cast<float *>(scatter_x_scales->data_ptr());
     }
 
     // Allocate new tensors
@@ -783,7 +895,13 @@ Buffer::intranode_dispatch(
         num_worst_tokens, static_cast<int>(hidden * recv_x.element_size() / sizeof(int4)), num_topk,
         num_experts, num_scales, scale_token_stride, scale_hidden_stride, buffer_ptrs_gpu, rank,
         num_ranks, comm_stream, config.num_sms, config.num_max_nvl_chunked_send_tokens,
-        config.num_max_nvl_chunked_recv_tokens);
+        config.num_max_nvl_chunked_recv_tokens, scatter_x_ptr, scatter_rows, scatter_x_scales_ptr,
+        scatter_output_index_ptr, scatter_m_indices_ptr, scatter_counters_ptr);
+
+    // Allocated here but consumed on the comm stream; record before it goes out of scope.
+    if (scatter_x.has_value()) {
+        scatter_counters.record_stream(comm_stream);
+    }
 
     // Wait streams
     std::optional<EventHandle> event;
@@ -798,7 +916,8 @@ Buffer::intranode_dispatch(
         for (auto &to :
              {x_scales, topk_idx, topk_weights, num_tokens_per_rank, num_tokens_per_expert,
               cached_channel_prefix_matrix, cached_rank_prefix_matrix, recv_topk_idx,
-              recv_topk_weights, recv_x_scales}) {
+              recv_topk_weights, recv_x_scales, scatter_x, scatter_x_scales, scatter_output_index,
+              scatter_m_indices}) {
             to.has_value() ? to->record_stream(comm_stream) : void();
             if (allocate_on_comm_stream)
                 to.has_value() ? to->record_stream(compute_stream) : void();

@@ -202,7 +202,13 @@ public:
                        const std::optional<torch::Tensor> &cached_channel_prefix_matrix,
                        int expert_alignment, int num_worst_tokens, const Config &config,
                        std::optional<EventHandle> &previous_event, bool async,
-                       bool allocate_on_comm_stream);
+                       bool allocate_on_comm_stream,
+                       // Expert-major destination scattered into directly, replacing ep_scatter.
+                       // Caller-owned: the rows*topk bound (~1 GB) is too big to allocate per call.
+                       const std::optional<torch::Tensor> &scatter_x,
+                       const std::optional<torch::Tensor> &scatter_x_scales,
+                       const std::optional<torch::Tensor> &scatter_output_index,
+                       const std::optional<torch::Tensor> &scatter_m_indices);
 
     std::tuple<torch::Tensor, std::optional<torch::Tensor>, std::optional<EventHandle>>
     intranode_combine(const torch::Tensor &x, const std::optional<torch::Tensor> &topk_weights,
