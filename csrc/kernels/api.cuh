@@ -114,6 +114,15 @@ void combine_super_node(hipDataType type, void *recv_x, float *recv_topk_weights
                         hipStream_t stream, int num_sms, int num_max_send_tokens,
                         int num_recv_buffer_tokens);
 
+// One-sided combine: the gather writes into the peer's buffer; no credit ring.
+// `x_rows` bounds the expanded buffer that the gather index addresses.
+void combine_gather(hipDataType type, void *recv_x, const void *x, int x_rows, const void *bias_0,
+                 const void *bias_1, const int *src_idx, const int *rank_prefix_matrix,
+                 const int *send_head, int num_recv_tokens, int num_slots, int hidden,
+                 void **buffer_ptrs, int **barrier_signal_ptrs, int rank, int num_ranks,
+                 hipStream_t stream, const int *gather_index, const int64_t *gather_topk_ids,
+                 const float *gather_weights, int gather_topk);
+
 } // namespace intranode
 
 // Internode kernels

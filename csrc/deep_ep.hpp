@@ -217,7 +217,11 @@ public:
                       const torch::Tensor &rank_prefix_matrix,
                       const torch::Tensor &channel_prefix_matrix, const torch::Tensor &send_head,
                       const Config &config, std::optional<EventHandle> &previous_event, bool async,
-                      bool allocate_on_comm_stream);
+                      bool allocate_on_comm_stream,
+                      // Set all three to fold ep_gather into combine.
+                      const std::optional<torch::Tensor> &gather_index,
+                      const std::optional<torch::Tensor> &gather_topk_ids,
+                      const std::optional<torch::Tensor> &gather_weights);
 
     std::tuple<torch::Tensor, std::optional<torch::Tensor>, std::optional<torch::Tensor>,
                std::optional<torch::Tensor>, std::vector<int>, torch::Tensor, torch::Tensor,

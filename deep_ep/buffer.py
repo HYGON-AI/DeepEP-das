@@ -86,6 +86,8 @@ class Buffer:
         # Fused scatter arguments, set for the duration of one dispatch_scatter call so that
         # dispatch keeps its upstream signature.
         self._fused_scatter = None
+        # Fused gather arguments, likewise for combine_gather and combine.
+        self._fused_gather = None
         # Public backend switches are process-startup contracts. Snapshot them
         # once so the hot selector does not repeatedly parse the environment.
         self._low_latency_opt_requested = _get_env_bool(
@@ -708,8 +710,19 @@ class Buffer:
         # Default config
         config = self.get_combine_config(self.group_size) if config is None else config
 
+        # Set for the duration of one call by combine_gather; see dispatch for why the fused
+        # arguments travel this way instead of in combine's signature.
+        gather_index, gather_topk_ids, gather_weights = (
+            self._fused_gather if self._fused_gather is not None else (None,) * 3
+        )
+
         # Internode
         if self.runtime.get_num_rdma_ranks() > 1:
+            # internode_combine lacks gather support; dropping these would send the expanded `x` verbatim.
+            if gather_index is not None or gather_topk_ids is not None or gather_weights is not None:
+                raise NotImplementedError(
+                    "combine_gather is only supported on the intranode combine path"
+                )
             return self.internode_combine(
                 x, handle, topk_weights, bias, config, previous_event, async_finish, allocate_on_comm_stream
             )
@@ -732,6 +745,9 @@ class Buffer:
             getattr(previous_event, "event", None),
             async_finish,
             allocate_on_comm_stream,
+            gather_index,
+            gather_topk_ids,
+            gather_weights,
         )
         return recv_x, recv_topk_weights, EventOverlap(event)
 
@@ -757,6 +773,24 @@ class Buffer:
             return self.dispatch(x, **kwargs)
         finally:
             self._fused_scatter = None
+
+    def combine_gather(
+        self,
+        x: torch.Tensor,
+        handle: Tuple,
+        gather_index: torch.Tensor,
+        gather_topk_ids: torch.Tensor,
+        gather_weights: torch.Tensor,
+        **kwargs,
+    ):
+        """Combine that reduces the expanded MoE output itself, replacing a separate ep_gather.
+        `x` has one row per (token, k); k with `gather_topk_ids[k] < 0` is skipped."""
+        assert self._fused_gather is None, "combine_gather is not re-entrant"
+        self._fused_gather = (gather_index, gather_topk_ids, gather_weights)
+        try:
+            return self.combine(x, handle, **kwargs)
+        finally:
+            self._fused_gather = None
 
     # noinspection PyTypeChecker
     def internode_dispatch(

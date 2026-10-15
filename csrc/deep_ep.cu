@@ -640,9 +640,8 @@ Buffer::intranode_dispatch(
     // Validate the fused-scatter destination before the stream switch below: a throw from these
     // must not leave the caller's current stream on our comm stream.
     if (scatter_x.has_value()) {
-        // Needs notify_dispatch's counts (not the cached path). With num_worst_tokens the
-        // caller sizes the outputs for that bound and they are checked here, before any
-        // traffic; without it they are resized to the step's rows after the CPU sync below.
+        // Needs notify_dispatch's counts (not the cached path). With num_worst_tokens the outputs
+        // are checked here before any traffic; without it they are sized after the CPU sync below.
         EP_HOST_ASSERT(not cached_mode);
         // The scatter is part of the single-node dispatch kernel only.
         EP_HOST_ASSERT(not normal_mnnvl);
@@ -953,7 +952,10 @@ Buffer::intranode_combine(const torch::Tensor &x, const std::optional<torch::Ten
                           const torch::Tensor &channel_prefix_matrix,
                           const torch::Tensor &send_head, const Config &config,
                           std::optional<EventHandle> &previous_event, bool async,
-                          bool allocate_on_comm_stream) {
+                          bool allocate_on_comm_stream,
+                          const std::optional<torch::Tensor> &gather_index,
+                          const std::optional<torch::Tensor> &gather_topk_ids,
+                          const std::optional<torch::Tensor> &gather_weights) {
     EP_HOST_ASSERT(x.dim() == 2 and x.is_contiguous());
     EP_HOST_ASSERT(src_idx.dim() == 1 and src_idx.is_contiguous() and
                        src_idx.scalar_type() == torch::kInt32);
@@ -970,7 +972,23 @@ Buffer::intranode_combine(const torch::Tensor &x, const std::optional<torch::Ten
     EP_HOST_ASSERT(config.num_sms % 2 == 0);
     int num_channels = config.num_sms / 2;
 
-    auto num_tokens = static_cast<int>(x.size(0)), hidden = static_cast<int>(x.size(1));
+    // With a gather index, `x` is the padded expanded buffer; the token count is the index's rows.
+    auto hidden     = static_cast<int>(x.size(1));
+    auto num_tokens = gather_index.has_value() ? static_cast<int>(gather_index->size(0))
+                                               : static_cast<int>(x.size(0));
+    if (gather_index.has_value()) {
+        EP_HOST_ASSERT(gather_topk_ids.has_value() and gather_weights.has_value());
+        EP_HOST_ASSERT(gather_index->dim() == 2 and gather_index->is_contiguous() and
+                       gather_index->scalar_type() == torch::kInt32);
+        // The lane-shuffle broadcast wraps at kWarpSize, so a wider topk reads the wrong row.
+        EP_HOST_ASSERT(gather_index->size(1) <= kWarpSize);
+        EP_HOST_ASSERT(gather_topk_ids->sizes() == gather_index->sizes() and
+                       gather_topk_ids->is_contiguous() and
+                       gather_topk_ids->scalar_type() == torch::kInt64);
+        EP_HOST_ASSERT(gather_weights->sizes() == gather_index->sizes() and
+                       gather_weights->is_contiguous() and
+                       gather_weights->scalar_type() == torch::kFloat32);
+    }
     auto num_recv_tokens = static_cast<int>(send_head.size(0));
     EP_HOST_ASSERT(src_idx.size(0) == num_tokens);
     EP_HOST_ASSERT(send_head.size(1) == num_ranks);
@@ -979,6 +997,29 @@ Buffer::intranode_combine(const torch::Tensor &x, const std::optional<torch::Ten
     EP_HOST_ASSERT(channel_prefix_matrix.size(0) == num_ranks and
                        channel_prefix_matrix.size(1) == num_channels);
     EP_HOST_ASSERT((hidden * x.element_size()) % sizeof(int4) == 0);
+
+    // A gather index means the caller skipped its ep_gather and passes the expanded `x`; all
+    // preconditions are asserted here, before the stream switch rewrites the current stream.
+    const int64_t row_bytes = static_cast<int64_t>(hidden) * x.element_size();
+    const int64_t num_slots = row_bytes > 0
+                                  ? static_cast<int64_t>(num_nvl_bytes) / (num_ranks * row_bytes)
+                                  : 0;
+    if (gather_index.has_value()) {
+        // The gather writes through the single-node peer buffers and barrier signals.
+        EP_HOST_ASSERT(not normal_mnnvl);
+        // The gather consumed the top-k weights, so they cannot also be returned.
+        EP_HOST_ASSERT(not topk_weights.has_value());
+        // One slot per (source rank, recv token), so the capacity comes from the buffer size and
+        // not from the chunked ring. Say so with the numbers: the remedy is a config change.
+        if (num_slots < num_recv_tokens)
+            throw EPException("combine_gather", __FILE__, __LINE__,
+                              "NVL slot capacity " + std::to_string(num_slots) +
+                                  " < received tokens " + std::to_string(num_recv_tokens) +
+                                  "; raise num_sms or num_max_nvl_chunked_recv_tokens in the "
+                                  "DeepEP config, or turn the gather fusion off (sibling "
+                                  "ranks already in the combine will report a barrier "
+                                  "timeout: same root cause)");
+    }
 
     // Allocate all tensors on comm stream if set
     // NOTES: do not allocate tensors upfront!
@@ -1040,15 +1081,26 @@ Buffer::intranode_combine(const torch::Tensor &x, const std::optional<torch::Ten
                            num_channels * num_ranks * config.num_max_nvl_chunked_recv_tokens *
                                num_topk * sizeof(float) // Top-k weight buffer
                        <= num_nvl_bytes);
-    auto combine_launcher = normal_mnnvl ? intranode::combine_super_node : intranode::combine;
-    combine_launcher(
-        at::cuda::ScalarTypeToCudaDataType(x.scalar_type()), recv_x.data_ptr(),
-        recv_topk_weights_ptr, x.data_ptr(), topk_weights_ptr, bias_ptrs[0], bias_ptrs[1],
-        src_idx.data_ptr<int>(), rank_prefix_matrix.data_ptr<int>(),
-        channel_prefix_matrix.data_ptr<int>(), send_head.data_ptr<int>(), num_tokens,
-        num_recv_tokens, hidden, num_topk, buffer_ptrs_gpu, rank, num_ranks, comm_stream,
-        config.num_sms, config.num_max_nvl_chunked_send_tokens,
-        config.num_max_nvl_chunked_recv_tokens);
+    if (gather_index.has_value()) {
+        intranode::combine_gather(
+            at::cuda::ScalarTypeToCudaDataType(x.scalar_type()), recv_x.data_ptr(), x.data_ptr(),
+            static_cast<int>(x.size(0)), bias_ptrs[0], bias_ptrs[1], src_idx.data_ptr<int>(),
+            rank_prefix_matrix.data_ptr<int>(), send_head.data_ptr<int>(), num_recv_tokens,
+            static_cast<int>(num_slots), hidden, buffer_ptrs_gpu, barrier_signal_ptrs_gpu, rank,
+            num_ranks, comm_stream, gather_index->data_ptr<int>(),
+            gather_topk_ids->data_ptr<int64_t>(), gather_weights->data_ptr<float>(),
+            static_cast<int>(gather_index->size(1)));
+    } else {
+        auto combine_launcher = normal_mnnvl ? intranode::combine_super_node : intranode::combine;
+        combine_launcher(
+            at::cuda::ScalarTypeToCudaDataType(x.scalar_type()), recv_x.data_ptr(),
+            recv_topk_weights_ptr, x.data_ptr(), topk_weights_ptr, bias_ptrs[0], bias_ptrs[1],
+            src_idx.data_ptr<int>(), rank_prefix_matrix.data_ptr<int>(),
+            channel_prefix_matrix.data_ptr<int>(), send_head.data_ptr<int>(), num_tokens,
+            num_recv_tokens, hidden, num_topk, buffer_ptrs_gpu, rank, num_ranks, comm_stream,
+            config.num_sms, config.num_max_nvl_chunked_send_tokens,
+            config.num_max_nvl_chunked_recv_tokens);
+    }
 
     // Wait streams
     std::optional<EventHandle> event;
@@ -1059,7 +1111,8 @@ Buffer::intranode_combine(const torch::Tensor &x, const std::optional<torch::Ten
             if (allocate_on_comm_stream)
                 t.record_stream(compute_stream);
         }
-        for (auto &to : {topk_weights, recv_topk_weights, bias_0, bias_1}) {
+        for (auto &to : {topk_weights, recv_topk_weights, bias_0, bias_1, gather_index,
+                         gather_topk_ids, gather_weights}) {
             to.has_value() ? to->record_stream(comm_stream) : void();
             if (allocate_on_comm_stream)
                 to.has_value() ? to->record_stream(compute_stream) : void();

@@ -46,6 +46,10 @@ using LowLatencyExpertMask = unsigned long long;
 static_assert(sizeof(LowLatencyExpertMask) == sizeof(int64_t),
               "low-latency expert mask must occupy one int64 metadata slot");
 
+// combine-gather loop shape: K concurrent k-rows, T int4 columns per lane; (1, 2) measured best.
+static constexpr int kCombineGatherK = 1;
+static constexpr int kCombineGatherT = 2;
+
 template <typename T> constexpr inline __host__ __device__ T DIVUP(const T &x, const T &y) {
     return (((x) + ((y) -1)) / (y));
 }

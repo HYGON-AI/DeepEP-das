@@ -844,6 +844,68 @@ void cached_notify_combine_super_node(void **buffer_ptrs, int *send_head, int nu
 #undef CACHED_NOTIFY_COMBINE_SUPER_NODE
 }
 
+// fp32, k ascending, one final cast: numerically equivalent to a standalone ep_gather, but
+// each contributing rank's partial sum takes one extra bf16 round-trip through its slot.
+template <typename dtype_t, int kConcK, int kTileInt4>
+__forceinline__ __device__ void
+fused_gather_store(int4 *dst, const int4 *x_int4, int hidden_int4, int gather_topk,
+                   int gk_row, float gk_w, int lane_id) {
+    constexpr int kDtypePerInt4 = sizeof(int4) / sizeof(dtype_t);
+    for (int c0 = 0; c0 < hidden_int4; c0 += kTileInt4 * kWarpSize) {
+        float acc[kTileInt4][kDtypePerInt4] = {};
+        for (int k0 = 0; k0 < gather_topk; k0 += kConcK) {
+            int4  stage[kConcK][kTileInt4];
+            int   rows[kConcK];
+            float ws[kConcK];
+#pragma unroll
+            for (int u = 0; u < kConcK; ++u) {
+                const int k = k0 + u;
+                rows[u]     = (k < gather_topk) ? shfl_sync(gk_row, k) : -1;
+                ws[u]       = (k < gather_topk) ? shfl_sync(gk_w, k) : 0.0f;
+            }
+#pragma unroll
+            for (int u = 0; u < kConcK; ++u) {
+                // Skipping the load beats clamping the row and loading anyway (measured 2.1x slower).
+                if (rows[u] < 0)
+                    continue;
+                auto src_ptr = x_int4 + static_cast<int64_t>(rows[u]) * hidden_int4;
+#pragma unroll
+                for (int v = 0; v < kTileInt4; ++v) {
+                    const int c = c0 + v * kWarpSize + lane_id;
+                    if (c < hidden_int4)
+                        stage[u][v] = ld_nc_global(src_ptr + c);
+                }
+            }
+#pragma unroll
+            for (int u = 0; u < kConcK; ++u) {
+                if (rows[u] < 0)
+                    continue;
+#pragma unroll
+                for (int v = 0; v < kTileInt4; ++v) {
+                    if (c0 + v * kWarpSize + lane_id >= hidden_int4)
+                        continue;
+                    auto sv = reinterpret_cast<const dtype_t *>(stage[u] + v);
+#pragma unroll
+                    for (int j = 0; j < kDtypePerInt4; ++j)
+                        acc[v][j] += static_cast<float>(sv[j]) * ws[u];
+                }
+            }
+        }
+#pragma unroll
+        for (int v = 0; v < kTileInt4; ++v) {
+            const int c = c0 + v * kWarpSize + lane_id;
+            if (c >= hidden_int4)
+                continue;
+            int4 out_int4;
+            auto ov = reinterpret_cast<dtype_t *>(&out_int4);
+#pragma unroll
+            for (int j = 0; j < kDtypePerInt4; ++j)
+                ov[j] = static_cast<dtype_t>(acc[v][j]);
+            st_na_global(dst + c, out_int4);
+        }
+    }
+}
+
 template <typename dtype_t, int kNumRanks, int kNumThreads, bool kSuperNode>
 __global__ void __launch_bounds__(kNumThreads, 1)
     combine(dtype_t *recv_x, float *recv_topk_weights, const dtype_t *x, const float *topk_weights,
@@ -1165,6 +1227,184 @@ __global__ void __launch_bounds__(kNumThreads, 1)
                 warp_retired[recv_warp_id] = true;
         }
     }
+}
+
+// Three launches replace the credit-ring sender/receiver pair: send gathers straight into
+// the peer, then a barrier, then reduce sums the per-source-rank slots.
+
+// Same body as intranode::barrier, but that one launches cooperatively (GWS queue); this runs
+// once per combine, so it takes the plain launch.
+template <int kNumRanks>
+__global__ void combine_gather_barrier(int **barrier_signal_ptrs, int rank) {
+    barrier_block<kNumRanks>(barrier_signal_ptrs, rank);
+}
+
+template <typename dtype_t, int kNumRanks, int kNumThreads, int kConcK, int kTileInt4>
+__global__ void __launch_bounds__(kNumThreads, 1)
+combine_gather_send(const dtype_t *x, int x_rows, const int *src_idx,
+                 const int *rank_prefix_matrix, int num_slots, int hidden, int gather_topk,
+                 void **buffer_ptrs, int rank, const int *gather_index,
+                 const int64_t *gather_topk_ids, const float *gather_weights) {
+    const int hidden_int4 = hidden * sizeof(dtype_t) / sizeof(int4);
+    auto      x_int4      = reinterpret_cast<const int4 *>(x);
+
+    constexpr int num_warps   = kNumThreads / kWarpSize;
+    const auto    warp_id     = static_cast<int>(threadIdx.x) / kWarpSize;
+    const auto    lane_id     = get_lane_id();
+    const int     global_warp = static_cast<int>(blockIdx.x) * num_warps + warp_id;
+    const int     total_warps = static_cast<int>(gridDim.x) * num_warps;
+
+    // Partition warps by destination: the recv order is rank-major, so a plain grid-stride
+    // drives only 2-3 of the 7 peer links (52 vs 93 GB/s).
+    const int dst_rank      = global_warp % kNumRanks;
+    const int warps_per_dst = total_warps / kNumRanks;
+    const int warp_in_dst   = global_warp / kNumRanks;
+    const int t_lo          = dst_rank == 0
+                                  ? 0
+                                  : __ldg(rank_prefix_matrix + (dst_rank - 1) * kNumRanks + rank);
+    const int t_hi          = __ldg(rank_prefix_matrix + dst_rank * kNumRanks + rank);
+
+    for (int t = t_lo + warp_in_dst; t < t_hi; t += warps_per_dst) {
+        const int  slot = __ldg(src_idx + t);
+        // `slot` indexes the destination's token count, which the host cannot check; a peer with
+        // more tokens would land past its slot region.
+        EP_DEVICE_ASSERT(slot >= 0 and slot < num_slots);
+        const auto dst  = reinterpret_cast<int4 *>(buffer_ptrs[dst_rank]) +
+                         (static_cast<int64_t>(rank) * num_slots + slot) * hidden_int4;
+
+        const int64_t g_base = static_cast<int64_t>(t) * gather_topk;
+        int           gk_row = -1;
+        float         gk_w   = 0.0f;
+        if (lane_id < gather_topk and __ldg(gather_topk_ids + g_base + lane_id) >= 0) {
+            gk_row = __ldg(gather_index + g_base + lane_id);
+            gk_w   = __ldg(gather_weights + g_base + lane_id);
+            // Upper bound only: a negative row means this k is not ours and the store loop
+            // already skips it. Trapping on that would turn a tolerated miss into a crash.
+            EP_DEVICE_ASSERT(gk_row < x_rows);
+        }
+        fused_gather_store<dtype_t, kConcK, kTileInt4>(dst, x_int4, hidden_int4, gather_topk,
+                                                      gk_row, gk_w, lane_id);
+    }
+    memory_fence();
+}
+
+template <typename dtype_t, int kNumRanks, int kNumThreads>
+__global__ void __launch_bounds__(kNumThreads, 1)
+combine_gather_reduce(dtype_t *recv_x, const dtype_t *bias_0, const dtype_t *bias_1,
+                   const int *send_head, int num_recv_tokens, int num_slots, int hidden,
+                   void **buffer_ptrs, int rank) {
+    constexpr int kDtypePerInt4 = sizeof(int4) / sizeof(dtype_t);
+    const int     hidden_int4   = hidden * sizeof(dtype_t) / sizeof(int4);
+    auto          recv_int4     = reinterpret_cast<int4 *>(recv_x);
+    auto          bias_0_int4   = reinterpret_cast<const int4 *>(bias_0);
+    auto          bias_1_int4   = reinterpret_cast<const int4 *>(bias_1);
+    auto          base          = reinterpret_cast<const int4 *>(buffer_ptrs[rank]);
+
+    constexpr int num_warps   = kNumThreads / kWarpSize;
+    const auto    warp_id     = static_cast<int>(threadIdx.x) / kWarpSize;
+    const auto    lane_id     = get_lane_id();
+    const int     global_warp = static_cast<int>(blockIdx.x) * num_warps + warp_id;
+    const int     total_warps = static_cast<int>(gridDim.x) * num_warps;
+
+    for (int t = global_warp; t < num_recv_tokens; t += total_warps) {
+        // Contributing source ranks, ASCENDING -- the existing receiver's order.
+        int num_src = 0, srcs[kNumRanks];
+#pragma unroll
+        for (int r = 0; r < kNumRanks; ++r)
+            if (__ldg(send_head + static_cast<int64_t>(t) * kNumRanks + r) >= 0)
+                srcs[num_src++] = r;
+
+        for (int i = lane_id; i < hidden_int4; i += kWarpSize) {
+            const int64_t off = static_cast<int64_t>(t) * hidden_int4 + i;
+            int4          b0  = bias_0_int4 != nullptr ? __ldg(bias_0_int4 + off)
+                                                       : make_int4(0, 0, 0, 0);
+            int4          b1  = bias_1_int4 != nullptr ? __ldg(bias_1_int4 + off)
+                                                       : make_int4(0, 0, 0, 0);
+            float         values[kDtypePerInt4];
+            auto          b0v = reinterpret_cast<const dtype_t *>(&b0);
+            auto          b1v = reinterpret_cast<const dtype_t *>(&b1);
+#pragma unroll
+            for (int j = 0; j < kDtypePerInt4; ++j)
+                values[j] = static_cast<float>(b0v[j]) + static_cast<float>(b1v[j]);
+#pragma unroll
+            for (int j = 0; j < kNumRanks; ++j) {
+                if (j >= num_src)
+                    break;
+                int4 rv = __ldg(base + (static_cast<int64_t>(srcs[j]) * num_slots + t) *
+                                               hidden_int4 + i);
+                auto rd = reinterpret_cast<const dtype_t *>(&rv);
+#pragma unroll
+                for (int k = 0; k < kDtypePerInt4; ++k)
+                    values[k] += static_cast<float>(rd[k]);
+            }
+            int4 out_int4;
+            auto ov = reinterpret_cast<dtype_t *>(&out_int4);
+#pragma unroll
+            for (int j = 0; j < kDtypePerInt4; ++j)
+                ov[j] = static_cast<dtype_t>(values[j]);
+            recv_int4[off] = out_int4;
+        }
+    }
+}
+
+void combine_gather(hipDataType type, void *recv_x, const void *x, int x_rows, const void *bias_0,
+                 const void *bias_1, const int *src_idx, const int *rank_prefix_matrix,
+                 const int *send_head, int num_recv_tokens, int num_slots, int hidden,
+                 void **buffer_ptrs, int **barrier_signal_ptrs, int rank, int num_ranks,
+                 hipStream_t stream, const int *gather_index, const int64_t *gather_topk_ids,
+                 const float *gather_weights, int gather_topk) {
+    constexpr int kNumThreads = 256;
+    constexpr int kNumBlocks  = 1024;
+
+    // The send kernel partitions warps by `global_warp % kNumRanks`, so uneven division would
+    // silently drop each peer's tail; a `config.num_sms` grid could break it.
+    EP_HOST_ASSERT((kNumBlocks * (kNumThreads / kWarpSize)) % num_ranks == 0);
+
+#define COMBINE_GATHER_SEND_CASE(dtype, ranks)                                                                \
+    {                                                                                              \
+        SETUP_LAUNCH_CONFIG(kNumBlocks, kNumThreads, stream);                                      \
+        LAUNCH_KERNEL_NON_COOPERATIVE(&cfg,                                                        \
+                                      combine_gather_send<dtype, ranks, kNumThreads, kCombineGatherK,       \
+                                                       kCombineGatherT>,                                 \
+                                      reinterpret_cast<const dtype *>(x), x_rows, src_idx,         \
+                                      rank_prefix_matrix, num_slots, hidden, gather_topk,          \
+                                      buffer_ptrs, rank, gather_index, gather_topk_ids,            \
+                                      gather_weights);                                             \
+    }                                                                                              \
+    break
+#define COMBINE_GATHER_SEND_DTYPE_CASE(dtype)                                                                 \
+    SWITCH_LEGACY_NVL_RANKS_WITH_DTYPE(dtype, COMBINE_GATHER_SEND_CASE);                                                 \
+    break
+    SWITCH_TYPES(COMBINE_GATHER_SEND_DTYPE_CASE);
+#undef COMBINE_GATHER_SEND_DTYPE_CASE
+#undef COMBINE_GATHER_SEND_CASE
+
+#define COMBINE_GATHER_BARRIER_CASE(ranks)                                                                    \
+    {                                                                                              \
+        SETUP_LAUNCH_CONFIG(1, kWarpSize, stream);                                                 \
+        LAUNCH_KERNEL_NON_COOPERATIVE(&cfg, combine_gather_barrier<ranks>, barrier_signal_ptrs,       \
+                                      rank);                                                       \
+    }                                                                                              \
+    break
+    SWITCH_LEGACY_NVL_RANKS(COMBINE_GATHER_BARRIER_CASE);
+#undef COMBINE_GATHER_BARRIER_CASE
+
+#define COMBINE_GATHER_REDUCE_CASE(dtype, ranks)                                                              \
+    {                                                                                              \
+        SETUP_LAUNCH_CONFIG(kNumBlocks, kNumThreads, stream);                                      \
+        LAUNCH_KERNEL_NON_COOPERATIVE(&cfg, combine_gather_reduce<dtype, ranks, kNumThreads>,         \
+                                      reinterpret_cast<dtype *>(recv_x),                           \
+                                      reinterpret_cast<const dtype *>(bias_0),                     \
+                                      reinterpret_cast<const dtype *>(bias_1), send_head,          \
+                                      num_recv_tokens, num_slots, hidden, buffer_ptrs, rank);      \
+    }                                                                                              \
+    break
+#define COMBINE_GATHER_REDUCE_DTYPE_CASE(dtype)                                                               \
+    SWITCH_LEGACY_NVL_RANKS_WITH_DTYPE(dtype, COMBINE_GATHER_REDUCE_CASE);                                               \
+    break
+    SWITCH_TYPES(COMBINE_GATHER_REDUCE_DTYPE_CASE);
+#undef COMBINE_GATHER_REDUCE_DTYPE_CASE
+#undef COMBINE_GATHER_REDUCE_CASE
 }
 
 void combine(hipDataType type, void *recv_x, float *recv_topk_weights, const void *x,
