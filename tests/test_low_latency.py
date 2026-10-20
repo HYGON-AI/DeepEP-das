@@ -366,6 +366,7 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                              seed=seed)
         for _ in range(20):
             assert test_main(num_tokens,
+                             max_num_tokens,
                              hidden,
                              num_experts,
                              num_topk,

@@ -180,7 +180,9 @@ __device__ __forceinline__ void unpack2(const dtype_b_t& packed, dtype_a_t& x, d
 
 template <int kNumThreads> __launch_bounds__(kNumThreads, 1)
 __global__ void clean_low_latency_buffer(int64_t* clean_0, int num_clean_int_0,
-                                         int64_t* clean_1, int num_clean_int_1) {
+                                         int64_t* clean_1, int num_clean_int_1,
+                                         int64_t* clean_node_0, int num_clean_node_int_0,
+                                         int64_t* clean_node_1, int num_clean_node_int_1) {
     // Barrier before cleaning (in case of unfinished chunked EP)
     if (threadIdx.x == 0)
         internode::shmem_device_barrier_all();
@@ -193,6 +195,10 @@ __global__ void clean_low_latency_buffer(int64_t* clean_0, int num_clean_int_0,
     #pragma unroll
     for (int i = thread_id; i < num_clean_int_1; i += kNumThreads)
         clean_1[i] = 0;
+    for (int i = thread_id; i < num_clean_node_int_0; i += kNumThreads)
+        clean_node_0[i] = 0;
+    for (int i = thread_id; i < num_clean_node_int_1; i += kNumThreads)
+        clean_node_1[i] = 0;
 
     // Barrier after cleaning (make sure low-latency mode work
     if (threadIdx.x == 0)
@@ -201,12 +207,15 @@ __global__ void clean_low_latency_buffer(int64_t* clean_0, int num_clean_int_0,
 
 void clean_low_latency_buffer(int64_t* clean_0, int num_clean_int_0,
                               int64_t* clean_1, int num_clean_int_1,
-                              hipStream_t stream) {
+                              hipStream_t stream,
+                              int64_t* clean_node_0, int num_clean_node_int_0,
+                              int64_t* clean_node_1, int num_clean_node_int_1) {
     constexpr int kNumThreads = 256;
 
     SETUP_LAUNCH_CONFIG(1, kNumThreads, stream);
     LAUNCH_KERNEL_NON_COOPERATIVE(&cfg, clean_low_latency_buffer<kNumThreads>,
-                  clean_0, num_clean_int_0, clean_1, num_clean_int_1);
+                  clean_0, num_clean_int_0, clean_1, num_clean_int_1,
+                  clean_node_0, num_clean_node_int_0, clean_node_1, num_clean_node_int_1);
 }
 
 __device__ __forceinline__ void 

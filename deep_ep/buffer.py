@@ -990,7 +990,7 @@ class Buffer:
 
     def clean_low_latency_buffer(
         self, num_max_dispatch_tokens_per_rank: int, hidden: int, num_experts: int,
-        quant_group_size: int = 0
+        quant_group_size: int = 0, num_topk: int = 8
     ) -> None:
         """
         As low-latency kernels require part of the buffer to be zero-initialized, so it is vital to clean the buffer
@@ -1003,9 +1003,11 @@ class Buffer:
             hidden: the hidden dimension of each token.
             num_experts: the number of all experts.
             quant_group_size: the group size if use quant.
+            num_topk: the top-k used by the following low-latency dispatch/combine. Must match, because the
+                layered low-latency buffer layout depends on it.
         """
         self.runtime.clean_low_latency_buffer(
-            num_max_dispatch_tokens_per_rank, hidden, num_experts, quant_group_size
+            num_max_dispatch_tokens_per_rank, hidden, num_experts, quant_group_size, num_topk
         )
 
     def _resolve_low_latency_route(

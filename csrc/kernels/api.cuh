@@ -35,6 +35,8 @@ void free(void *ptr_xdp, void *ptr_hdp);
 
 void barrier();
 
+bool has_rdma_atomic();
+
 void finalize();
 
 } // namespace internode
@@ -155,7 +157,7 @@ void dispatch(void *recv_x, float *recv_x_scales, int64_t *recv_topk_idx, float 
               int num_max_rdma_chunked_recv_tokens, void **buffer_ptrs,
               int num_max_nvl_chunked_send_tokens, int num_max_nvl_chunked_recv_tokens, int rank,
               int num_ranks, bool is_cached_dispatch, hipStream_t stream, int num_channels,
-              bool low_latency_mode);
+              bool low_latency_mode, bool rdma_atomic_set = false);
 
 void cached_notify(int hidden_int4, int num_scales, int num_topk_idx, int num_topk_weights,
                    int num_ranks, int num_channels, int num_combined_tokens,
@@ -175,7 +177,8 @@ void combine(hipDataType type, void *combined_x, float *combined_topk_weights,
              int hidden, int num_topk, void *rdma_buffer_ptr, void *rdma_buffer_ptr_hdp, int num_max_rdma_chunked_send_tokens,
              int num_max_rdma_chunked_recv_tokens, void **buffer_ptrs,
              int num_max_nvl_chunked_send_tokens, int num_max_nvl_chunked_recv_tokens, int rank,
-             int num_ranks, hipStream_t stream, int num_channels, bool low_latency_mode);
+             int num_ranks, hipStream_t stream, int num_channels, bool low_latency_mode,
+             bool rdma_atomic_set = false);
 
 } // namespace internode
 
@@ -200,7 +203,9 @@ float measure_layered_plan(
 
 void clean_low_latency_buffer(int64_t* clean_0, int num_clean_int_0,
                                 int64_t* clean_1, int num_clean_int_1,
-                                hipStream_t stream);
+                                hipStream_t stream,
+                                int64_t* clean_node_0 = nullptr, int num_clean_node_int_0 = 0,
+                                int64_t* clean_node_1 = nullptr, int num_clean_node_int_1 = 0);
 
 void dispatch(void* packed_recv_x, void* packed_recv_x_scales,
                 int* packed_recv_src_info, int64_t* packed_recv_layout_range,

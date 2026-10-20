@@ -74,6 +74,14 @@ __host__ inline int shmem_my_pe(){
     return rocshmem::rocshmem_my_pe();
 }
 
+__host__ inline bool shmem_has_rdma_atomic() {
+#if defined(GDA_XSC)
+    return rocshmem::rocshmem_gda_has_rdma_atomic() != 0;
+#else
+    return true;
+#endif
+}
+
 __host__ inline void shmem_free(void *ptr_xdp, void *ptr_hdp){
     rocshmem::rocshmem_free(ptr_xdp, ptr_hdp);
 }
@@ -120,6 +128,10 @@ __device__ inline void shmemx_int8_put_nbi_warp(
 
 __device__ inline void shmem_signal_op_add(uint64_t *dest, uint64_t value, int pe) {
     rocshmem::rocshmem_ulong_atomic_add(dest, value, pe);
+}
+
+__device__ inline void shmem_signal_op_set(uint64_t *dest, uint64_t value, int pe) {
+    rocshmem::rocshmem_ulong_atomic_set(dest, value, pe);
 }
 
 __device__ inline void shmem_long_atomic_add(
@@ -175,6 +187,11 @@ __device__ inline void shmem_ctx_quiet(shmem_ctx_t ctx) {
 __device__ inline void shmem_ctx_ulong_atomic_add(
     shmem_ctx_t ctx, uint64_t *dest, uint64_t value, int pe) {
     rocshmem::rocshmem_ctx_ulong_atomic_add(ctx, dest, value, pe);
+}
+
+__device__ inline void shmem_ctx_ulong_atomic_set(
+    shmem_ctx_t ctx, uint64_t *dest, uint64_t value, int pe) {
+    rocshmem::rocshmem_ctx_ulong_atomic_set(ctx, dest, value, pe);
 }
 
 __device__ inline void shmem_ctx_long_atomic_add(
@@ -247,6 +264,10 @@ __host__ inline int shmem_my_pe(){
     return dushmem_my_pe();
 }
 
+__host__ inline bool shmem_has_rdma_atomic() {
+    return true;
+}
+
 __host__ inline void shmem_free(void *ptr){
     dushmem_free(ptr);
 }
@@ -289,6 +310,11 @@ __device__ inline void shmemx_int8_put_nbi_warp(
 __device__ inline void shmem_signal_op_add(
     uint64_t *dest, uint64_t value, int pe) {
     dushmemx_signal_op(dest, value, DUSHMEM_SIGNAL_ADD, pe);
+}
+
+__device__ inline void shmem_signal_op_set(
+    uint64_t *dest, uint64_t value, int pe) {
+    dushmemx_signal_op(dest, value, DUSHMEM_SIGNAL_SET, pe);
 }
 
 __device__ inline void shmem_ulong_atomic_add(

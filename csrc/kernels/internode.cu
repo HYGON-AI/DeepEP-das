@@ -24,6 +24,30 @@ namespace deep_ep {
 
 namespace internode {
 
+#if !defined(FORCE_DUSHMEM_API) && !defined(ROCM_DISABLE_CTX)
+__device__ __forceinline__ void update_remote_rdma_counter(shmem_ctx_t ctx, bool rdma_atomic_set,
+                                                           uint64_t *remote_counter,
+                                                           uint64_t delta, uint64_t cumulative,
+                                                           int dst_pe) {
+    if (rdma_atomic_set)
+        shmem_ctx_ulong_atomic_set(ctx, remote_counter, cumulative, dst_pe);
+    else
+        shmem_ctx_ulong_atomic_add(ctx, remote_counter, delta, dst_pe);
+}
+#define UPDATE_REMOTE_RDMA_COUNTER(...) update_remote_rdma_counter(ctx, __VA_ARGS__)
+#else
+__device__ __forceinline__ void update_remote_rdma_counter(bool rdma_atomic_set,
+                                                           uint64_t *remote_counter,
+                                                           uint64_t delta, uint64_t cumulative,
+                                                           int dst_pe) {
+    if (rdma_atomic_set)
+        shmem_signal_op_set(remote_counter, cumulative, dst_pe);
+    else
+        shmem_signal_op_add(remote_counter, delta, dst_pe);
+}
+#define UPDATE_REMOTE_RDMA_COUNTER(...) update_remote_rdma_counter(__VA_ARGS__)
+#endif
+
 extern shmem_team_t cpu_rdma_team;
 
 struct SourceMeta {
@@ -406,7 +430,7 @@ dispatch(int4 *recv_x, float *recv_x_scales, int64_t *recv_topk_idx, float *recv
         int scale_hidden_stride, void *rdma_buffer_ptr, void *rdma_buffer_ptr_hdp, int num_max_rdma_chunked_send_tokens,
         int num_max_rdma_chunked_recv_tokens, void **buffer_ptrs,
         int num_max_nvl_chunked_send_tokens, int num_max_nvl_chunked_recv_tokens, int rank,
-        int num_ranks) {
+        int num_ranks, bool rdma_atomic_set) {
     enum class WarpRole {
         kRDMASender,
         kRDMASenderCoordinator,
@@ -707,12 +731,9 @@ dispatch(int4 *recv_x, float *recv_x_scales, int64_t *recv_topk_idx, float *recv
                 if(lane_id == dst_rdma_rank) {
                     last_issued_tail += num_tokens_to_issue;
                     num_tokens_to_send -= num_tokens_to_issue;
-#if !defined(FORCE_DUSHMEM_API) && !defined(ROCM_DISABLE_CTX)
-                    shmem_ctx_ulong_atomic_add(ctx,
-#else
-                    shmem_signal_op_add(
-#endif
-                        rdma_channel_tail.buffer(rdma_rank), num_tokens_to_issue,
+                    UPDATE_REMOTE_RDMA_COUNTER(
+                        rdma_atomic_set, rdma_channel_tail.buffer(rdma_rank),
+                        static_cast<uint64_t>(num_tokens_to_issue), static_cast<uint64_t>(last_issued_tail),
                         translate_dst_rdma_rank<kLowLatencyMode>(dst_rdma_rank, nvl_rank));
                 }
             }
@@ -909,12 +930,9 @@ dispatch(int4 *recv_x, float *recv_x_scales, int64_t *recv_topk_idx, float *recv
             }
 
             if(min_head != std::numeric_limits<int>::max() && min_head >= last_head + num_max_rdma_chunked_send_tokens && lane_id < kNumRDMARanks){
-#if !defined(FORCE_DUSHMEM_API) && !defined(ROCM_DISABLE_CTX)
-                shmem_ctx_ulong_atomic_add(ctx,
-#else
-                shmem_signal_op_add(
-#endif
-                    rdma_channel_head.buffer(rdma_rank), min_head - last_head,
+                UPDATE_REMOTE_RDMA_COUNTER(
+                    rdma_atomic_set, rdma_channel_head.buffer(rdma_rank),
+                    static_cast<uint64_t>(min_head - last_head), static_cast<uint64_t>(min_head),
                     translate_dst_rdma_rank<kLowLatencyMode>(lane_id, nvl_rank));
                 last_head = min_head;
             }
@@ -1029,7 +1047,7 @@ void dispatch(void *recv_x, float *recv_x_scales, int64_t *recv_topk_idx, float 
               int num_max_rdma_chunked_recv_tokens, void **buffer_ptrs,
               int num_max_nvl_chunked_send_tokens, int num_max_nvl_chunked_recv_tokens, int rank,
               int num_ranks, bool is_cached_dispatch, hipStream_t stream, int num_channels,
-              bool low_latency_mode) {
+              bool low_latency_mode, bool rdma_atomic_set) {
     constexpr int kNumDispatchRDMASenderWarps = 7;
     // Make sure never OOB
     EP_HOST_ASSERT(static_cast<int64_t>(num_scales) * scale_hidden_stride < std::numeric_limits<int>::max());
@@ -1053,7 +1071,8 @@ void dispatch(void *recv_x, float *recv_x_scales, int64_t *recv_topk_idx, float 
             recv_gbl_rank_prefix_sum, is_token_in_rank, num_tokens, hidden_int4, num_scales,       \
             num_topk, num_experts, scale_token_stride, scale_hidden_stride, rdma_buffer_ptr, rdma_buffer_ptr_hdp,       \
             num_max_rdma_chunked_send_tokens, num_max_rdma_chunked_recv_tokens, buffer_ptrs,       \
-            num_max_nvl_chunked_send_tokens, num_max_nvl_chunked_recv_tokens, rank, num_ranks);    \
+            num_max_nvl_chunked_send_tokens, num_max_nvl_chunked_recv_tokens, rank, num_ranks,     \
+            rdma_atomic_set);                                                                      \
     }                                                                                              \
     break
 
@@ -1288,7 +1307,7 @@ combine(int4 *combined_x, float *combined_topk_weights, const bool *is_combined_
             int hidden, int num_topk, void *rdma_buffer_ptr, void *rdma_buffer_ptr_hdp, int num_max_rdma_chunked_send_tokens,
             int num_max_rdma_chunked_recv_tokens, void **buffer_ptrs,
             int num_max_nvl_chunked_send_tokens, int num_max_nvl_chunked_recv_tokens, int rank,
-            int num_ranks) {
+            int num_ranks, bool rdma_atomic_set) {
     enum class WarpRole {
         kNVLSender,
         kNVLAndRDMAForwarder,
@@ -1647,12 +1666,9 @@ combine(int4 *combined_x, float *combined_topk_weights, const bool *is_combined_
                     // Write new RDMA tail
                     syncwarp();
                     if(lane_id == 0) {
-#if !defined(FORCE_DUSHMEM_API) && !defined(ROCM_DISABLE_CTX)
-                        shmem_ctx_ulong_atomic_add(ctx,
-#else
-                        shmem_signal_op_add(
-#endif
-                            rdma_channel_tail.buffer(rdma_rank), num_chunked_tokens,
+                        UPDATE_REMOTE_RDMA_COUNTER(
+                            rdma_atomic_set, rdma_channel_tail.buffer(rdma_rank),
+                            static_cast<uint64_t>(num_chunked_tokens), static_cast<uint64_t>(token_end_idx),
                             translate_dst_rdma_rank<kLowLatencyMode>(dst_rdma_rank, nvl_rank));
                     }
                 }
@@ -1804,12 +1820,9 @@ combine(int4 *combined_x, float *combined_topk_weights, const bool *is_combined_
                             min_head = min(min_head, rdma_receiver_rdma_head[i][dst_rdma_rank]);
 
                     if (min_head != std::numeric_limits<int>::max() and min_head >= last_rdma_head + num_max_rdma_chunked_send_tokens and lane_id < kNumRDMARanks) {
-#if !defined(FORCE_DUSHMEM_API) && !defined(ROCM_DISABLE_CTX)
-                        shmem_ctx_ulong_atomic_add(ctx,
-#else
-                        shmem_signal_op_add(
-#endif
-                            rdma_channel_head.buffer(rdma_rank), min_head - last_rdma_head,
+                        UPDATE_REMOTE_RDMA_COUNTER(
+                            rdma_atomic_set, rdma_channel_head.buffer(rdma_rank),
+                            static_cast<uint64_t>(min_head - last_rdma_head), static_cast<uint64_t>(min_head),
                             translate_dst_rdma_rank<kLowLatencyMode>(dst_rdma_rank, nvl_rank));
 
                         last_rdma_head = min_head;
@@ -1835,7 +1848,8 @@ void combine(hipDataType type, void *combined_x, float *combined_topk_weights,
              int hidden, int num_topk, void *rdma_buffer_ptr, void *rdma_buffer_ptr_hdp, int num_max_rdma_chunked_send_tokens,
              int num_max_rdma_chunked_recv_tokens, void **buffer_ptrs,
              int num_max_nvl_chunked_send_tokens, int num_max_nvl_chunked_recv_tokens, int rank,
-             int num_ranks, hipStream_t stream, int num_channels, bool low_latency_mode) {
+             int num_ranks, hipStream_t stream, int num_channels, bool low_latency_mode,
+             bool rdma_atomic_set) {
     constexpr int kNumCombineForwarderWarps = 8;
 
 #define COMBINE_LAUNCH_CASE(num_rdma_ranks)                                                        \
@@ -1852,7 +1866,8 @@ void combine(hipDataType type, void *combined_x, float *combined_topk_weights,
             rdma_channel_prefix_matrix, rdma_rank_prefix_sum, gbl_channel_prefix_matrix,           \
             num_tokens, num_combined_tokens, hidden, num_topk, rdma_buffer_ptr, rdma_buffer_ptr_hdp,                   \
             num_max_rdma_chunked_send_tokens, num_max_rdma_chunked_recv_tokens, buffer_ptrs,       \
-            num_max_nvl_chunked_send_tokens, num_max_nvl_chunked_recv_tokens, rank, num_ranks);    \
+            num_max_nvl_chunked_send_tokens, num_max_nvl_chunked_recv_tokens, rank, num_ranks,     \
+            rdma_atomic_set);                                                                      \
     }                                                                                              \
     break
 

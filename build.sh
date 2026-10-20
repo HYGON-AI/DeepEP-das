@@ -31,6 +31,8 @@ PYTHON_PLATLIB=$(python3 -c "from sysconfig import get_paths; print(get_paths()[
 USE_NVSHMEM=OFF
 USE_ROCSHMEM=OFF
 BUILD_SHCA=OFF # if set, compile u17 shca, else compile u16 lid for mlx and shca.
+BUILD_XSC=OFF  # if set, compile rocshmem for Yunsilicon xscale (MS200s) NIC, which has no RDMA atomics.
+BUILD_ALL_NIC=OFF  # if set, compile mlx5 + shca(u16 lid) + xsc in one package, select by ROCSHMEM_GDA_PROVIDER at runtime.
 ROCM_DISABLE_CTX=OFF
 ROCM_DISABLE_MULTIQP=OFF
 # 解析命令行参数
@@ -45,6 +47,12 @@ for arg in "$@"; do
         BUILD_SHCA=ON)
             BUILD_SHCA=ON
             ;;
+        BUILD_XSC=ON)
+            BUILD_XSC=ON
+            ;;
+        BUILD_ALL_NIC=ON)
+            BUILD_ALL_NIC=ON
+            ;;
         ROCM_DISABLE_CTX=ON)
             ROCM_DISABLE_CTX=ON
             ;;
@@ -52,7 +60,7 @@ for arg in "$@"; do
             ROCM_DISABLE_MULTIQP=ON
             ;;
         *)
-            echo "Usage: ./build.sh rocshmem [ROCM_DISABLE_CTX=ON] [ROCM_DISABLE_MULTIQP=ON] / ./build.sh dushmem"
+            echo "Usage: ./build.sh rocshmem [BUILD_SHCA=ON|BUILD_XSC=ON|BUILD_ALL_NIC=ON] [ROCM_DISABLE_CTX=ON] [ROCM_DISABLE_MULTIQP=ON] / ./build.sh dushmem"
             exit 1
             ;;
     esac
@@ -100,6 +108,12 @@ echo "Current $DETECTED_ARCH"
 echo "USE_NVSHMEM=$USE_NVSHMEM"
 echo "USE_ROCSHMEM=$USE_ROCSHMEM"
 echo "BUILD_SHCA=$BUILD_SHCA"
+echo "BUILD_XSC=$BUILD_XSC"
+echo "BUILD_ALL_NIC=$BUILD_ALL_NIC"
+if [ "$BUILD_ALL_NIC" == "ON" ] && { [ "$BUILD_XSC" == "ON" ] || [ "$BUILD_SHCA" == "ON" ]; }; then
+    echo "BUILD_ALL_NIC=ON cannot be combined with BUILD_XSC=ON / BUILD_SHCA=ON" >&2
+    exit 1
+fi
 echo "ROCM_DISABLE_CTX=$ROCM_DISABLE_CTX"
 echo "ROCM_DISABLE_MULTIQP=$ROCM_DISABLE_MULTIQP"
 
@@ -127,11 +141,17 @@ build_rocshmem()
             "-DGPU_TARGETS=$rocshmem_gpu_targets"
         )
     fi
-    if [ "$BUILD_SHCA" == "ON" ]; then
+    if [ "$BUILD_ALL_NIC" == "ON" ]; then
+        bash ../scripts/build_configs/gda_mlx5_shca_xsc "${rocshmem_target_args[@]}"
+        echo "编译MLX+SHCA+XSC rocshmem 成功（运行时用 ROCSHMEM_GDA_PROVIDER 选择）"
+    elif [ "$BUILD_XSC" == "ON" ]; then
+        bash ../scripts/build_configs/gda_xsc "${rocshmem_target_args[@]}"
+        echo "编译XSC rocshmem 成功"
+    elif [ "$BUILD_SHCA" == "ON" ]; then
         bash ../scripts/build_configs/gda_shca "${rocshmem_target_args[@]}"
         echo "编译SHCA rocshmem 成功"
     else
-        bash ../scripts/build_configs/gda_mlx5_shca "-DU16_LID=ON ${rocshmem_target_args[@]}"
+        bash ../scripts/build_configs/gda_mlx5 "${rocshmem_target_args[@]}"
         echo "编译MLX rocshmem 成功"
     fi
     cd "$src_path"
@@ -155,6 +175,11 @@ if [ "$USE_ROCSHMEM" == "ON" ]; then
     fi
     if [ "$ROCM_DISABLE_MULTIQP" == "ON" ]; then
         COMPILE_OPTIONS="-DROCM_DISABLE_MULTIQP $COMPILE_OPTIONS"
+    fi
+    if [ "$BUILD_XSC" == "ON" ]; then
+        # 只编 xsc：MS200s 无 RDMA atomic，normal 模式 head/tail 固定写累计值。
+        # BUILD_ALL_NIC 不加该宏：由 Buffer 在 rocSHMEM init 后按实际 provider 决定（见 Buffer::rdma_atomic_set）
+        COMPILE_OPTIONS="-DDEEPEP_NO_RDMA_ATOMIC $COMPILE_OPTIONS"
     fi
     SHMEM_LINK_OPTIONS=${SHMEM_LINK_OPTIONS:="-Wl,-rpath,${SHMEM_INSTALL_PREFIX}/lib/ -l:librocshmem.a"}
 fi

@@ -428,6 +428,11 @@ void Buffer::sync(const std::vector<int>                                &device_
         auto num_dushmem_ranks = low_latency_mode ? num_ranks : num_rdma_ranks;
         EP_HOST_ASSERT(dushmem_rank == internode::init(root_unique_id, dushmem_rank, num_dushmem_ranks, low_latency_mode));
         internode::barrier();
+#if defined(DEEPEP_NO_RDMA_ATOMIC)
+        rdma_atomic_set = true;
+#else
+        rdma_atomic_set = !internode::has_rdma_atomic();
+#endif
 
         // Allocate
         std::pair<void*, void*> result = internode::alloc(num_rdma_bytes, NUM_BUFFER_ALIGNMENT_BYTES);
@@ -1411,7 +1416,7 @@ Buffer::internode_dispatch(const torch::Tensor &x, const std::optional<torch::Te
         config.num_max_rdma_chunked_send_tokens, config.num_max_rdma_chunked_recv_tokens,
         buffer_ptrs_gpu, config.num_max_nvl_chunked_send_tokens,
         config.num_max_nvl_chunked_recv_tokens, rank, num_ranks, cached_mode, comm_stream,
-        num_channels, low_latency_mode);
+        num_channels, low_latency_mode, rdma_atomic_set);
 
     // Wait streams
     std::optional<EventHandle> event;
@@ -1589,7 +1594,7 @@ Buffer::internode_combine(
         num_topk, rdma_buffer_ptr, rdma_buffer_ptr_hdp, config.num_max_rdma_chunked_send_tokens,
         config.num_max_rdma_chunked_recv_tokens, buffer_ptrs_gpu,
         config.num_max_nvl_chunked_send_tokens, config.num_max_nvl_chunked_recv_tokens, rank,
-        num_ranks, comm_stream, num_channels, low_latency_mode);
+        num_ranks, comm_stream, num_channels, low_latency_mode, rdma_atomic_set);
 
     // Wait streams
     std::optional<EventHandle> event;
@@ -1626,26 +1631,39 @@ Buffer::internode_combine(
 
 void Buffer::clean_low_latency_buffer(int num_max_dispatch_tokens_per_rank,
                                       int hidden, int num_experts,
-                                      int quant_group_size) {
+                                      int quant_group_size, int num_topk) {
     EP_HOST_ASSERT(low_latency_mode);
 
-    auto layout = LowLatencyLayout(rdma_buffer_ptr, rdma_buffer_ptr_hdp, num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts, 
+    auto layout = LowLatencyLayout(rdma_buffer_ptr, rdma_buffer_ptr_hdp, num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts,
                                    quant_group_size, enable_ll_layered_opt,
                                    ll_layered_opt_token_nums_threshold,
-                                   /*num_topk=*/8);
+                                   num_topk);
     auto clean_meta_0 = layout.buffers[0].clean_meta();
     auto clean_meta_1 = layout.buffers[1].clean_meta();
+
+    std::pair<int64_t*, int> clean_node_meta_0 = {nullptr, 0};
+    std::pair<int64_t*, int> clean_node_meta_1 = {nullptr, 0};
+    if (enable_ll_layered_opt) {
+        clean_node_meta_0 = layout.buffers[0].clean_node_meta();
+        clean_node_meta_1 = layout.buffers[1].clean_node_meta();
+    }
 
     auto check_boundary = [=](void* ptr, size_t num_bytes) {
         auto offset = reinterpret_cast<int64_t>(ptr) - reinterpret_cast<int64_t>(rdma_buffer_ptr);
         EP_HOST_ASSERT(0 <= offset and offset + num_bytes <= num_rdma_bytes);
     };
-    check_boundary(clean_meta_0.first, clean_meta_0.second * sizeof(int));
-    check_boundary(clean_meta_1.first, clean_meta_1.second * sizeof(int));
+    check_boundary(clean_meta_0.first, clean_meta_0.second * sizeof(int64_t));
+    check_boundary(clean_meta_1.first, clean_meta_1.second * sizeof(int64_t));
+    if (enable_ll_layered_opt) {
+        check_boundary(clean_node_meta_0.first, clean_node_meta_0.second * sizeof(int64_t));
+        check_boundary(clean_node_meta_1.first, clean_node_meta_1.second * sizeof(int64_t));
+    }
 
     internode_ll::clean_low_latency_buffer(clean_meta_0.first, clean_meta_0.second,
                                            clean_meta_1.first, clean_meta_1.second,
-                                           get_current_torch_stream());
+                                           get_current_torch_stream(),
+                                           clean_node_meta_0.first, clean_node_meta_0.second,
+                                           clean_node_meta_1.first, clean_node_meta_1.second);
 }
 
 std::tuple<torch::Tensor, std::optional<torch::Tensor>, torch::Tensor, torch::Tensor, std::optional<torch::Tensor>, std::optional<torch::Tensor>, std::optional<torch::Tensor>, std::optional<torch::Tensor>, std::optional<torch::Tensor>, torch::Tensor, std::optional<EventHandle>, std::optional<std::function<void()>>>

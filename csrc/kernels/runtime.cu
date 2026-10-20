@@ -96,6 +96,10 @@ void barrier() {
     shmem_barrier_all();
 }
 
+bool has_rdma_atomic() {
+    return shmem_has_rdma_atomic();
+}
+
 void finalize() {
     if (cpu_rdma_team != EP_SHMEM_TEAM_INVALID) {
         shmem_team_destroy(cpu_rdma_team);

@@ -272,7 +272,7 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
 
     # Test compatibility with low latency functions
     if test_ll_compatibility:
-        buffer.clean_low_latency_buffer(ll_num_tokens, ll_hidden, ll_num_experts)
+        buffer.clean_low_latency_buffer(ll_num_tokens, ll_hidden, ll_num_experts, num_topk=ll_num_topk)
         test_low_latency.test_main(ll_num_tokens, ll_num_tokens, ll_hidden, ll_num_experts, ll_num_topk, rank, num_ranks, group, buffer, seed=1)
 
     # Destroy the buffer runtime and communication group
