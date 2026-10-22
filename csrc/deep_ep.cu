@@ -162,6 +162,14 @@ Buffer::Buffer(int rank, int num_ranks, int64_t num_nvl_bytes, int64_t num_rdma_
 
     // Get ranks
     CUDA_CHECK(hipGetDevice(&device_id));
+
+    // `barrier_block` protocol: store-only epochs avoid remote P2P atomics, which some platforms
+    // drop between GPU groups (e.g. HSL groups bridged over PCIe across root complexes)
+    {
+        const char* env = std::getenv("DEEPEP_STORE_ONLY_BARRIER");
+        const bool store_only = env != nullptr and std::string(env) != "0" and std::string(env) != "";
+        intranode::set_store_only_barrier(store_only);
+    }
     if (normal_mnnvl) {
         rdma_rank = 0;
         nvl_rank = rank;

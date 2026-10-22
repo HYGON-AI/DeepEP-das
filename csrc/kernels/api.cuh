@@ -15,6 +15,10 @@ namespace intranode {
 
 void barrier(int **barrier_signal_ptrs, int rank, int num_ranks, hipStream_t stream);
 
+// Selects the `barrier_block` protocol on the current device: remote atomics (default) or
+// store-only epochs, for platforms that drop P2P AtomicOps between GPU groups.
+void set_store_only_barrier(bool enable);
+
 } // namespace intranode
 
 // Internode runtime

@@ -454,6 +454,11 @@ __forceinline__ __device__ int get_emulated_lane_id() {
     return lane_id;
 }
 
+// Set once per process by `intranode::set_store_only_barrier` (env DEEPEP_STORE_ONLY_BARRIER).
+// All ranks of a node must use the same mode: the two protocols interpret the signal slots
+// differently.
+extern __device__ int deepep_store_only_barrier;
+
 template <int kNumRanks, bool kSyncOnly = false>
 __forceinline__ __device__ void barrier_block(int **barrier_signal_ptrs, int rank) {
     auto thread_id = static_cast<int>(threadIdx.x);
@@ -463,6 +468,38 @@ __forceinline__ __device__ void barrier_block(int **barrier_signal_ptrs, int ran
     if constexpr (not kSyncOnly) {
         memory_fence();
         __syncthreads();
+    }
+
+    if (deepep_store_only_barrier) {
+        EP_DEVICE_ASSERT(kNumRanks <= blockDim.x and kNumRanks <= kWarpSize);
+
+        // Store-only barrier: `peer[i][rank]` is written by `rank` alone, so no remote atomics
+        // are needed (P2P AtomicOps may not route across root complexes). `own[rank]` is the
+        // epoch.
+        if (thread_id < kWarpSize) {
+            int epoch =
+                thread_id == 0 ? ld_volatile_global(barrier_signal_ptrs[rank] + rank) + 1 : 0;
+            epoch = __shfl(epoch, 0);
+            if (thread_id < kNumRanks)
+                st_release_sys_global(barrier_signal_ptrs[thread_id] + rank, epoch);
+
+            auto start_time = clock64();
+            while (true) {
+                auto value = thread_id < kNumRanks
+                                 ? ld_acquire_sys_global(barrier_signal_ptrs[rank] + thread_id)
+                                 : epoch;
+                if (__all_sync(kFullWarpMask, value >= epoch))
+                    break;
+                if (clock64() - start_time > NUM_TIMEOUT_CYCLES and thread_id < kNumRanks) {
+                    printf("DeepEP timeout check failed: rank = %d, thread = %d, value = %d, "
+                           "epoch = %d\n",
+                           rank, thread_id, value, epoch);
+                    trap();
+                }
+            }
+        }
+        __syncthreads();
+        return;
     }
 
     // Add self-ranks, sub other ranks

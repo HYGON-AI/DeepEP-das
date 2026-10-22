@@ -12,9 +12,16 @@
 
 namespace deep_ep {
 
+__device__ int deepep_store_only_barrier = 0;
+
 namespace intranode {
 
-template <int kNumRanks> 
+void set_store_only_barrier(bool enable) {
+    const int value = enable ? 1 : 0;
+    CUDA_CHECK(hipMemcpyToSymbol(HIP_SYMBOL(deepep_store_only_barrier), &value, sizeof(value)));
+}
+
+template <int kNumRanks>
 __global__ void barrier(int **barrier_signal_ptrs, int rank) {
     barrier_block<kNumRanks>(barrier_signal_ptrs, rank);
 }
