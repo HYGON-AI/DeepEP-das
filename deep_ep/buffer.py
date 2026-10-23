@@ -117,7 +117,15 @@ class Buffer:
             num_rdma_bytes = 0
             self.num_rdma_bytes = 0
         if lowl_mnnvl:
-            os.environ["ROCSHMEM_BACKEND"] = "ipc"
+            mnvl_npes = _get_env_int("ROCSHMEM_IPC_MNVL_NPES", 32)
+            if self.group_size <= mnvl_npes:
+                os.environ["ROCSHMEM_BACKEND"] = "ipc"
+            else:
+                assert self.group_size % mnvl_npes == 0, \
+                    f"EP size {self.group_size} must be a multiple of ROCSHMEM_IPC_MNVL_NPES ({mnvl_npes})"
+                assert not enable_ll_layered_opt, \
+                    "layered low-latency kernels assume 8 GPUs per node, unsupported with multi super node MNVL"
+                os.environ.setdefault("ROCSHMEM_BACKEND", "gda")
 
         self.runtime = deep_ep_cpp.Buffer(
             self.rank,
@@ -169,6 +177,7 @@ class Buffer:
                 os.environ["ROCSHMEM_HEAP_SIZE"] = str(_get_rocshmem_heap_size(self.num_rdma_bytes))
             if self.group_size <= 8 and os.environ.get("ROCSHMEM_BACKEND") is None:
                 os.environ["ROCSHMEM_BACKEND"] = "ipc"
+                assert not enable_ll_layered_opt, "layered low-latency kernels unsupported with intranode"
 
             # Synchronize using the root ID
             dushmem_unique_ids = [

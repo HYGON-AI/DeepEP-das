@@ -61,3 +61,88 @@ bash run_test.sh 4 3 <lowl|norm>    # 机器 D
 ### 低延迟压测
 
 低延迟模式可加 `--pressure-test` 参数压测（在 test_low_latency.py 里）。
+
+## 三、超节点测试（run_super_node.sh）
+
+超节点内的卡之间通过 fabric 显存直接互访（rocSHMEM IPC MNVL），超节点之间只能走 shca 网卡 RDMA（rocSHMEM GDA）。
+每台机器 4 张卡，每台机器启动一个 torchrun（`--nproc-per-node=1 --num-processes 4`）。
+
+### 3.1 准备
+
+- 每台机器进同一个容器、同一份代码，在 `tests/` 目录下执行。
+- 设置主节点地址和端口（默认 127.0.0.1:12345，换集群必须改）：
+  `export MASTER_ADDR=<node-rank 0 的 ip> MASTER_PORT=<空闲端口>`
+- 通信网卡名默认 em2，不同机器名字不同时（如 p7 节点是 eno2）要设：
+  `export NCCL_SOCKET_IFNAME=eno2 GLOO_SOCKET_IFNAME=eno2`
+- 若没装 deep_ep 包：`export PYTHONPATH=$(pwd)/../`
+- node-rank 必须按超节点连续编号：超节点 A 的机器在前，超节点 B 的机器在后。
+
+### 3.2 三种模式
+
+| 模式 | 适用场景 | 通信方式 |
+|---|---|---|
+| `lowl` | 低延迟，所有卡在同一个超节点 | 全部走 fabric（ipc 后端） |
+| `lowl_multi` | 低延迟，跨多个超节点 | 超节点内 fabric + 超节点间 shca RDMA（gda 后端） |
+| `norm` | 高吞吐，所有卡在同一个超节点 | 全部走 fabric（`DEEP_EP_NORMAL_MNVL=1`） |
+
+```bash
+bash run_super_node.sh <nnodes> <node-rank> <lowl|lowl_multi|norm>
+```
+
+### 3.3 单超节点
+
+```bash
+# 8 台机器 EP32 低延迟，每台机器执行一次，node-rank 依次为 0..7
+bash run_super_node.sh 8 <0..7> lowl
+
+# 高吞吐
+bash run_super_node.sh 8 <0..7> norm
+```
+
+### 3.4 多超节点（lowl_multi）
+
+可选环境变量：
+- `MNVL_NPES`：每个超节点的卡数，只能是 4 / 16 / 32（默认 32）。总卡数必须是它的整数倍。
+- `NUM_EXPERTS`：专家数（默认 256），必须能被总卡数整除。
+
+```bash
+# 2 个 32 卡超节点（16 台机器，EP64）：A 超节点的 8 台用 0..7，B 超节点的 8 台用 8..15
+bash run_super_node.sh 16 <0..15> lowl_multi
+
+# 2 个超节点各出 4 台机器（EP32）：A 的 4 台用 0..3，B 的 4 台用 4..7
+MNVL_NPES=16 bash run_super_node.sh 8 <0..7> lowl_multi
+
+# 2 台机器模拟 2 个超节点（EP8），A、B 各一台
+MNVL_NPES=4 bash run_super_node.sh 2 <0|1> lowl_multi
+```
+
+注意：`MNVL_NPES` 要等于每个超节点实际参与的卡数，否则 rank 会被错误地分组到别的超节点。
+
+### 3.5 纯 GDA 对照（不开 MNVL）
+
+不开 MNVL 时，rocSHMEM 只把同一台机器上的卡（MPI_COMM_TYPE_SHARED，这里是 4 卡）当作本地：
+同机卡之间走 IPC P2P（`shmem_get_p2p_ptr` 返回非 0），跨机器（包括同一超节点内的其他机器）走 shca 网卡 RDMA。
+用于和 lowl_multi（超节点内全部走 fabric）对比。
+run_super_node.sh 没有这个模式，每台机器手动执行（node-rank 同上）：
+
+```bash
+export NCCL_IB_DISABLE=1 HIP_BUFFER_EXTRA_SIZE=0 ROCSHMEM_GDR_DISABLE_XDP=1
+export ROCSHMEM_BACKEND=gda ROCSHMEM_GDA_PROVIDER=shca
+unset ROCSHMEM_IPC_MNVL ROCSHMEM_IPC_MNVL_NPES DEEP_EP_NORMAL_MNVL DEEPEP_ENABLE_LL_LAYERED_OPT DEEPEP_ENABLE_LL_LAYERED_DEVELOP
+torchrun --nproc-per-node=1 --nnodes=<nnodes> --node-rank=<rank> --master-addr=$MASTER_ADDR --master-port=$MASTER_PORT \
+    ./test_low_latency.py --num-processes 4 --num-experts 256
+```
+
+`ROCSHMEM_BACKEND=gda` 必须显式设置：不设时 8 卡及以下会自动选 ipc 后端。
+
+### 3.6 测试开关（test_low_latency.py）
+
+- FP8 量化误差：`fp8_round_scale=True` 且 EP > 32 时容限放宽到 2.5e-3（测试数据为常数 `rank - 128`，rank 32+ 时 2 的幂 scale 下 E4M3 舍入误差最大约 1.83e-3，属量化误差，与通信无关），其余情况仍为 9e-4。
+
+### 3.7 常见问题
+
+- 某台机器起不来、其余机器卡住：先杀掉所有机器上残留的 `test_low_latency.py` / `test_intranode.py` 进程，并换一个 `MASTER_PORT` 再跑。
+- `ROCSHMEM_IPC_MNVL_NPES must be one of 4, 16, or 32`：MNVL_NPES 取值错误。
+- `EP size ... must be a multiple of ROCSHMEM_IPC_MNVL_NPES`：总卡数不是 MNVL_NPES 的整数倍。
+- lowl_multi 下不能开 `DEEPEP_ENABLE_LL_LAYERED_OPT`（分层 kernel 假设每机 8 卡），脚本里已 unset。
+- 已知问题：`norm` 模式 EP32（8 台机器）目前 dispatch 校验失败（`test_intranode.py` 中 `recv_topk_idx.eq(i).sum() == count`），EP8/EP16 正常。

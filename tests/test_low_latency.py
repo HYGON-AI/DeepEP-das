@@ -52,6 +52,19 @@ def query_mask_buffer_and_check(api: Literal["dispatch", "combine", "clean"], bu
 def ceil_div(a, b):
     return (a + b - 1) // b
 
+def quant_diff_tol(num_ranks: int, dispatch_use_quant: bool, fp8_round_scale: bool) -> float:
+    if not dispatch_use_quant:
+        return 1e-5
+    # Every row of `x` is the constant `rank - rank_offset`. With `fp8_round_scale` the scale is a power
+    # of two, so values with |v| in [64, 128) land on an 8-wide FP8 E4M3 grid. Ranks with
+    # `rank % 8 == 4` sit right between two grid points, and the relative error grows as |v| shrinks
+    # (ranks 32+). The worst case for all supported ranks is ~1.83e-3, which is quantization error,
+    # not a communication error.
+    if fp8_round_scale and num_ranks > 32:
+        return 2.5e-3
+    return 9e-4
+
+
 def test_main(num_tokens: int,
               max_num_tokens: int,
               hidden: int,
@@ -239,7 +252,7 @@ def test_main(num_tokens: int,
                                 diff = calc_diff(current_x * topk_weights.masked_fill(topk_idx == -1, 0).sum(dim=1).view(-1, 1), combined_x)
                                 assert torch.isnan(combined_x).sum().item() == 0
                                 # if not fp8_round_scale:
-                                assert diff < (9e-4 if dispatch_use_quant else 1e-5), f'Error: diff={diff}, dispatch_use_quant={dispatch_use_quant}, zero_copy={zero_copy}'
+                                assert diff < quant_diff_tol(num_ranks, dispatch_use_quant, fp8_round_scale), f'Error: diff={diff}, dispatch_use_quant={dispatch_use_quant}, fp8_round_scale={fp8_round_scale}, zero_copy={zero_copy}'
                                 hash_value ^= hash_tensor(combined_x)
 
                         if rank % 8 == 0:
