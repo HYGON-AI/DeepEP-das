@@ -704,7 +704,7 @@ void dispatch(void *recv_x, float *recv_x_scales, int *recv_src_idx, int64_t *re
     // Even-numbered blocks for sending, odd-numbered blocks for receiving.
     EP_HOST_ASSERT(num_sms % 2 == 0);
     SETUP_LAUNCH_CONFIG(num_sms, kNumThreads, stream);
-    SWITCH_LEGACY_NVL_RANKS(DISPATCH_LAUNCH_CASE);
+    SWITCH_FULL_WARP_RANKS(DISPATCH_LAUNCH_CASE);
 #undef DISPATCH_LAUNCH_CASE
 }
 
@@ -750,7 +750,7 @@ void dispatch_super_node(void *recv_x, float *recv_x_scales, int *recv_src_idx,
 }
 template <int kNumRanks, bool kSuperNode>
 __global__ void __launch_bounds__(kSuperNode ? kEmulatedWarpSize * NUM_MAX_MNNVL_PEERS
-                                             : kWarpSize * NUM_MAX_NVL_PEERS,
+                                             : kWarpSize * 16,
                                   1)
     cached_notify_combine_kernel(void **buffer_ptrs, int *send_head, int num_channels,
                                  int num_recv_tokens, int num_memset_int,
@@ -821,7 +821,7 @@ void cached_notify_combine(void **buffer_ptrs, int *send_head, int num_channels,
     EP_HOST_ASSERT(num_threads <= 1024);
     EP_HOST_ASSERT(1 + num_channels <= num_channels * 2);
     SETUP_LAUNCH_CONFIG(1 + num_channels, num_threads, stream);
-    SWITCH_LEGACY_NVL_RANKS(CACHED_NOTIFY_COMBINE);
+    SWITCH_FULL_WARP_RANKS(CACHED_NOTIFY_COMBINE);
 #undef CACHED_NOTIFY_COMBINE
 }
 
@@ -1427,7 +1427,7 @@ void combine(hipDataType type, void *recv_x, float *recv_topk_weights, const voi
     }                                                                                              \
     break
 #define COMBINE_DTYPE_LAUNCH_CASE(dtype)                                                           \
-    SWITCH_LEGACY_NVL_RANKS_WITH_DTYPE(dtype, COMBINE_LAUNCH_CASE);                                \
+    SWITCH_FULL_WARP_RANKS_WITH_DTYPE(dtype, COMBINE_LAUNCH_CASE);                                 \
     break
 
     // Even-numbered blocks for sending, odd-numbered blocks for receiving

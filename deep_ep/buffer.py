@@ -114,8 +114,9 @@ class Buffer:
             os.environ["ROCSHMEM_IPC_MNVL"] = "1"
         lowl_mnnvl = _get_env_int("ROCSHMEM_IPC_MNVL", 0) == 1
         if normal_mnnvl and not low_latency_mode:
+            # NOTES: only the runtime skips the RDMA buffer; `self.num_rdma_bytes` keeps the requested size,
+            # otherwise callers that reuse buffers by size (e.g. Megatron `get_buffer`) recreate it on every call
             num_rdma_bytes = 0
-            self.num_rdma_bytes = 0
         if lowl_mnnvl:
             mnvl_npes = _get_env_int("ROCSHMEM_IPC_MNVL_NPES", 32)
             if self.group_size <= mnvl_npes:

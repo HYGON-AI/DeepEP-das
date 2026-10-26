@@ -86,6 +86,22 @@ inline void LAUNCH_KERNEL_NON_COOPERATIVE(T &&config, Kern &&kernel, Args &&...a
     }                                                                                              \
     while (false)
 
+// Full-warp intranode kernels up to 16 ranks (1024 threads / 64 lanes = one warp per rank)
+#define SWITCH_FULL_WARP_RANKS(case_macro)                                                         \
+    switch (num_ranks) {                                                                           \
+    case 2:                                                                                        \
+        case_macro(2);                                                                             \
+    case 4:                                                                                        \
+        case_macro(4);                                                                             \
+    case 8:                                                                                        \
+        case_macro(8);                                                                             \
+    case 16:                                                                                       \
+        case_macro(16);                                                                            \
+    default:                                                                                       \
+        EP_HOST_ASSERT(false and "Unsupported full-warp ranks");                                  \
+    }                                                                                              \
+    while (false)
+
 #define SWITCH_RDMA_RANKS(case_macro)                                                              \
     switch (num_ranks / NUM_MAX_NVL_PEERS) {                                                       \
     case 2:                                                                                        \
@@ -134,6 +150,21 @@ inline void LAUNCH_KERNEL_NON_COOPERATIVE(T &&config, Kern &&kernel, Args &&...a
         case_macro(dtype, 8);                                                                      \
     default:                                                                                       \
         EP_HOST_ASSERT(false and "Unsupported legacy NVL ranks");                                 \
+    }                                                                                              \
+    while (false)
+
+#define SWITCH_FULL_WARP_RANKS_WITH_DTYPE(dtype, case_macro)                                       \
+    switch (num_ranks) {                                                                           \
+    case 2:                                                                                        \
+        case_macro(dtype, 2);                                                                      \
+    case 4:                                                                                        \
+        case_macro(dtype, 4);                                                                      \
+    case 8:                                                                                        \
+        case_macro(dtype, 8);                                                                      \
+    case 16:                                                                                       \
+        case_macro(dtype, 16);                                                                     \
+    default:                                                                                       \
+        EP_HOST_ASSERT(false and "Unsupported full-warp ranks");                                  \
     }                                                                                              \
     while (false)
 

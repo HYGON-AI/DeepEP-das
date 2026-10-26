@@ -898,7 +898,11 @@ Buffer::intranode_dispatch(
                            num_channels * num_ranks * config.num_max_nvl_chunked_recv_tokens *
                                sizeof(float) * num_scales // FP8 scale buffer
                        <= num_nvl_bytes);
-    auto dispatch_launcher = normal_mnnvl ? intranode::dispatch_super_node : intranode::dispatch;
+    // EP16 and below fit the full 64-lane-warp intranode kernels (1024 threads = one warp per rank)
+    // Only EP32 needs the super_node kernels (32-lane emulated warps)
+    const bool super_node_kernels = normal_mnnvl and num_ranks > 16;
+    auto dispatch_launcher =
+        super_node_kernels ? intranode::dispatch_super_node : intranode::dispatch;
     dispatch_launcher(
         recv_x.data_ptr(), recv_x_scales_ptr, recv_src_idx.data_ptr<int>(), recv_topk_idx_ptr,
         recv_topk_weights_ptr, recv_channel_prefix_matrix.data_ptr<int>(), send_head.data_ptr<int>(),
@@ -1065,7 +1069,8 @@ Buffer::intranode_combine(const torch::Tensor &x, const std::optional<torch::Ten
 
     // Launch barrier and reset queue head and tail
     EP_HOST_ASSERT(num_channels * num_ranks * sizeof(int) * 2 <= num_nvl_bytes);
-    auto cached_notify_combine_launcher = normal_mnnvl
+    const bool super_node_kernels = normal_mnnvl and num_ranks > 16;
+    auto cached_notify_combine_launcher = super_node_kernels
                                               ? intranode::cached_notify_combine_super_node
                                               : intranode::cached_notify_combine;
     cached_notify_combine_launcher(
@@ -1104,7 +1109,9 @@ Buffer::intranode_combine(const torch::Tensor &x, const std::optional<torch::Ten
             gather_topk_ids->data_ptr<int64_t>(), gather_weights->data_ptr<float>(),
             static_cast<int>(gather_index->size(1)));
     } else {
-        auto combine_launcher = normal_mnnvl ? intranode::combine_super_node : intranode::combine;
+        const bool super_node_kernels = normal_mnnvl and num_ranks > 16;
+        auto combine_launcher =
+            super_node_kernels ? intranode::combine_super_node : intranode::combine;
         combine_launcher(
             at::cuda::ScalarTypeToCudaDataType(x.scalar_type()), recv_x.data_ptr(),
             recv_topk_weights_ptr, x.data_ptr(), topk_weights_ptr, bias_ptrs[0], bias_ptrs[1],
