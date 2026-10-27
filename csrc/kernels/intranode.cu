@@ -226,10 +226,8 @@ __global__ void __launch_bounds__(kNumThreads, 1)
     const auto lane_id = kSuperNode ? get_emulated_lane_id() : get_lane_id();
     const bool is_sender = sm_id % 2 == 0;
     EP_DEVICE_ASSERT(num_sms % 2 == 0);
-    // The scatter path addresses columns by full kWarpSize lanes; a super-node's emulated warp
-    // is narrower, so it must never take it (host gates MNNVL; this guards future relaxation).
-    if constexpr (kSuperNode)
-        EP_DEVICE_ASSERT(scatter_x == nullptr);
+    // Fused receive scatter uses this specialization's subgroup width for
+    // row copies, scale copies, and destination broadcasts alike.
 
     // Several warps are response for a single rank
     const auto num_threads_per_rank = kNumThreads / kNumRanks;
@@ -530,13 +528,13 @@ __global__ void __launch_bounds__(kNumThreads, 1)
 
                     // Register staging only while the row fits in 4 int4 per lane (hidden_int4
                     // 256 for w8a8 hidden=4096); wider rows take the copy fallback below.
-                    constexpr int kScatterRegInt4 = 4;
-                    const bool scatter_use_reg = (hidden_int4 <= kScatterRegInt4 * kWarpSize);
+                    constexpr int kScatterRegInt4 = kSuperNode ? 8 : 4;
+                    const bool scatter_use_reg = (hidden_int4 <= kScatterRegInt4 * kGroupSize);
                     int4 scatter_row_reg[kScatterRegInt4];
                     if (scatter_use_reg) {
                     #pragma unroll
                         for (int r = 0; r < kScatterRegInt4; ++r) {
-                            const int i4 = lane_id + r * kWarpSize;
+                            const int i4 = lane_id + r * kGroupSize;
                             if (i4 < hidden_int4)
                                 scatter_row_reg[r] = ld_nc_global(shifted_buffer_x_int4 + i4);
                         }
@@ -544,12 +542,12 @@ __global__ void __launch_bounds__(kNumThreads, 1)
                     // Resolve all num_topk destinations in one lane-parallel pass (lane k owns
                     // topk k), then replay: no per-destination dependent loads or scale re-reads.
                     constexpr int kScatterRegScales = 4;
-                    const bool scatter_sc_reg_ok = (num_scales <= kScatterRegScales * kWarpSize);
+                    const bool scatter_sc_reg_ok = (num_scales <= kScatterRegScales * kGroupSize);
                     float scatter_sc_reg[kScatterRegScales];
                     if (scatter_sc_reg_ok) {
                     #pragma unroll
                         for (int r = 0; r < kScatterRegScales; ++r) {
-                            const int is = lane_id + r * kWarpSize;
+                            const int is = lane_id + r * kGroupSize;
                             if (is < num_scales)
                                 scatter_sc_reg[r] = ld_nc_global(channel_x_scales_buffers.buffer() +
                                                                 token_idx_in_buffer * num_scales + is);
@@ -567,32 +565,37 @@ __global__ void __launch_bounds__(kNumThreads, 1)
                         scatter_output_index[recv_row * num_topk + lane_id] = my_dst;
                     }
                     for (int k = 0; k < num_topk; ++k) {
-                        const int expert_local = shfl_sync(my_expert, k);
-                        const int dst_row      = shfl_sync(my_dst, k);
+                        const int expert_local = shfl_sync(my_expert, k, kGroupSize);
+                        const int dst_row      = shfl_sync(my_dst, k, kGroupSize);
                         if (expert_local < 0)
                             continue;
                         auto shifted_scatter_x = scatter_x + static_cast<int64_t>(dst_row) * hidden_int4;
                         if (scatter_use_reg) {
                     #pragma unroll
                             for (int r = 0; r < kScatterRegInt4; ++r) {
-                                const int i4 = lane_id + r * kWarpSize;
+                                const int i4 = lane_id + r * kGroupSize;
                                 if (i4 < hidden_int4)
                                     st_na_global(shifted_scatter_x + i4, scatter_row_reg[r]);
                             }
                         } else {
-                            UNROLLED_WARP_COPY(2, lane_id, hidden_int4, shifted_scatter_x,
-                                               shifted_buffer_x_int4, ld_nc_global, st_na_global);
+                            if constexpr (kSuperNode) {
+                                UNROLLED_WARP_COPY_EMULATED(2, lane_id, hidden_int4, shifted_scatter_x,
+                                                           shifted_buffer_x_int4, ld_nc_global, st_na_global);
+                            } else {
+                                UNROLLED_WARP_COPY(2, lane_id, hidden_int4, shifted_scatter_x,
+                                                   shifted_buffer_x_int4, ld_nc_global, st_na_global);
+                            }
                         }
                         if (scatter_sc_reg_ok) {
                     #pragma unroll
                             for (int r = 0; r < kScatterRegScales; ++r) {
-                                const int is = lane_id + r * kWarpSize;
+                                const int is = lane_id + r * kGroupSize;
                                 if (is < num_scales)
                                     scatter_x_scales[static_cast<int64_t>(dst_row) * num_scales + is] =
                                         scatter_sc_reg[r];
                             }
                         } else {
-                            for (int is = lane_id; is < num_scales; is += kWarpSize)
+                            for (int is = lane_id; is < num_scales; is += kGroupSize)
                                 scatter_x_scales[static_cast<int64_t>(dst_row) * num_scales + is] =
                                     ld_nc_global(channel_x_scales_buffers.buffer() +
                                                  token_idx_in_buffer * num_scales + is);
@@ -726,9 +729,6 @@ void dispatch_super_node(void *recv_x, float *recv_x_scales, int *recv_src_idx,
     EP_HOST_ASSERT(static_cast<int64_t>(num_scales) * scale_hidden_stride <
                        std::numeric_limits<int>::max());
     EP_HOST_ASSERT(num_ranks <= kEmulatedWarpSize);
-    // Same signature as `dispatch` so the caller can pick either; the scatter is not
-    // implemented for the emulated-warp layout.
-    EP_HOST_ASSERT(scatter_x == nullptr);
 
 #define DISPATCH_SUPER_NODE_LAUNCH_CASE(ranks)                                                     \
     {                                                                                              \
@@ -738,8 +738,9 @@ void dispatch_super_node(void *recv_x, float *recv_x_scales, int *recv_src_idx,
             send_head, reinterpret_cast<const int4 *>(x), x_scales, topk_idx, topk_weights,       \
             is_token_in_rank, channel_prefix_matrix, num_tokens, num_worst_tokens, hidden_int4,   \
             num_topk, num_experts, num_scales, scale_token_stride, scale_hidden_stride,           \
-            buffer_ptrs, rank, num_max_send_tokens, num_recv_buffer_tokens, nullptr, 0, nullptr,  \
-            nullptr, nullptr, nullptr);                                                            \
+            buffer_ptrs, rank, num_max_send_tokens, num_recv_buffer_tokens,                      \
+            reinterpret_cast<int4 *>(scatter_x), scatter_rows, scatter_x_scales,                  \
+            scatter_output_index, scatter_m_indices, scatter_counters);                                                            \
     }                                                                                              \
     break
 

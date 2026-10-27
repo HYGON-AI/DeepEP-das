@@ -321,6 +321,7 @@ torch::Stream Buffer::get_comm_stream() const {
     return comm_stream;
 }
 
+#ifndef DISABLE_ROCSHMEM
 pybind11::tuple Buffer::measure_low_latency_data_plane() {
     EP_HOST_ASSERT(low_latency_mode && available);
     const auto measured = internode_ll::measure_layered_data_plane(
@@ -338,6 +339,8 @@ float Buffer::measure_low_latency_plan() {
     return internode_ll::measure_layered_plan(
         rank, num_ranks, num_device_sms, comm_stream);
 }
+
+#endif
 
 void Buffer::destroy() {
     EP_HOST_ASSERT(not destroyed);
@@ -656,15 +659,15 @@ Buffer::intranode_dispatch(
         // Needs notify_dispatch's counts (not the cached path). With num_worst_tokens the outputs
         // are checked here before any traffic; without it they are sized after the CPU sync below.
         EP_HOST_ASSERT(not cached_mode);
-        // The scatter is part of the single-node dispatch kernel only.
-        EP_HOST_ASSERT(not normal_mnnvl);
+        // Both receive kernels implement scatter with their own subgroup width.
+        EP_HOST_ASSERT(not normal_mnnvl or num_ranks <= kEmulatedWarpSize);
         // notify_dispatch seeds the counters out of shared memory, so reject the oversized case
         // here instead of trapping the device mid-run.
         EP_HOST_ASSERT(num_local_experts <= NUM_MAX_LOCAL_EXPERTS_FOR_SCATTER);
         EP_HOST_ASSERT(topk_idx.has_value());
         // The scatter resolves the top-k destinations in one lane-parallel pass (lane k owns
         // topk k), so beyond kWarpSize the lanes wrap and scatter into the wrong rows.
-        EP_HOST_ASSERT(num_topk <= kWarpSize);
+        EP_HOST_ASSERT(num_topk <= (normal_mnnvl ? kEmulatedWarpSize : kWarpSize));
         EP_HOST_ASSERT(scatter_output_index.has_value());
         EP_HOST_ASSERT(scatter_x->dim() == 2 and scatter_x->is_contiguous());
         EP_HOST_ASSERT(scatter_x->size(1) == hidden);
@@ -692,8 +695,8 @@ Buffer::intranode_dispatch(
                            scatter_x_scales->size(0) == scatter_x->size(0));
         }
         if (scatter_m_indices.has_value()) {
-            // notify_dispatch fills it before the counts reach the host, so it needs the bound.
-            EP_HOST_ASSERT(num_worst_tokens > 0);
+            EP_HOST_ASSERT(scatter_m_indices->is_cuda() and scatter_m_indices->is_contiguous());
+            EP_HOST_ASSERT(scatter_m_indices->dim() == 1);
             EP_HOST_ASSERT(scatter_m_indices->scalar_type() == torch::kInt32);
             EP_HOST_ASSERT(scatter_m_indices->numel() >= scatter_x->size(0));
         }
@@ -726,7 +729,7 @@ Buffer::intranode_dispatch(
     int           scatter_m_indices_len    = 0;
     torch::Tensor scatter_counters;
     if (scatter_x.has_value()) {
-        if (scatter_m_indices.has_value()) {
+        if (scatter_m_indices.has_value() and num_worst_tokens > 0) {
             scatter_m_indices_ptr = scatter_m_indices->data_ptr<int>();
             scatter_m_indices_len = static_cast<int>(scatter_m_indices->numel());
         }
@@ -827,6 +830,8 @@ Buffer::intranode_dispatch(
             const void *was_x     = scatter_x->data_ptr();
             const void *was_scale = num_scales > 0 ? scatter_x_scales->data_ptr() : nullptr;
             const void *was_index = scatter_output_index->data_ptr();
+            const void *was_m_indices = scatter_m_indices.has_value()
+                                            ? scatter_m_indices->data_ptr() : nullptr;
             for (const int count : num_recv_tokens_per_expert_list)
                 rows += count;
             if (scatter_x->size(0) < rows)
@@ -834,16 +839,28 @@ Buffer::intranode_dispatch(
             if (num_scales > 0 and scatter_x_scales->size(0) < rows)
                 scatter_x_scales->resize_({rows, num_scales});
             scatter_output_index->resize_({num_recv_tokens, num_topk});
-            const bool fresh = scatter_x->data_ptr() != was_x or
+            if (scatter_m_indices.has_value() and scatter_m_indices->numel() < rows)
+                scatter_m_indices->resize_({rows});
+            const bool fresh = (scatter_m_indices.has_value() and
+                                scatter_m_indices->data_ptr() != was_m_indices) or
+                               scatter_x->data_ptr() != was_x or
                                scatter_output_index->data_ptr() != was_index or
                                (num_scales > 0 and scatter_x_scales->data_ptr() != was_scale);
-            if (allocate_on_comm_stream) {
+            if (allocate_on_comm_stream)
                 set_current_torch_stream(comm_stream);
-                // A block just taken from the compute pool may still be under an in-flight kernel
-                // there, while the comm stream only waited for `previous_event`.
-                if (fresh)
-                    stream_wait(comm_stream, compute_stream);
-            }
+            // resize_ may enqueue a preserving copy on the compute stream after
+            // dispatch's initial stream dependency. Fence that copy before the
+            // receive kernel writes the new storage, regardless of allocation mode.
+            if (fresh)
+                stream_wait(comm_stream, compute_stream);
+        }
+        if (num_worst_tokens == 0 and scatter_m_indices.has_value()) {
+            // The notification already returned the exact padded counts. Initialize
+            // the newly sized table on the same comm stream before receive scatter.
+            scatter_m_indices_ptr = scatter_m_indices->data_ptr<int>();
+            if (scatter_m_indices->numel() > 0)
+                CUDA_CHECK(hipMemsetAsync(scatter_m_indices_ptr, 0xff,
+                                         scatter_m_indices->numel() * sizeof(int), comm_stream));
         }
         scatter_x_ptr            = scatter_x->data_ptr();
         scatter_rows             = static_cast<int>(scatter_x->size(0));
@@ -1644,6 +1661,7 @@ Buffer::internode_combine(
 #endif
 }
 
+#ifndef DISABLE_ROCSHMEM
 void Buffer::clean_low_latency_buffer(int num_max_dispatch_tokens_per_rank,
                                       int hidden, int num_experts,
                                       int quant_group_size, int num_topk) {
@@ -2190,6 +2208,8 @@ torch::Tensor Buffer::get_next_low_latency_combine_buffer(int num_max_dispatch_t
                             torch::TensorOptions().dtype(dtype).device(torch::kCUDA));
 }
 
+#endif
+
 } // namespace deep_ep
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -2221,9 +2241,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("get_local_dushmem_unique_id", &deep_ep::Buffer::get_local_dushmem_unique_id)
         .def("get_local_buffer_tensor", &deep_ep::Buffer::get_local_buffer_tensor)
         .def("get_comm_stream", &deep_ep::Buffer::get_comm_stream)
+#ifndef DISABLE_ROCSHMEM
         .def("measure_low_latency_data_plane",
              &deep_ep::Buffer::measure_low_latency_data_plane)
         .def("measure_low_latency_plan", &deep_ep::Buffer::measure_low_latency_plan)
+#endif
         .def("sync", &deep_ep::Buffer::sync)
         .def("destroy", &deep_ep::Buffer::destroy)
         .def("get_dispatch_layout", &deep_ep::Buffer::get_dispatch_layout)
@@ -2231,10 +2253,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("intranode_combine", &deep_ep::Buffer::intranode_combine)
         .def("internode_dispatch", &deep_ep::Buffer::internode_dispatch)
         .def("internode_combine", &deep_ep::Buffer::internode_combine)
+#ifndef DISABLE_ROCSHMEM
         .def("clean_low_latency_buffer", &deep_ep::Buffer::clean_low_latency_buffer)
         .def("low_latency_dispatch", &deep_ep::Buffer::low_latency_dispatch)
         .def("low_latency_combine", &deep_ep::Buffer::low_latency_combine)
-        .def("get_next_low_latency_combine_buffer", &deep_ep::Buffer::get_next_low_latency_combine_buffer);
+        .def("get_next_low_latency_combine_buffer", &deep_ep::Buffer::get_next_low_latency_combine_buffer)
+#endif
+        ;
 
     // m.def("is_sm90_compiled", deep_ep::is_sm90_compiled);
     // m.attr("int64_t") = py::cast(c10::CppTypeToScalarType<deep_ep::int64_t>::value);
