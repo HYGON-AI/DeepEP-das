@@ -526,8 +526,8 @@ __global__ void __launch_bounds__(kNumThreads, 1)
                     // Load the row once into registers and replay it to every destination:
                     // ld_nc_global is nontemporal, so per-expert repeats were real traffic.
 
-                    // Register staging only while the row fits in 4 int4 per lane (hidden_int4
-                    // 256 for w8a8 hidden=4096); wider rows take the copy fallback below.
+                    // Both subgroup widths stage up to 256 int4 values per row
+                    // (w8a8 hidden=4096); wider rows take the copy fallback below.
                     constexpr int kScatterRegInt4 = kSuperNode ? 8 : 4;
                     const bool scatter_use_reg = (hidden_int4 <= kScatterRegInt4 * kGroupSize);
                     int4 scatter_row_reg[kScatterRegInt4];
@@ -740,7 +740,7 @@ void dispatch_super_node(void *recv_x, float *recv_x_scales, int *recv_src_idx,
             num_topk, num_experts, num_scales, scale_token_stride, scale_hidden_stride,           \
             buffer_ptrs, rank, num_max_send_tokens, num_recv_buffer_tokens,                      \
             reinterpret_cast<int4 *>(scatter_x), scatter_rows, scatter_x_scales,                  \
-            scatter_output_index, scatter_m_indices, scatter_counters);                                                            \
+            scatter_output_index, scatter_m_indices, scatter_counters);                         \
     }                                                                                              \
     break
 

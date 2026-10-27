@@ -653,6 +653,10 @@ Buffer::intranode_dispatch(
         scale_hidden_stride = static_cast<int>(x_scales->stride(1));
     }
 
+    // Match the launcher's subgroup width: MNVL EP16 and below use full warps,
+    // while larger MNVL groups use the emulated-warp specialization.
+    const bool super_node_kernels = normal_mnnvl and num_ranks > 16;
+
     // Validate the fused-scatter destination before the stream switch below: a throw from these
     // must not leave the caller's current stream on our comm stream.
     if (scatter_x.has_value()) {
@@ -660,14 +664,14 @@ Buffer::intranode_dispatch(
         // are checked here before any traffic; without it they are sized after the CPU sync below.
         EP_HOST_ASSERT(not cached_mode);
         // Both receive kernels implement scatter with their own subgroup width.
-        EP_HOST_ASSERT(not normal_mnnvl or num_ranks <= kEmulatedWarpSize);
+        EP_HOST_ASSERT(not super_node_kernels or num_ranks <= kEmulatedWarpSize);
         // notify_dispatch seeds the counters out of shared memory, so reject the oversized case
         // here instead of trapping the device mid-run.
         EP_HOST_ASSERT(num_local_experts <= NUM_MAX_LOCAL_EXPERTS_FOR_SCATTER);
         EP_HOST_ASSERT(topk_idx.has_value());
         // The scatter resolves the top-k destinations in one lane-parallel pass (lane k owns
         // topk k), so beyond kWarpSize the lanes wrap and scatter into the wrong rows.
-        EP_HOST_ASSERT(num_topk <= (normal_mnnvl ? kEmulatedWarpSize : kWarpSize));
+        EP_HOST_ASSERT(num_topk <= (super_node_kernels ? kEmulatedWarpSize : kWarpSize));
         EP_HOST_ASSERT(scatter_output_index.has_value());
         EP_HOST_ASSERT(scatter_x->dim() == 2 and scatter_x->is_contiguous());
         EP_HOST_ASSERT(scatter_x->size(1) == hidden);
@@ -917,7 +921,6 @@ Buffer::intranode_dispatch(
                        <= num_nvl_bytes);
     // EP16 and below fit the full 64-lane-warp intranode kernels (1024 threads = one warp per rank)
     // Only EP32 needs the super_node kernels (32-lane emulated warps)
-    const bool super_node_kernels = normal_mnnvl and num_ranks > 16;
     auto dispatch_launcher =
         super_node_kernels ? intranode::dispatch_super_node : intranode::dispatch;
     dispatch_launcher(
