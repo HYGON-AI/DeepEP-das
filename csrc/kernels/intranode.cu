@@ -75,19 +75,19 @@ notify_dispatch(const int *num_tokens_per_rank, int *moe_recv_counter_mapped,
         // host-mapped, and a device read would go over PCIe.
         constexpr int kMaxLocalExpertsForScatter = NUM_MAX_LOCAL_EXPERTS_FOR_SCATTER;
         __shared__ int shared_aligned_counts[kMaxLocalExpertsForScatter];
-        if (thread_id < num_experts_per_rank) {
+        for (int e = thread_id; e < num_experts_per_rank; e += num_threads) {
             int sum = 0;
 #pragma unroll
             for (int i = 0; i < kNumRanks; ++i)
-                sum += local_per_expert_buffer[i * num_experts_per_rank + thread_id];
+                sum += local_per_expert_buffer[i * num_experts_per_rank + e];
             sum = (sum + expert_alignment - 1) / expert_alignment * expert_alignment;
-            moe_recv_expert_counter_mapped[thread_id] = sum;
-            moe_recv_tokens_per_experts[thread_id]    = sum;
+            moe_recv_expert_counter_mapped[e] = sum;
+            moe_recv_tokens_per_experts[e]    = sum;
             if (scatter_counters != nullptr) {
                 // Guards the store on the next line, so it has to be evaluated by the storing
                 // thread rather than once by thread 0 after the barrier.
                 EP_DEVICE_ASSERT(num_experts_per_rank <= kMaxLocalExpertsForScatter);
-                shared_aligned_counts[thread_id] = sum;
+                shared_aligned_counts[e] = sum;
             }
         }
         __syncthreads();
