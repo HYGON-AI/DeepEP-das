@@ -702,7 +702,10 @@ Buffer::intranode_dispatch(
             EP_HOST_ASSERT(scatter_m_indices->is_cuda() and scatter_m_indices->is_contiguous());
             EP_HOST_ASSERT(scatter_m_indices->dim() == 1);
             EP_HOST_ASSERT(scatter_m_indices->scalar_type() == torch::kInt32);
-            EP_HOST_ASSERT(scatter_m_indices->numel() >= scatter_x->size(0));
+            // Exact-count dispatch grows this table from the notified counts below;
+            // a reused payload buffer may retain more rows than this call needs.
+            EP_HOST_ASSERT(num_worst_tokens == 0 or
+                           scatter_m_indices->numel() >= scatter_x->size(0));
         }
     }
 

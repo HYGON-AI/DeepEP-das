@@ -7,8 +7,9 @@ Run with torchrun on an MNVL-capable group, with one process per GPU:
     DEEP_EP_NORMAL_MNVL=1 torchrun <distributed options> tests/test_mnvl_dispatch_scatter.py
 
 Checks register/copy fallback widths, scales, exact and bounded capacities,
-empty receives, grow/shrink reuse, and both stream-allocation modes. The delayed
-compute stream exposes resize_'s preserving-copy race after previous_event.
+empty receives, independently sized payload/index buffers, grow/shrink reuse,
+and both stream-allocation modes. The delayed compute stream exposes resize_'s
+preserving-copy race after previous_event.
 """
 
 import argparse
@@ -44,7 +45,8 @@ def payload(rows, hidden, scales, topk, local_experts, rank, world, step, hot_ow
     return x, scale, ids, weights
 
 
-def check_case(buffer, config, buffers, inputs, experts, allocate, asynchronous, bounded, delay_cycles):
+def check_case(buffer, config, buffers, inputs, experts, allocate, asynchronous, bounded, delay_cycles,
+               skewed_indices=None):
     x, scale, ids, weights = inputs
     sx, ss, index, expert_ids = buffers
     nr, nrd, ne, which, _ = buffer.get_dispatch_layout(ids, experts, async_finish=False)
@@ -57,6 +59,21 @@ def check_case(buffer, config, buffers, inputs, experts, allocate, asynchronous,
         data, async_finish=False, **common)
     torch.cuda.synchronize()
     rx, rs = reference if scale is not None else (reference, None)
+
+    if skewed_indices is not None:
+        assert not bounded
+        required_rows = sum(counts)
+        retained_rows = max(sx.size(0), required_rows + 256)
+        sx.resize_((retained_rows, x.size(1)))
+        if ss is not None:
+            ss.resize_((retained_rows, scale.size(1)))
+        index_capacity = {'empty': 0, 'short': max(0, required_rows - 1),
+                          'exact': required_rows}[skewed_indices]
+        # Reuse the oversized payload with an independently allocated index table.
+        # Empty/short tables must grow even if payload storage does not change;
+        # exact tables must be accepted despite being smaller than retained_rows.
+        expert_ids = torch.empty((index_capacity,), device=x.device, dtype=torch.int32)
+        assert expert_ids.numel() < sx.size(0)
 
     if bounded:
         worst = max(1, x.size(0) * dist.get_world_size())
@@ -88,6 +105,10 @@ def check_case(buffer, config, buffers, inputs, experts, allocate, asynchronous,
 
     if not bounded:
         assert got_counts == counts
+    if skewed_indices is not None:
+        assert sx.size(0) == retained_rows
+        assert expert_ids.numel() == required_rows
+        assert expert_ids.numel() < sx.size(0)
     assert torch.equal(got_ids[:rx.size(0)], reference_ids)
     assert torch.equal(got_weights[:rx.size(0)], reference_weights)
     if bounded:
@@ -157,7 +178,14 @@ def main():
                     check_case(buffer, config, buffers, inputs, args.local_experts * world,
                                allocate, asynchronous, False, args.delay_cycles)
                     cases += 1
-                inputs = payload(32, hidden, scales, 8, args.local_experts, rank, world, 5, None)
+                for step, (rows, skew) in enumerate(
+                        [(32, 'empty'), (32, 'short'), (32, 'exact'), (0, 'empty')], start=5):
+                    inputs = payload(rows, hidden, scales, 8, args.local_experts, rank, world, step, 0)
+                    check_case(buffer, config, buffers, inputs, args.local_experts * world,
+                               allocate, asynchronous, False, args.delay_cycles,
+                               skewed_indices=skew)
+                    cases += 1
+                inputs = payload(32, hidden, scales, 8, args.local_experts, rank, world, 9, None)
                 check_case(buffer, config, buffers, inputs, args.local_experts * world,
                            allocate, asynchronous, True, 0)
                 cases += 1
