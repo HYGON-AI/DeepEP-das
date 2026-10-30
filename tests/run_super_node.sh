@@ -68,7 +68,17 @@ elif [ "$MODE" = "lowl_multi" ]; then
 elif [ "$MODE" = "norm" ]; then
     # 测试节点间高吞吐
     export DEEP_EP_NORMAL_MNVL=1
-    torchrun --nproc-per-node=1 --nnodes=$NNODES --node-rank=$NODE_RANK --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" ./test_intranode.py --num-processes 4
+    NUM_RANKS=$((NNODES * 4))
+    if [ "$NUM_RANKS" -eq 40 ]; then
+        NUM_EXPERTS=${NUM_EXPERTS:-320}
+    else
+        NUM_EXPERTS=${NUM_EXPERTS:-256}
+    fi
+    if [ $((NUM_EXPERTS % NUM_RANKS)) -ne 0 ]; then
+        echo "Error: NUM_EXPERTS ($NUM_EXPERTS) must be a multiple of ranks ($NUM_RANKS)"
+        exit 1
+    fi
+    torchrun --nproc-per-node=1 --nnodes=$NNODES --node-rank=$NODE_RANK --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" ./test_intranode.py --num-processes 4 --num-experts "$NUM_EXPERTS"
 else
     echo "Error: MODE must be 'lowl', 'norm' or 'lowl_multi' (got '$MODE')"
     echo "Usage: $0 [nnodes] <node-rank> <lowl|norm|lowl_multi>"

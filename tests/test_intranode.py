@@ -248,7 +248,7 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         ll_num_tokens, ll_hidden, ll_num_experts, ll_num_topk = 16, 5120, 256, 9
         num_rdma_bytes = deep_ep.Buffer.get_low_latency_rdma_size_hint(ll_num_tokens, ll_hidden, num_ranks, ll_num_experts)
 
-    num_sms = 60
+    num_sms = 24
     deep_ep.Buffer.set_num_sms(num_sms)
 
     hidden_bytes = get_hidden_bytes(args)

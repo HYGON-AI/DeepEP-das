@@ -156,7 +156,7 @@ Buffer::Buffer(int rank, int num_ranks, int64_t num_nvl_bytes, int64_t num_rdma_
                        (normal_mnnvl or num_ranks <= NUM_MAX_NVL_PEERS * NUM_MAX_RDMA_PEERS or low_latency_mode));
     EP_HOST_ASSERT(normal_mnnvl or num_ranks < NUM_MAX_NVL_PEERS or num_ranks % NUM_MAX_NVL_PEERS == 0);
     EP_HOST_ASSERT(not normal_mnnvl or num_ranks == 2 or num_ranks == 4 or num_ranks == 8 or
-                   num_ranks == 16 or num_ranks == 32);
+                   num_ranks == 16 or num_ranks == 32 or num_ranks == 40);
     if (num_rdma_bytes > 0 and not normal_mnnvl)
         EP_HOST_ASSERT(num_ranks > NUM_MAX_NVL_PEERS or low_latency_mode);
 
@@ -907,23 +907,22 @@ Buffer::intranode_dispatch(
     }
 
     // Dispatch
-    EP_HOST_ASSERT(num_ranks * num_ranks * sizeof(int) +            // Size prefix matrix
-                           num_channels * num_ranks * sizeof(int) +     // Channel start offset
-                           num_channels * num_ranks * sizeof(int) +     // Channel end offset
-                           num_channels * num_ranks * sizeof(int) * 2 + // Queue head and tail
-                           num_channels * num_ranks * config.num_max_nvl_chunked_recv_tokens *
-                               hidden * recv_x.element_size() + // Data buffer
-                           num_channels * num_ranks * config.num_max_nvl_chunked_recv_tokens *
-                               sizeof(int) + // Source index buffer
-                           num_channels * num_ranks * config.num_max_nvl_chunked_recv_tokens *
-                               num_topk * sizeof(int64_t) + // Top-k index buffer
-                           num_channels * num_ranks * config.num_max_nvl_chunked_recv_tokens *
-                               num_topk * sizeof(float) + // Top-k weight buffer
-                           num_channels * num_ranks * config.num_max_nvl_chunked_recv_tokens *
-                               sizeof(float) * num_scales // FP8 scale buffer
-                       <= num_nvl_bytes);
+    // Compute in 64-bit: `num_channels * num_ranks * num_max_nvl_chunked_recv_tokens * hidden`
+    // alone can exceed INT32_MAX at EP>=64 (cf. the matching int64 path in the dispatch kernel),
+    // and an overflowed negative term would silently satisfy `<= num_nvl_bytes`.
+    const int64_t nch = num_channels, nr = num_ranks, nrt = config.num_max_nvl_chunked_recv_tokens;
+    EP_HOST_ASSERT(static_cast<int64_t>(nr) * nr * sizeof(int) +            // Size prefix matrix
+                           nch * nr * sizeof(int) +     // Channel start offset
+                           nch * nr * sizeof(int) +     // Channel end offset
+                           nch * nr * sizeof(int) * 2 + // Queue head and tail
+                           nch * nr * nrt * hidden * recv_x.element_size() + // Data buffer
+                           nch * nr * nrt * sizeof(int) + // Source index buffer
+                           nch * nr * nrt * num_topk * sizeof(int64_t) + // Top-k index buffer
+                           nch * nr * nrt * num_topk * sizeof(float) + // Top-k weight buffer
+                           nch * nr * nrt * sizeof(float) * num_scales // FP8 scale buffer
+                       <= static_cast<int64_t>(num_nvl_bytes));
     // EP16 and below fit the full 64-lane-warp intranode kernels (1024 threads = one warp per rank)
-    // Only EP32 needs the super_node kernels (32-lane emulated warps)
+    // EP32 uses 32-lane groups; EP40 uses 16-lane groups to fit one block.
     auto dispatch_launcher =
         super_node_kernels ? intranode::dispatch_super_node : intranode::dispatch;
     dispatch_launcher(
@@ -1114,14 +1113,13 @@ Buffer::intranode_combine(const torch::Tensor &x, const std::optional<torch::Ten
 
     // Combine data
     auto recv_x = torch::empty({num_recv_tokens, hidden}, x.options());
-    EP_HOST_ASSERT(num_channels * num_ranks * sizeof(int) * 2 + // Queue head and tail
-                           num_channels * num_ranks * config.num_max_nvl_chunked_recv_tokens *
-                               hidden * x.element_size() + // Data buffer
-                           num_channels * num_ranks * config.num_max_nvl_chunked_recv_tokens *
-                               sizeof(int) + // Source index buffer
-                           num_channels * num_ranks * config.num_max_nvl_chunked_recv_tokens *
-                               num_topk * sizeof(float) // Top-k weight buffer
-                       <= num_nvl_bytes);
+    // 64-bit arithmetic, matching the dispatch-side guard (see comment there).
+    const int64_t nch = num_channels, nr = num_ranks, nrt = config.num_max_nvl_chunked_recv_tokens;
+    EP_HOST_ASSERT(nch * nr * sizeof(int) * 2 + // Queue head and tail
+                           nch * nr * nrt * hidden * x.element_size() + // Data buffer
+                           nch * nr * nrt * sizeof(int) + // Source index buffer
+                           nch * nr * nrt * num_topk * sizeof(float) // Top-k weight buffer
+                       <= static_cast<int64_t>(num_nvl_bytes));
     if (gather_index.has_value()) {
         intranode::combine_gather(
             at::cuda::ScalarTypeToCudaDataType(x.scalar_type()), recv_x.data_ptr(), x.data_ptr(),

@@ -70,7 +70,7 @@ struct Config {
         constexpr int kNumMaxScales = 128;
         if (normal_mnnvl) {
             EP_HOST_ASSERT(num_ranks == 2 or num_ranks == 4 or num_ranks == 8 or
-                           num_ranks == 16 or num_ranks == 32);
+                           num_ranks == 16 or num_ranks == 32 or num_ranks == 40);
             EP_HOST_ASSERT(num_sms % 2 == 0);
             const int num_channels = num_sms / 2;
             size_t num_bytes = num_ranks * num_ranks * sizeof(int);

@@ -68,6 +68,8 @@ inline void LAUNCH_KERNEL_NON_COOPERATIVE(T &&config, Kern &&kernel, Args &&...a
         case_macro(16);                                                                            \
     case 32:                                                                                       \
         case_macro(32);                                                                            \
+    case 40:                                                                                       \
+        case_macro(40);                                                                            \
     default:                                                                                       \
         EP_HOST_ASSERT(false and "Unsupported ranks");                                             \
     }                                                                                              \
@@ -135,6 +137,8 @@ inline void LAUNCH_KERNEL_NON_COOPERATIVE(T &&config, Kern &&kernel, Args &&...a
         case_macro(dtype, 16);                                                                     \
     case 32:                                                                                       \
         case_macro(dtype, 32);                                                                     \
+    case 40:                                                                                       \
+        case_macro(dtype, 40);                                                                     \
     default:                                                                                       \
         EP_HOST_ASSERT(false and "Unsupported ranks");                                             \
     }                                                                                              \
