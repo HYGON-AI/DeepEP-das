@@ -6,7 +6,6 @@ export NCCL_IB_DISABLE=1
 export NCCL_SOCKET_IFNAME=${NCCL_SOCKET_IFNAME:-em2}
 export GLOO_SOCKET_IFNAME=${GLOO_SOCKET_IFNAME:-em2}
 export HIP_BUFFER_EXTRA_SIZE=0
-export ROCSHMEM_GDR_DISABLE_XDP=1
 
 # common
 # export HIP_VISIBLE_DEVICES=0,1,2,3
@@ -61,8 +60,11 @@ elif [ "$MODE" = "lowl_multi" ]; then
     export ROCSHMEM_IPC_MNVL_NPES=$MNVL_NPES
     export ROCSHMEM_BACKEND=gda
     export ROCSHMEM_GDA_PROVIDER=shca
-    # layered kernels assume 8 GPUs per node
-    unset DEEPEP_ENABLE_LL_LAYERED_OPT DEEPEP_ENABLE_LL_LAYERED_DEVELOP
+    export DEEPEP_ENABLE_LL_LAYERED_OPT=1
+    unset DEEPEP_ENABLE_LL_LAYERED_DEVELOP
+    if [ "$NUM_RANKS" -le "$MNVL_NPES" ]; then
+        unset DEEPEP_ENABLE_LL_LAYERED_OPT
+    fi
     echo "lowl_multi: ranks=$NUM_RANKS, super node size=$MNVL_NPES, experts=$NUM_EXPERTS"
     torchrun --nproc-per-node=1 --nnodes=$NNODES --node-rank=$NODE_RANK --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" ./test_low_latency.py --num-processes 4 --num-experts $NUM_EXPERTS
 elif [ "$MODE" = "norm" ]; then

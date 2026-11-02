@@ -1445,39 +1445,6 @@ void dispatch_ll_layered_adaptive_impl(void* packed_recv_x, void* packed_recv_x_
             compact_record_limit >= kWarpSize - 1 ? ~uint64_t{1} :
             (uint64_t{1} << (compact_record_limit + 1)) - 2;
     }
-    // Dispatch owns only its own admission. Combine builds its own Plan.
-    // If Dispatch cannot select Compact for any non-empty peer count, keep
-    // the canonical Dense kernel completely outside the Adaptive call graph.
-    // This is the only branch that removes Compact register allocation and
-    // device-call ABI overhead rather than merely skipping it at runtime.
-    const bool use_canonical_dense_hot_path =
-        compact_record_limit == 0 && !test_force_adaptive;
-    if (use_canonical_dense_hot_path) {
-        if (layered_adaptive_detail::test_peer_layout_telemetry_enabled()) {
-            std::fprintf(
-                stderr,
-                "DEEPEP_LL_STAGE_ROUTE stage=dispatch rank=%d "
-                "backend=layered_opt limit=0\n", rank);
-            std::fflush(stderr);
-        }
-        dispatch_ll_layered_opt(
-            packed_recv_x, packed_recv_x_scales, packed_recv_src_info,
-            packed_recv_weight_info, packed_recv_layout_range,
-            packed_recv_count, global_atomic_counter, recv_token_unique_map,
-            recv_token_unique_counter, recv_token_meta, rdma_recv_x,
-            rdma_recv_count, rdma_node_recv_flag, rdma_x, x, topk_idx,
-            topk_weights, node_topk_froward_rank_mask, node_tokens,
-            next_clean, num_next_clean_int, next_clean_node_tokens,
-            num_next_clean_node_tokens, num_tokens, hidden,
-            num_max_dispatch_tokens_per_rank, num_topk, num_experts, rank,
-            num_ranks, curr_xdp_reg, nvl_buffer_ptrs,
-            low_latency_buffer_idx, signaling_buffer_bytes_aligned,
-            send_buffer_bytes, send_buffer_stride, recv_buffer_stride,
-            quant_type, quant_group_size, fp8_round_scale, workspace,
-            num_device_sms, stream,
-            LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE);
-        return;
-    }
     if (!use_overlap_classifier) {
         SETUP_LAUNCH_CONFIG(
             1, layered_adaptive_detail::kDispatchPlanThreads, stream);

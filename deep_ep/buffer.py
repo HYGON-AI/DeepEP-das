@@ -124,8 +124,8 @@ class Buffer:
             else:
                 assert self.group_size % mnvl_npes == 0, \
                     f"EP size {self.group_size} must be a multiple of ROCSHMEM_IPC_MNVL_NPES ({mnvl_npes})"
-                assert not enable_ll_layered_opt, \
-                    "layered low-latency kernels assume 8 GPUs per node, unsupported with multi super node MNVL"
+                # The canonical layered kernel uses the MNVL super-node width
+                # for its IPC peer group and RDMA same-card mapping.
                 os.environ.setdefault("ROCSHMEM_BACKEND", "gda")
 
         self.runtime = deep_ep_cpp.Buffer(
@@ -309,10 +309,15 @@ class Buffer:
             Buffer.is_ll_layered_develop_enabled(num_ranks)
         )
         ll_layered_opt_token_nums_threshold = Buffer.ll_layered_opt_token_nums_threshold()
+        layered_nvl_peers = (
+            min(_get_env_int("ROCSHMEM_IPC_MNVL_NPES", 32), num_ranks)
+            if _get_env_int("ROCSHMEM_IPC_MNVL", 0) == 1
+            else min(8, num_ranks)
+        )
         return deep_ep_cpp.get_low_latency_rdma_size_hint(
             num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts, 
             quant_group_size, enable_ll_layered_opt, False,
-            ll_layered_opt_token_nums_threshold, num_topk
+            ll_layered_opt_token_nums_threshold, num_topk, layered_nvl_peers
         )
 
     def get_comm_stream(self) -> torch.Stream:

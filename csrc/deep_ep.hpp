@@ -86,7 +86,7 @@ private:
     void   *buffer_ptrs[NUM_MAX_MNNVL_PEERS] = {nullptr};
     void  **buffer_ptrs_gpu                = nullptr;
 
-    void* nvl_buffer_ptrs[2 * NUM_MAX_NVL_PEERS] = {nullptr};
+    void* nvl_buffer_ptrs[2 * NUM_MAX_MNNVL_PEERS] = {nullptr};
     void** nvl_buffer_ptrs_gpu = nullptr;
 
     // DUSHMEM Buffer
@@ -102,6 +102,7 @@ private:
     int* mask_buffer_ptr = nullptr;
     int* sync_buffer_ptr = nullptr;
     int ll_layered_opt_token_nums_threshold = 32;
+    int layered_nvl_peers = NUM_MAX_NVL_PEERS;
 
     // Device info and communication
     int               device_id;

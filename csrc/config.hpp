@@ -199,10 +199,12 @@ struct LowLatencyLayout {
     }
 
     LowLatencyLayout(void *rdma_buffer, void *rdma_buffer_hdp, int num_max_dispatch_tokens_per_rank, int hidden,
-                     int num_ranks, int num_experts, int quant_group_size=0, bool enable_ll_layered_opt=false, int ll_layered_opt_token_nums_threshold=32, int num_topk=8) {
+                     int num_ranks, int num_experts, int quant_group_size=0, bool enable_ll_layered_opt=false, int ll_layered_opt_token_nums_threshold=32, int num_topk=8,
+                     int num_layered_nvl_peers=NUM_MAX_NVL_PEERS) {
         const int num_scales = hidden / QUANTIZATION_GROUPSIZE; // 128
 
-        const int num_nodes = num_ranks / NUM_MAX_NVL_PEERS;
+        EP_HOST_ASSERT(num_layered_nvl_peers > 0 and num_ranks % num_layered_nvl_peers == 0);
+        const int num_nodes = num_ranks / num_layered_nvl_peers;
 
         // Dispatch and combine layout:
         //  - 2 symmetric odd/even buffers
@@ -322,11 +324,13 @@ struct LowLatencyLayout {
 
 inline size_t get_low_latency_rdma_size_hint(int num_max_dispatch_tokens_per_rank, int hidden,
                                              int num_ranks, int num_experts, int quant_group_size=0, bool enable_ll_layered_opt=false,
-                                             bool reserved_layered_backend=false, int ll_layered_opt_token_nums_threshold = 0, int num_topk=8) {
+                                             bool reserved_layered_backend=false, int ll_layered_opt_token_nums_threshold = 0, int num_topk=8,
+                                             int num_layered_nvl_peers=NUM_MAX_NVL_PEERS) {
     (void)reserved_layered_backend;
     auto num_bytes =
         LowLatencyLayout(nullptr, nullptr, num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts,
-        quant_group_size, enable_ll_layered_opt, ll_layered_opt_token_nums_threshold, num_topk)
+        quant_group_size, enable_ll_layered_opt, ll_layered_opt_token_nums_threshold, num_topk,
+        num_layered_nvl_peers)
             .total_bytes;
     return ((num_bytes + NUM_BUFFER_ALIGNMENT_BYTES) / NUM_BUFFER_ALIGNMENT_BYTES) *
            NUM_BUFFER_ALIGNMENT_BYTES;

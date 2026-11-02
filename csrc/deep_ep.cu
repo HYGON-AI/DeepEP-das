@@ -94,6 +94,17 @@ LayeredDevelopRuntimeConfig LayeredDevelopRuntimeConfig::from_environment() {
 
 namespace {
 
+int get_layered_nvl_peers() {
+    const char* enabled = std::getenv("ROCSHMEM_IPC_MNVL");
+    if (enabled == nullptr || std::string(enabled) != "1")
+        return NUM_MAX_NVL_PEERS;
+    const char* raw = std::getenv("ROCSHMEM_IPC_MNVL_NPES");
+    const int peers = raw == nullptr ? 32 : std::atoi(raw);
+    EP_HOST_ASSERT(peers == 4 || peers == 16 || peers == 32 || peers == 40);
+    EP_HOST_ASSERT(peers <= NUM_MAX_MNNVL_PEERS);
+    return peers;
+}
+
 bool is_valid_low_latency_route_mode(int mode) {
     return mode >= static_cast<int>(LowLatencyRouteMode::kLegacyEnvironment) &&
            mode <= static_cast<int>(LowLatencyRouteMode::kDevelopAdaptive);
@@ -141,6 +152,7 @@ Buffer::Buffer(int rank, int num_ranks, int64_t num_nvl_bytes, int64_t num_rdma_
       enable_ll_layered_opt(enable_ll_layered_opt),
       ll_layered_opt_token_nums_threshold(ll_layered_opt_token_nums_threshold),
       normal_mnnvl(normal_mnnvl),
+      layered_nvl_peers(std::min(get_layered_nvl_peers(), num_ranks)),
       shared_memory_allocator(normal_mnnvl),
       comm_stream(make_comm_stream()) {
     (void)reserved_layered_backend;
@@ -154,7 +166,10 @@ Buffer::Buffer(int rank, int num_ranks, int64_t num_nvl_bytes, int64_t num_rdma_
                        (normal_mnnvl or (low_latency_mode or num_rdma_bytes <= std::numeric_limits<int>::max())));
     EP_HOST_ASSERT(0 <= rank and rank < num_ranks and
                        (normal_mnnvl or num_ranks <= NUM_MAX_NVL_PEERS * NUM_MAX_RDMA_PEERS or low_latency_mode));
-    EP_HOST_ASSERT(normal_mnnvl or num_ranks < NUM_MAX_NVL_PEERS or num_ranks % NUM_MAX_NVL_PEERS == 0);
+    const int nvl_peer_width = low_latency_mode ? layered_nvl_peers : NUM_MAX_NVL_PEERS;
+    EP_HOST_ASSERT(normal_mnnvl or num_ranks < nvl_peer_width or num_ranks % nvl_peer_width == 0);
+    EP_HOST_ASSERT(not (low_latency_mode and enable_ll_layered_opt and num_ranks <= layered_nvl_peers) &&
+                   "layered low-latency requires more than one IPC peer group");
     EP_HOST_ASSERT(not normal_mnnvl or num_ranks == 2 or num_ranks == 4 or num_ranks == 8 or
                    num_ranks == 16 or num_ranks == 32 or num_ranks == 40);
     if (num_rdma_bytes > 0 and not normal_mnnvl)
@@ -176,20 +191,20 @@ Buffer::Buffer(int rank, int num_ranks, int64_t num_nvl_bytes, int64_t num_rdma_
         num_rdma_ranks = 1;
         num_nvl_ranks = num_ranks;
     } else {
-        rdma_rank = rank / NUM_MAX_NVL_PEERS;
-        nvl_rank = rank % NUM_MAX_NVL_PEERS;
-        num_rdma_ranks = ::max(1, num_ranks / NUM_MAX_NVL_PEERS);
-        num_nvl_ranks  = ::min(num_ranks, NUM_MAX_NVL_PEERS);
+        rdma_rank = rank / nvl_peer_width;
+        nvl_rank = rank % nvl_peer_width;
+        num_rdma_ranks = ::max(1, num_ranks / nvl_peer_width);
+        num_nvl_ranks  = ::min(num_ranks, nvl_peer_width);
     }
 #ifdef DISABLE_ROCSHMEM
     EP_HOST_ASSERT(num_rdma_ranks == 1 and not low_latency_mode and
                        "rocSHMEM is disabled during compilation, please install rocSHMEM by "
                        "following docs/install_dependencies.md");
 #endif
-    // NOTES: `sync` copies `NUM_MAX_NVL_PEERS` pointers into the GPU pointer arrays when
-    // not in normal MNVL mode, so the slots must be sized the same way to avoid OOB writes
-    // (e.g. single node with fewer than `NUM_MAX_NVL_PEERS` ranks)
-    const int64_t num_ptr_slots            = normal_mnnvl ? num_nvl_ranks : NUM_MAX_NVL_PEERS;
+    // Keep eight slots for ordinary nodes; low-latency IPC reserves the full peer capacity.
+    const int64_t num_ptr_slots            = normal_mnnvl ? num_nvl_ranks :
+                                             low_latency_mode ? NUM_MAX_MNNVL_PEERS :
+                                             NUM_MAX_NVL_PEERS;
     const int64_t barrier_signal_bytes     = num_ptr_slots * sizeof(int);
     const int64_t buffer_ptr_bytes         = num_ptr_slots * sizeof(void *);
     const int64_t barrier_signal_ptr_bytes = num_ptr_slots * sizeof(int *);
@@ -417,7 +432,9 @@ void Buffer::sync(const std::vector<int>                                &device_
 
         // Copy all buffer and barrier signal pointers to GPU
         // NOTES: must match `num_ptr_slots` in the constructor
-        const int pointer_count = normal_mnnvl ? num_nvl_ranks : NUM_MAX_NVL_PEERS;
+        const int pointer_count = normal_mnnvl ? num_nvl_ranks :
+                                  low_latency_mode ? NUM_MAX_MNNVL_PEERS :
+                                  NUM_MAX_NVL_PEERS;
         CUDA_CHECK(hipMemcpy(buffer_ptrs_gpu, buffer_ptrs,
                                          sizeof(void *) * pointer_count,
                                          hipMemcpyHostToDevice));
@@ -437,7 +454,9 @@ void Buffer::sync(const std::vector<int>                                &device_
         std::memcpy(root_unique_id.data(), root_unique_id_str.c_str(), root_unique_id_opt->size());
         auto dushmem_rank      = low_latency_mode ? rank : rdma_rank;
         auto num_dushmem_ranks = low_latency_mode ? num_ranks : num_rdma_ranks;
-        EP_HOST_ASSERT(dushmem_rank == internode::init(root_unique_id, dushmem_rank, num_dushmem_ranks, low_latency_mode));
+        EP_HOST_ASSERT(dushmem_rank == internode::init(
+            root_unique_id, dushmem_rank, num_dushmem_ranks, low_latency_mode,
+            layered_nvl_peers));
         internode::barrier();
 #if defined(DEEPEP_NO_RDMA_ATOMIC)
         rdma_atomic_set = true;
@@ -462,16 +481,20 @@ void Buffer::sync(const std::vector<int>                                &device_
         }
 
         if (low_latency_mode) {
-            const int local_base_rank = rdma_rank * NUM_MAX_NVL_PEERS;
-            for (int i = 0; i < NUM_MAX_NVL_PEERS; ++i) {
+            const int local_base_rank = (rank / layered_nvl_peers) * layered_nvl_peers;
+            const int hdp_offset = layered_nvl_peers == NUM_MAX_NVL_PEERS ?
+                                   NUM_MAX_NVL_PEERS : NUM_MAX_MNNVL_PEERS;
+            for (int i = 0; i < NUM_MAX_MNNVL_PEERS; ++i) {
                 const int peer_rank = local_base_rank + i;
-                nvl_buffer_ptrs[i] = peer_rank < num_ranks ? internode::ptr(rdma_buffer_ptr, peer_rank) : nullptr;
-                nvl_buffer_ptrs[NUM_MAX_NVL_PEERS + i] = peer_rank < num_ranks ? internode::ptr_hdp(rdma_buffer_ptr_hdp, peer_rank) : nullptr;
+                if (i < layered_nvl_peers && peer_rank < num_ranks) {
+                    nvl_buffer_ptrs[i] = internode::ptr(rdma_buffer_ptr, peer_rank);
+                    nvl_buffer_ptrs[hdp_offset + i] = internode::ptr_hdp(rdma_buffer_ptr_hdp, peer_rank);
+                }
             }
             CUDA_CHECK(hipMalloc(reinterpret_cast<void**>(&nvl_buffer_ptrs_gpu),
-                                 sizeof(void*) * 2 * NUM_MAX_NVL_PEERS));
+                                 sizeof(void*) * 2 * NUM_MAX_MNNVL_PEERS));
             CUDA_CHECK(hipMemcpy(nvl_buffer_ptrs_gpu, nvl_buffer_ptrs,
-                                 sizeof(void*) * 2 * NUM_MAX_NVL_PEERS, hipMemcpyHostToDevice));
+                                 sizeof(void*) * 2 * NUM_MAX_MNNVL_PEERS, hipMemcpyHostToDevice));
         }
 
         // Barrier
@@ -1674,7 +1697,7 @@ void Buffer::clean_low_latency_buffer(int num_max_dispatch_tokens_per_rank,
     auto layout = LowLatencyLayout(rdma_buffer_ptr, rdma_buffer_ptr_hdp, num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts,
                                    quant_group_size, enable_ll_layered_opt,
                                    ll_layered_opt_token_nums_threshold,
-                                   num_topk);
+                                   num_topk, layered_nvl_peers);
     auto clean_meta_0 = layout.buffers[0].clean_meta();
     auto clean_meta_1 = layout.buffers[1].clean_meta();
 
@@ -1737,7 +1760,7 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
     auto recv_token_meta = std::optional<torch::Tensor>();
 
     // Buffer control
-    LowLatencyLayout layout(rdma_buffer_ptr, rdma_buffer_ptr_hdp, num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts, quant_group_size, enable_ll_layered_opt, ll_layered_opt_token_nums_threshold, num_topk);
+    LowLatencyLayout layout(rdma_buffer_ptr, rdma_buffer_ptr_hdp, num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts, quant_group_size, enable_ll_layered_opt, ll_layered_opt_token_nums_threshold, num_topk, layered_nvl_peers);
     EP_HOST_ASSERT(layout.total_bytes <= num_rdma_bytes);
     auto buffer_idx = low_latency_buffer_idx;
     auto buffer = layout.buffers[buffer_idx];
@@ -1783,7 +1806,7 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
     int* recv_token_unique_map_ptr = nullptr;
     int* recv_token_unique_counter_ptr = nullptr;
     int64_t* recv_token_meta_ptr = nullptr;
-    uint32_t* node_topk_froward_rank_mask_ptr = nullptr;
+    void* node_topk_froward_rank_mask_ptr = nullptr;
     int* node_tokens_ptr = nullptr;
 
     // Allocate column-majored scales
@@ -1826,9 +1849,12 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
         recv_token_unique_counter_ptr = recv_token_unique_counter->data_ptr<int>();
         recv_token_meta = torch::empty({num_ranks * num_max_dispatch_tokens_per_rank}, torch::dtype(torch::kInt64).device(torch::kCUDA));
         recv_token_meta_ptr = recv_token_meta->data_ptr<int64_t>();
-        node_topk_froward_rank_mask = torch::empty({num_rdma_ranks * num_max_dispatch_tokens_per_rank}, torch::dtype(torch::kUInt32).device(torch::kCUDA));
-        node_topk_froward_rank_mask_ptr = node_topk_froward_rank_mask->data_ptr<uint32_t>();
-        node_tokens = torch::empty({num_rdma_ranks}, torch::dtype(torch::kInt32).device(torch::kCUDA));
+        const int layered_num_nodes = num_ranks / layered_nvl_peers;
+        EP_HOST_ASSERT(not enable_ll_layered_develop or layered_nvl_peers == NUM_MAX_NVL_PEERS);
+        node_topk_froward_rank_mask = torch::empty({layered_num_nodes * num_max_dispatch_tokens_per_rank},
+            torch::dtype(enable_ll_layered_develop ? torch::kUInt32 : torch::kUInt64).device(torch::kCUDA));
+        node_topk_froward_rank_mask_ptr = node_topk_froward_rank_mask->data_ptr();
+        node_tokens = torch::empty({layered_num_nodes}, torch::dtype(torch::kInt32).device(torch::kCUDA));
         node_tokens_ptr = node_tokens->data_ptr<int>();
 
         // Kernel launch
@@ -1845,7 +1871,7 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
                 recv_token_unique_map_ptr, recv_token_unique_counter_ptr, recv_token_meta_ptr,
                 buffer.dispatch_rdma_recv_data_buffer, buffer.dispatch_rdma_recv_count_buffer, buffer.dispatch_rdma_node_recv_flag_buffer,
                 buffer.dispatch_rdma_send_buffer,
-                x.data_ptr(), topk_idx.data_ptr<int64_t>(), topk_weights.data_ptr<float>(), node_topk_froward_rank_mask_ptr, node_tokens_ptr,
+                x.data_ptr(), topk_idx.data_ptr<int64_t>(), topk_weights.data_ptr<float>(), static_cast<uint32_t*>(node_topk_froward_rank_mask_ptr), node_tokens_ptr,
                 next_clean_meta.first, next_clean_meta.second, next_clean_node_meta.first, next_clean_node_meta.second,
                 num_tokens, hidden, num_max_dispatch_tokens_per_rank,
                 num_topk, num_experts, rank, num_ranks, curr_xdp_reg,
@@ -1876,14 +1902,15 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
                                 recv_token_meta_ptr,        // [num_ranks * num_max_dispatch_tokens_per_rank]
                                 buffer.dispatch_rdma_recv_data_buffer, buffer.dispatch_rdma_recv_count_buffer, buffer.dispatch_rdma_node_recv_flag_buffer,
                                 buffer.dispatch_rdma_send_buffer,
-                                x.data_ptr(), topk_idx.data_ptr<int64_t>(), topk_weights.data_ptr<float>(), node_topk_froward_rank_mask_ptr, node_tokens_ptr,
+                                x.data_ptr(), topk_idx.data_ptr<int64_t>(), topk_weights.data_ptr<float>(), static_cast<uint64_t*>(node_topk_froward_rank_mask_ptr), node_tokens_ptr,
                                 next_clean_meta.first, next_clean_meta.second, next_clean_node_meta.first, next_clean_node_meta.second,
                                 num_tokens, hidden, num_max_dispatch_tokens_per_rank,
                                 num_topk, num_experts, rank, num_ranks, curr_xdp_reg,
                                 nvl_buffer_ptrs_gpu, buffer_idx, buffer.signaling_buffer_bytes_aligned,
                                 buffer.send_buffer_bytes, buffer.send_buffer_stride, buffer.recv_buffer_stride,
                                 quant_type, quant_group_size, fp8_round_scale,
-                                workspace, num_device_sms, launch_stream, phases);
+                                workspace, num_device_sms, launch_stream, phases,
+                                layered_nvl_peers);
         };
         launcher(return_recv_hook ? LOW_LATENCY_SEND_PHASE : (LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE));
 
@@ -2020,7 +2047,7 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
     int* atomic_counter_per_node_ptr = nullptr;
 
     // Buffer control
-    LowLatencyLayout layout(rdma_buffer_ptr, rdma_buffer_ptr_hdp, num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts, 0, enable_ll_layered_opt, ll_layered_opt_token_nums_threshold, num_topk);
+    LowLatencyLayout layout(rdma_buffer_ptr, rdma_buffer_ptr_hdp, num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts, 0, enable_ll_layered_opt, ll_layered_opt_token_nums_threshold, num_topk, layered_nvl_peers);
     EP_HOST_ASSERT(layout.total_bytes <= num_rdma_bytes);
     auto buffer_idx = low_latency_buffer_idx;
     auto buffer = layout.buffers[buffer_idx];
@@ -2049,13 +2076,15 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
     auto next_clean_meta = next_buffer.clean_meta();
     auto next_clean_node_meta = next_buffer.clean_node_meta();
     if (enable_ll_layered_opt && num_combined_tokens >= ll_layered_opt_token_nums_threshold) {
-        atomic_counter_per_node = torch::empty({num_rdma_ranks}, torch::dtype(torch::kInt32).device(torch::kCUDA));
+        atomic_counter_per_node = torch::empty({num_ranks / layered_nvl_peers}, torch::dtype(torch::kInt32).device(torch::kCUDA));
         atomic_counter_per_node_ptr = atomic_counter_per_node->data_ptr<int>();
 
         const auto layered_develop_route = resolve_layered_develop_route(
             low_latency_route_mode, layered_develop_runtime_config);
         const bool enable_ll_layered_develop = layered_develop_route.enabled;
+        EP_HOST_ASSERT(not enable_ll_layered_develop or layered_nvl_peers == NUM_MAX_NVL_PEERS);
         if (enable_ll_layered_develop) {
+            EP_HOST_ASSERT(node_topk_froward_rank_mask->scalar_type() == torch::kUInt32);
             EP_HOST_ASSERT(!return_recv_hook &&
                            "layered_develop combine requires return_recv_hook=false");
             internode_ll::combine_ll_layered_develop_facade(
@@ -2081,13 +2110,14 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
         }
 
         using LayeredCombineFn = decltype(&internode_ll::combine_ll_layered_opt);
+        EP_HOST_ASSERT(node_topk_froward_rank_mask->scalar_type() == torch::kUInt64);
         const LayeredCombineFn layered_combine_fn = &internode_ll::combine_ll_layered_opt;
 
         auto launcher = [=](int phases) {
             layered_combine_fn(combined_x.data_ptr(),
                                   buffer.combine_rdma_recv_data_buffer, buffer.combine_rdma_recv_flag_buffer, buffer.combine_rdma_node_recv_flag_buffer,
                                   buffer.combine_rdma_send_buffer,
-                                  x.data_ptr(), topk_idx.data_ptr<int64_t>(), topk_weights.data_ptr<float>(), node_topk_froward_rank_mask->data_ptr<uint32_t>(), node_tokens->data_ptr<int>(),
+                                  x.data_ptr(), topk_idx.data_ptr<int64_t>(), topk_weights.data_ptr<float>(), node_topk_froward_rank_mask->data_ptr<uint64_t>(), node_tokens->data_ptr<int>(),
                                   src_info.data_ptr<int64_t>(), weight_info->data_ptr<float>(), token_unique_counter->data_ptr<int>(), token_meta->data_ptr<int64_t>(), layout_range.data_ptr<int64_t>(),
                                   global_atomic_counter.data_ptr<int>(), atomic_counter_per_node_ptr,
                                   next_clean_meta.first, next_clean_meta.second, next_clean_node_meta.first, next_clean_node_meta.second,
@@ -2096,7 +2126,7 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
                                   nvl_buffer_ptrs_gpu, buffer_idx, buffer.signaling_buffer_bytes_aligned,
                                   buffer.send_buffer_bytes, buffer.send_buffer_stride, buffer.recv_buffer_stride,
                                   workspace, num_device_sms, num_sms, launch_stream,
-                                  phases);
+                                  phases, layered_nvl_peers);
         };
         launcher(return_recv_hook ? LOW_LATENCY_SEND_PHASE : (LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE));
     
@@ -2200,7 +2230,9 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
 
 torch::Tensor Buffer::get_next_low_latency_combine_buffer(int num_max_dispatch_tokens_per_rank, int hidden, int num_experts) {
 
-    LowLatencyLayout layout(rdma_buffer_ptr, rdma_buffer_ptr_hdp, num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts);
+    LowLatencyLayout layout(rdma_buffer_ptr, rdma_buffer_ptr_hdp, num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts,
+                            0, enable_ll_layered_opt, ll_layered_opt_token_nums_threshold, 8,
+                            layered_nvl_peers);
     auto buffer = layout.buffers[low_latency_buffer_idx];
     auto dtype = torch::kBFloat16;
     auto num_msg_elems = static_cast<int>(buffer.num_bytes_per_combine_msg / elementSize(torch::kBFloat16));

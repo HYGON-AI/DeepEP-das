@@ -784,30 +784,6 @@ void combine_ll_layered_adaptive_impl(void* combined_x,
             combine_cost_model,
             static_cast<uint32_t>(num_combined_tokens), record_stride,
             /*separate_plan_launch=*/false);
-    if (combine_compact_record_limit == 0) {
-        if (layered_adaptive_detail::test_peer_layout_telemetry_enabled()) {
-            std::fprintf(
-                stderr,
-                "DEEPEP_LL_STAGE_ROUTE stage=combine rank=%d "
-                "backend=layered_opt limit=0\n", rank);
-            std::fflush(stderr);
-        }
-        combine_ll_layered_opt(
-            combined_x, rdma_recv_x, rdma_recv_flag, rdma_node_recv_flag,
-            rdma_send_x, x, topk_idx, topk_weights,
-            node_topk_froward_rank_mask, node_tokens, src_info, weight_info,
-            recv_token_unique_counter, recv_token_meta, layout_range,
-            global_atomic_counter, atomic_counter_per_node, next_clean,
-            num_next_clean_int, next_clean_node_tokens,
-            num_next_clean_node_tokens, num_combined_tokens, hidden,
-            num_max_dispatch_tokens_per_rank, num_topk, num_experts, rank,
-            num_ranks, curr_xdp_reg, nvl_buffer_ptrs,
-            low_latency_buffer_idx, signaling_buffer_bytes_aligned,
-            send_buffer_bytes, send_buffer_stride, recv_buffer_stride,
-            workspace, num_device_sms, num_sms, stream,
-            LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE);
-        return;
-    }
     int num_warp_groups = 4, num_warps_per_group = 4, num_warps = 16;
     // In combine mode, there is no need to split warp groups; all available CUs are used.
     num_sms = num_device_sms;
