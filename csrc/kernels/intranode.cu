@@ -11,7 +11,7 @@ namespace deep_ep {
 
 namespace intranode {
 
-template <int kNumRanks>
+template <int kNumRanks, int kNumThreads>
 __global__ void
 notify_dispatch(const int *num_tokens_per_rank, int *moe_recv_counter_mapped,
                 const int *num_tokens_per_expert, int *moe_recv_expert_counter_mapped,
@@ -34,23 +34,23 @@ notify_dispatch(const int *num_tokens_per_rank, int *moe_recv_counter_mapped,
         // Barrier first
         barrier_block<kNumRanks, true>(barrier_signal_ptrs, rank);
 
-        int *per_rank_buffer, *per_expert_buffer;
-        if (thread_id < kNumRanks) {
-            per_rank_buffer   = static_cast<int *>(buffer_ptrs[thread_id]);
-            per_expert_buffer = per_rank_buffer + kNumRanks * kNumRanks;
-        }
-
-        // After this loop:
+        // After this block:
         //  - `per_rank_buffer[rank][i, j]` means the number of tokens from rank i to rank j
         //  - `per_expert_buffer[rank][i, j]` means the number of tokens from rank i to local expert
         //  j
         int num_experts_per_rank = num_experts / kNumRanks;
         if (thread_id < kNumRanks) {
+            auto per_rank_buffer = static_cast<int *>(buffer_ptrs[thread_id]);
             per_rank_buffer[rank * kNumRanks + thread_id] = num_tokens_per_rank[thread_id];
-#pragma unroll
-            for (int i = 0; i < num_experts_per_rank; ++i)
-                per_expert_buffer[rank * num_experts_per_rank + i] =
-                    num_tokens_per_expert[thread_id * num_experts_per_rank + i];
+        }
+        // Every thread takes a strided share of the `kNumRanks * num_experts_per_rank` expert
+        // counts. `idx = dst * num_experts_per_rank + i` is also the index into
+        // `num_tokens_per_expert`, and neighbouring threads write neighbouring slots of the same
+        // peer's `per_expert_buffer`.
+        for (int idx = thread_id; idx < kNumRanks * num_experts_per_rank; idx += num_threads) {
+            const int dst = idx / num_experts_per_rank, i = idx - dst * num_experts_per_rank;
+            auto per_expert_buffer = static_cast<int *>(buffer_ptrs[dst]) + kNumRanks * kNumRanks;
+            per_expert_buffer[rank * num_experts_per_rank + i] = num_tokens_per_expert[idx];
         }
 
         // Wait for all ranks to be finished
@@ -75,6 +75,7 @@ notify_dispatch(const int *num_tokens_per_rank, int *moe_recv_counter_mapped,
         // host-mapped, and a device read would go over PCIe.
         constexpr int kMaxLocalExpertsForScatter = NUM_MAX_LOCAL_EXPERTS_FOR_SCATTER;
         __shared__ int shared_aligned_counts[kMaxLocalExpertsForScatter];
+        __shared__ int shared_chunk_sums[kNumThreads];
         for (int e = thread_id; e < num_experts_per_rank; e += num_threads) {
             int sum = 0;
 #pragma unroll
@@ -91,10 +92,25 @@ notify_dispatch(const int *num_tokens_per_rank, int *moe_recv_counter_mapped,
             }
         }
         __syncthreads();
-        // ~36 local experts, so one serial thread beats a scan.
-        if (scatter_counters != nullptr and thread_id == 0) {
+        // Exclusive scan of the aligned counts into `scatter_counters`. Each thread owns one
+        // contiguous chunk of experts (a single expert while `num_experts_per_rank <= num_threads`),
+        // so the serial part is a chunk-sized loop plus a sum over the earlier threads' chunks.
+        // `scatter_counters` is a kernel argument, so the whole block takes this branch together
+        // and the `__syncthreads()` inside it is safe.
+        if (scatter_counters != nullptr) {
+            EP_DEVICE_ASSERT(num_threads == kNumThreads);
+            const int chunk       = (num_experts_per_rank + num_threads - 1) / num_threads;
+            const int chunk_begin = min(thread_id * chunk, num_experts_per_rank);
+            const int chunk_end   = min(chunk_begin + chunk, num_experts_per_rank);
+            int       chunk_sum   = 0;
+            for (int i = chunk_begin; i < chunk_end; ++i)
+                chunk_sum += shared_aligned_counts[i];
+            shared_chunk_sums[thread_id] = chunk_sum;
+            __syncthreads();
             int acc = 0;
-            for (int i = 0; i < num_experts_per_rank; ++i) {
+            for (int t = 0; t < thread_id; ++t)
+                acc += shared_chunk_sums[t];
+            for (int i = chunk_begin; i < chunk_end; ++i) {
                 scatter_counters[i] = acc;
                 acc += shared_aligned_counts[i];
             }
@@ -155,7 +171,7 @@ void notify_dispatch(const int *num_tokens_per_rank, int *moe_recv_counter_mappe
                      int num_channels, int *scatter_counters,
                      int *scatter_m_indices, int scatter_m_indices_len) {
 #define NOTIFY_DISPATCH_LAUNCH_CASE(ranks)                                                         \
-    LAUNCH_KERNEL_NON_COOPERATIVE(&cfg, notify_dispatch<ranks>, num_tokens_per_rank,               \
+    LAUNCH_KERNEL_NON_COOPERATIVE(&cfg, (notify_dispatch<ranks, kNumThreads>), num_tokens_per_rank,               \
                                   moe_recv_counter_mapped, num_tokens_per_expert,                  \
                                   moe_recv_expert_counter_mapped, moe_recv_tokens_per_experts,     \
                                   num_experts, num_tokens, num_channels, is_token_in_rank,         \
@@ -167,7 +183,10 @@ void notify_dispatch(const int *num_tokens_per_rank, int *moe_recv_counter_mappe
 
     constexpr int kNumThreads = 128;
     EP_HOST_ASSERT(num_experts % num_ranks == 0);
-    EP_HOST_ASSERT(num_experts / num_ranks <= kNumThreads and num_ranks <= kNumThreads);
+    // The per-expert reduction strides over `num_threads`, so the local expert count is no longer
+    // bounded by the block size; it is bounded by `NUM_MAX_LOCAL_EXPERTS` (host-mapped counters).
+    EP_HOST_ASSERT(num_experts / num_ranks <= NUM_MAX_LOCAL_EXPERTS);
+    EP_HOST_ASSERT(num_ranks <= kNumThreads);
 
     SETUP_LAUNCH_CONFIG(1 + num_ranks, kNumThreads, stream);
     SWITCH_RANKS(NOTIFY_DISPATCH_LAUNCH_CASE);

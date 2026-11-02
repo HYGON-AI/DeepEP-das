@@ -688,8 +688,8 @@ Buffer::intranode_dispatch(
         EP_HOST_ASSERT(not cached_mode);
         // Both receive kernels implement scatter with their own subgroup width.
         EP_HOST_ASSERT(not super_node_kernels or num_ranks <= kEmulatedWarpSize);
-        // notify_dispatch seeds the counters out of shared memory, so reject the oversized case
-        // here instead of trapping the device mid-run.
+        // notify_dispatch seeds the counters out of a fixed-size shared array, so reject the
+        // oversized case here instead of trapping the device mid-run.
         EP_HOST_ASSERT(num_local_experts <= NUM_MAX_LOCAL_EXPERTS_FOR_SCATTER);
         EP_HOST_ASSERT(topk_idx.has_value());
         // The scatter resolves the top-k destinations in one lane-parallel pass (lane k owns
