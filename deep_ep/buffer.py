@@ -541,8 +541,9 @@ class Buffer:
 
         # Set for one call by dispatch_scatter, so dispatch keeps the upstream signature and a
         # caller can feature-detect the fusion with hasattr(buffer, "dispatch_scatter").
-        scatter_x, scatter_x_scales, scatter_output_index, scatter_m_indices = (
-            self._fused_scatter if self._fused_scatter is not None else (None,) * 4
+        scatter_x, scatter_x_scales, scatter_output_index, scatter_m_indices, drop_on_overflow, scatter_stats, scatter_topk_weights = (
+            self._fused_scatter if self._fused_scatter is not None
+            else (None, None, None, None, False, None, None)
         )
 
         # Internode
@@ -578,16 +579,16 @@ class Buffer:
         # Launch the kernel with cached or non-cached mode
         x, x_scales = x if isinstance(x, tuple) else (x, None)
         if handle is not None:
-            # The cached path has no per-expert counts to seed the cursors; silent drop would
-            # leave scatter_x uninitialised for the grouped GEMM.
-            if (
-                scatter_x is not None
-                or scatter_x_scales is not None
-                or scatter_output_index is not None
-                or scatter_m_indices is not None
-            ):
-                raise NotImplementedError(
-                    "dispatch_scatter is only supported on the non-cached intranode path"
+            # Cached scatter replay: reuse the forward-generated layout.
+            if scatter_m_indices is not None:
+                raise ValueError(
+                    "scatter_m_indices cannot be passed in cached mode; "
+                    "it is fixed by the forward dispatch"
+                )
+            if scatter_topk_weights is not None:
+                raise ValueError(
+                    "scatter_topk_weights cannot be passed in cached mode; "
+                    "the forward dispatch already placed them"
                 )
             assert topk_idx is None and topk_weights is None
             (
@@ -616,10 +617,16 @@ class Buffer:
                 getattr(previous_event, "event", None),
                 async_finish,
                 allocate_on_comm_stream,
+                scatter_x,
+                scatter_x_scales,
+                scatter_output_index,
+                # Replay never rewrites m_indices: the forward dispatch already fixed it.
                 None,
                 None,
-                None,
-                None,
+                # In cached mode the drop flag is a no-op: the replayed index already marks
+                # dropped routes with -1 and they are skipped.
+                drop_on_overflow,
+                scatter_stats,
             )
             return (
                 (recv_x, recv_x_scales) if x_scales is not None else recv_x,
@@ -669,6 +676,9 @@ class Buffer:
                 scatter_x_scales,
                 scatter_output_index,
                 scatter_m_indices,
+                scatter_topk_weights,
+                drop_on_overflow,
+                scatter_stats,
             )
             handle = (
                 rank_prefix_matrix,
@@ -729,8 +739,8 @@ class Buffer:
 
         # Set for the duration of one call by combine_gather; see dispatch for why the fused
         # arguments travel this way instead of in combine's signature.
-        gather_index, gather_topk_ids, gather_weights = (
-            self._fused_gather if self._fused_gather is not None else (None,) * 3
+        gather_index, gather_topk_ids, gather_weights, out, out_topk_weights = (
+            self._fused_gather if self._fused_gather is not None else (None,) * 5
         )
 
         # Internode
@@ -739,6 +749,10 @@ class Buffer:
             if gather_index is not None or gather_topk_ids is not None or gather_weights is not None:
                 raise NotImplementedError(
                     "combine_gather is only supported on the intranode combine path"
+                )
+            if out is not None or out_topk_weights is not None:
+                raise NotImplementedError(
+                    "caller-provided combine outputs are only supported on the intranode combine path"
                 )
             return self.internode_combine(
                 x, handle, topk_weights, bias, config, previous_event, async_finish, allocate_on_comm_stream
@@ -765,6 +779,8 @@ class Buffer:
             gather_index,
             gather_topk_ids,
             gather_weights,
+            out,
+            out_topk_weights,
         )
         return recv_x, recv_topk_weights, EventOverlap(event)
 
@@ -775,16 +791,30 @@ class Buffer:
         scatter_output_index: torch.Tensor,
         scatter_x_scales: Optional[torch.Tensor] = None,
         scatter_m_indices: Optional[torch.Tensor] = None,
+        scatter_topk_weights: Optional[torch.Tensor] = None,
+        drop_on_overflow: bool = False,
+        scatter_stats: Optional[torch.Tensor] = None,
         **kwargs,
     ):
         """Dispatch that also writes the expert-major layout, replacing a separate ep_scatter.
-        With num_worst_tokens size scatter_x for that bound plus per-expert alignment slack; without it the buffers are grown from the host-synced counts."""
+        With num_worst_tokens size scatter_x for that bound plus per-expert alignment slack; without it the buffers are grown from the host-synced counts.
+
+        `scatter_topk_weights` is an FP32 `[scatter_x.size(0)]` buffer that receives one routing
+        weight per expert-major row, in the same row order as `scatter_x`; alignment padding reads 0.
+
+        With `drop_on_overflow`, `scatter_x.size(0)` is a fixed capacity: routes that do not fit
+        are dropped (their `scatter_output_index` entry becomes -1 and their weight 0) while the
+        buffer keeps its address and shape. `scatter_stats` receives int32 `[4, num_local_experts]`:
+        first row, kept valid tokens, padded rows, and pre-truncation required rows."""
         assert self._fused_scatter is None, "dispatch_scatter is not re-entrant"
         self._fused_scatter = (
             scatter_x,
             scatter_x_scales,
             scatter_output_index,
             scatter_m_indices,
+            drop_on_overflow,
+            scatter_stats,
+            scatter_topk_weights,
         )
         try:
             return self.dispatch(x, **kwargs)
@@ -798,12 +828,24 @@ class Buffer:
         gather_index: torch.Tensor,
         gather_topk_ids: torch.Tensor,
         gather_weights: torch.Tensor,
+        out: Optional[torch.Tensor] = None,
+        out_topk_weights: Optional[torch.Tensor] = None,
         **kwargs,
     ):
         """Combine that reduces the expanded MoE output itself, replacing a separate ep_gather.
-        `x` has one row per (token, k); k with `gather_topk_ids[k] < 0` is skipped."""
+        `x` has one row per (token, k); k with `gather_topk_ids[k] < 0` is skipped.
+
+        A `topk_weights` passed through `**kwargs` carries a weight *gradient* here, not a
+        forward weight: it must be FP32 `[x.size(0)]`, one value per `x` row in the same row
+        order as `dispatch_scatter`'s `scatter_topk_weights`, picked up through `gather_index`
+        exactly like `x` itself. The reduction still returns it as `[num_recv_tokens, num_topk]`
+        (same shape `recv_x` and `out`'s row count share), in original-token order; it is not
+        tied to `x.size(0)`.
+
+        `out` / `out_topk_weights` are caller-owned destinations written in place; the returned
+        tensors then share their storage, so no result buffer is allocated or copied."""
         assert self._fused_gather is None, "combine_gather is not re-entrant"
-        self._fused_gather = (gather_index, gather_topk_ids, gather_weights)
+        self._fused_gather = (gather_index, gather_topk_ids, gather_weights, out, out_topk_weights)
         try:
             return self.combine(x, handle, **kwargs)
         finally:

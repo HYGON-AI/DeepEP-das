@@ -64,7 +64,8 @@ void notify_dispatch(const int *num_tokens_per_rank, int *moe_recv_counter_mappe
                      const bool *is_token_in_rank, int *channel_prefix_matrix,
                      int *rank_prefix_matrix_copy, int num_memset_int, int expert_alignment,
                      void **buffer_ptrs, int **barrier_signal_ptrs, int rank, hipStream_t stream,
-                     int num_sms, int *scatter_counters,
+                     int num_sms, int *scatter_counters, int *scatter_limits,
+                     int *scatter_stats, int scatter_capacity,
                      int *scatter_m_indices, int scatter_m_indices_len);
 
 void cached_notify_dispatch(const int *rank_prefix_matrix, int num_memset_int, void **buffer_ptrs,
@@ -78,8 +79,9 @@ void dispatch(void *recv_x, float *recv_x_scales, int *recv_src_idx, int64_t *re
               int scale_token_stride, int scale_hidden_stride, void **buffer_ptrs, int rank,
               int num_ranks, hipStream_t stream, int num_sms, int num_max_send_tokens,
               int num_recv_buffer_tokens, void *scatter_x, int scatter_rows,
-              float *scatter_x_scales, int *scatter_output_index, int *scatter_m_indices,
-              int *scatter_counters);
+              float *scatter_x_scales, float *scatter_topk_weights, int *scatter_output_index,
+              int *scatter_m_indices, int *scatter_counters, int *scatter_limits,
+              int scatter_topk);
 
 void dispatch_super_node(void *recv_x, float *recv_x_scales, int *recv_src_idx,
                          int64_t *recv_topk_idx, float *recv_topk_weights,
@@ -92,8 +94,9 @@ void dispatch_super_node(void *recv_x, float *recv_x_scales, int *recv_src_idx,
                          int scale_hidden_stride, void **buffer_ptrs, int rank,
                          int num_ranks, hipStream_t stream, int num_sms,
                          int num_max_send_tokens, int num_recv_buffer_tokens, void *scatter_x,
-                         int scatter_rows, float *scatter_x_scales, int *scatter_output_index,
-                         int *scatter_m_indices, int *scatter_counters);
+                         int scatter_rows, float *scatter_x_scales, float *scatter_topk_weights,
+                         int *scatter_output_index, int *scatter_m_indices, int *scatter_counters,
+                         int *scatter_limits, int scatter_topk);
 
 void cached_notify_combine(void **buffer_ptrs, int *send_head, int num_channels,
                            int num_recv_tokens, int num_memset_int, int **barrier_signal_ptrs,
@@ -127,7 +130,8 @@ void combine_gather(hipDataType type, void *recv_x, const void *x, int x_rows, c
                  const int *send_head, int num_recv_tokens, int num_slots, int hidden,
                  void **buffer_ptrs, int **barrier_signal_ptrs, int rank, int num_ranks,
                  hipStream_t stream, const int *gather_index, const int64_t *gather_topk_ids,
-                 const float *gather_weights, int gather_topk);
+                 const float *gather_weights, int gather_topk, const float *topk_weights,
+                 float *recv_topk_weights, int num_topk);
 
 } // namespace intranode
 

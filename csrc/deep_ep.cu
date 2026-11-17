@@ -590,7 +590,9 @@ Buffer::intranode_dispatch(
     bool async, bool allocate_on_comm_stream, const std::optional<torch::Tensor> &scatter_x,
     const std::optional<torch::Tensor> &scatter_x_scales,
     const std::optional<torch::Tensor> &scatter_output_index,
-    const std::optional<torch::Tensor> &scatter_m_indices) {
+    const std::optional<torch::Tensor> &scatter_m_indices,
+    const std::optional<torch::Tensor> &scatter_topk_weights,
+    bool drop_on_overflow, const std::optional<torch::Tensor> &scatter_stats) {
     bool cached_mode = cached_rank_prefix_matrix.has_value();
 
     // One channel use two blocks, even-numbered blocks for sending, odd-numbered blocks for
@@ -682,34 +684,74 @@ Buffer::intranode_dispatch(
 
     // Validate the fused-scatter destination before the stream switch below: a throw from these
     // must not leave the caller's current stream on our comm stream.
+    int scatter_topk = 0;
+    // `drop_on_overflow` only has meaning together with a scatter destination; without one the
+    // capacity below would be read from an empty optional.
+    EP_HOST_ASSERT(not drop_on_overflow or scatter_x.has_value());
     if (scatter_x.has_value()) {
-        // Needs notify_dispatch's counts (not the cached path). With num_worst_tokens the outputs
-        // are checked here before any traffic; without it they are sized after the CPU sync below.
-        EP_HOST_ASSERT(not cached_mode);
-        // Both receive kernels implement scatter with their own subgroup width.
-        EP_HOST_ASSERT(not super_node_kernels or num_ranks <= kEmulatedWarpSize);
-        // notify_dispatch seeds the counters out of a fixed-size shared array, so reject the
-        // oversized case here instead of trapping the device mid-run.
-        EP_HOST_ASSERT(num_local_experts <= NUM_MAX_LOCAL_EXPERTS_FOR_SCATTER);
-        EP_HOST_ASSERT(topk_idx.has_value());
-        // The scatter resolves the top-k destinations in one lane-parallel pass (lane k owns
-        // topk k), so beyond kWarpSize the lanes wrap and scatter into the wrong rows.
-        EP_HOST_ASSERT(num_topk <= (super_node_kernels ? kEmulatedWarpSize : kWarpSize));
         EP_HOST_ASSERT(scatter_output_index.has_value());
+        EP_HOST_ASSERT(scatter_output_index->scalar_type() == torch::kInt32);
+        EP_HOST_ASSERT(scatter_output_index->dim() == 2 and scatter_output_index->is_contiguous());
+        scatter_topk = static_cast<int>(scatter_output_index->size(1));
+        EP_HOST_ASSERT(scatter_topk <= (super_node_kernels ? kEmulatedWarpSize : kWarpSize));
+
+        if (cached_mode) {
+            // Cached scatter replay: validate the index and buffers match the forward layout.
+            EP_HOST_ASSERT(scatter_m_indices.has_value() == false);
+            EP_HOST_ASSERT(scatter_output_index->size(0) >= cached_num_recv_tokens);
+            // The replay derives the row stride from this index's own width, so an empty table
+            // would index one row per token regardless of the forward layout. Forward is pinned
+            // to `num_topk` above; replay has no top-k argument to compare against.
+            EP_HOST_ASSERT(scatter_topk > 0);
+        } else {
+            // Forward scatter: needs notify_dispatch's counts. With num_worst_tokens the outputs
+            // are checked here before any traffic; without it they are sized after the CPU sync below.
+            EP_HOST_ASSERT(not super_node_kernels or num_ranks <= kEmulatedWarpSize);
+            // notify_dispatch seeds the counters out of a fixed-size shared array, so reject the
+            // oversized case here instead of trapping the device mid-run.
+            EP_HOST_ASSERT(num_local_experts <= NUM_MAX_LOCAL_EXPERTS_FOR_SCATTER);
+            EP_HOST_ASSERT(topk_idx.has_value());
+            EP_HOST_ASSERT(scatter_topk == num_topk);
+            EP_HOST_ASSERT(num_worst_tokens == 0 or
+                           scatter_output_index->size(0) >= num_worst_tokens);
+        }
         EP_HOST_ASSERT(scatter_x->dim() == 2 and scatter_x->is_contiguous());
         EP_HOST_ASSERT(scatter_x->size(1) == hidden);
         EP_HOST_ASSERT(scatter_x->element_size() == x.element_size());
+        // Every destination is handed to the kernel as a raw pointer, so a tensor on another GPU
+        // (or on the host) would be dereferenced by the wrong device. Check all of them here.
+        EP_HOST_ASSERT(scatter_x->device() == x.device());
+        EP_HOST_ASSERT(scatter_output_index->device() == x.device());
+        if (scatter_x_scales.has_value())
+            EP_HOST_ASSERT(scatter_x_scales->device() == x.device());
+        if (scatter_m_indices.has_value())
+            EP_HOST_ASSERT(scatter_m_indices->device() == x.device());
+        if (scatter_topk_weights.has_value())
+            EP_HOST_ASSERT(scatter_topk_weights->device() == x.device());
+        if (scatter_stats.has_value())
+            EP_HOST_ASSERT(scatter_stats->device() == x.device());
+        if (drop_on_overflow and not cached_mode) {
+            // The capacity is the caller's buffer and must stay fixed across replays. In cached
+            // mode the flag is a no-op: the replay follows the forward index, which already
+            // carries -1 for every dropped route and is skipped.
+            EP_HOST_ASSERT(not super_node_kernels or num_ranks <= kEmulatedWarpSize);
+            EP_HOST_ASSERT(num_local_experts <= NUM_MAX_LOCAL_EXPERTS_FOR_SCATTER);
+            EP_HOST_ASSERT(scatter_x->size(0) > 0);
+            if (scatter_stats.has_value()) {
+                EP_HOST_ASSERT(scatter_stats->scalar_type() == torch::kInt32);
+                EP_HOST_ASSERT(scatter_stats->dim() == 2 and scatter_stats->is_contiguous());
+                EP_HOST_ASSERT(scatter_stats->size(0) == 4);
+                // The kernel strides rows by the local expert count, so a wider table would
+                // shift every row after the first.
+                EP_HOST_ASSERT(scatter_stats->size(1) == num_local_experts);
+            }
+        }
         // Each expert's rows are aligned up to `expert_alignment`, so the worst-token bound
         // needs slack for the padding or the kernel writes past the caller's buffer.
-        EP_HOST_ASSERT(num_worst_tokens == 0 or
-                       scatter_x->size(0) >= num_worst_tokens +
-                           static_cast<int64_t>(num_local_experts) * (expert_alignment - 1));
-        EP_HOST_ASSERT(scatter_output_index->scalar_type() == torch::kInt32);
-        EP_HOST_ASSERT(scatter_output_index->dim() == 2 and
-                       scatter_output_index->is_contiguous());
-        EP_HOST_ASSERT(scatter_output_index->size(1) == num_topk);
-        EP_HOST_ASSERT(num_worst_tokens == 0 or
-                       scatter_output_index->size(0) >= num_worst_tokens);
+        if (not cached_mode and num_worst_tokens > 0 and not drop_on_overflow) {
+            EP_HOST_ASSERT(scatter_x->size(0) >= num_worst_tokens +
+                               static_cast<int64_t>(num_local_experts) * (expert_alignment - 1));
+        }
         if (num_scales > 0) {
             EP_HOST_ASSERT(scatter_x_scales.has_value());
             // The scatter writes float bits through a float pointer, so unlike `x_scales` (which
@@ -718,17 +760,35 @@ Buffer::intranode_dispatch(
             EP_HOST_ASSERT(x_scales->scalar_type() == torch::kFloat32);
             EP_HOST_ASSERT(scatter_x_scales->dim() == 2 and scatter_x_scales->is_contiguous());
             EP_HOST_ASSERT(scatter_x_scales->size(1) == num_scales);
-            EP_HOST_ASSERT(num_worst_tokens == 0 or
-                           scatter_x_scales->size(0) == scatter_x->size(0));
+            // A replay writes the rows its cached index names, so the scales buffer has to cover
+            // the same rows as the payload in both modes, not only the sized-from-counts path.
+            if (cached_mode or num_worst_tokens > 0 or drop_on_overflow) {
+                EP_HOST_ASSERT(scatter_x_scales->size(0) >= scatter_x->size(0));
+            }
         }
         if (scatter_m_indices.has_value()) {
+            EP_HOST_ASSERT(not cached_mode);
             EP_HOST_ASSERT(scatter_m_indices->is_cuda() and scatter_m_indices->is_contiguous());
             EP_HOST_ASSERT(scatter_m_indices->dim() == 1);
             EP_HOST_ASSERT(scatter_m_indices->scalar_type() == torch::kInt32);
             // Exact-count dispatch grows this table from the notified counts below;
-            // a reused payload buffer may retain more rows than this call needs.
-            EP_HOST_ASSERT(num_worst_tokens == 0 or
+            // a reused payload buffer may retain more rows than this call needs. A fixed
+            // capacity never grows, so it has to cover every row up front.
+            EP_HOST_ASSERT(not (drop_on_overflow or num_worst_tokens > 0) or
                            scatter_m_indices->numel() >= scatter_x->size(0));
+        }
+        if (scatter_topk_weights.has_value()) {
+            // The sender stages top-k weights only on the forward path, so a replay has nothing
+            // to place and the flag is rejected rather than silently ignored.
+            EP_HOST_ASSERT(not cached_mode);
+            EP_HOST_ASSERT(scatter_topk_weights->is_cuda() and
+                           scatter_topk_weights->is_contiguous());
+            EP_HOST_ASSERT(scatter_topk_weights->dim() == 1);
+            EP_HOST_ASSERT(scatter_topk_weights->scalar_type() == torch::kFloat32);
+            // One value per expert-major row. With a fixed capacity nothing grows, so the caller's
+            // buffer has to cover every row the kernel can reach; otherwise the host grows it below.
+            EP_HOST_ASSERT(not (drop_on_overflow or num_worst_tokens > 0) or
+                           scatter_topk_weights->numel() >= scatter_x->size(0));
         }
     }
 
@@ -755,10 +815,13 @@ Buffer::intranode_dispatch(
     int          *scatter_output_index_ptr = nullptr;
     int          *scatter_m_indices_ptr    = nullptr;
     int          *scatter_counters_ptr     = nullptr;
+    int          *scatter_limits_ptr       = nullptr;
+    int          *scatter_stats_ptr        = nullptr;
+    float        *scatter_topk_weights_ptr = nullptr;
     // Full table length, so notify_dispatch defines every row, not just filled ones.
     int           scatter_m_indices_len    = 0;
-    torch::Tensor scatter_counters;
-    if (scatter_x.has_value()) {
+    torch::Tensor scatter_counters, scatter_limits;
+    if (scatter_x.has_value() and not cached_mode) {
         if (scatter_m_indices.has_value() and num_worst_tokens > 0) {
             scatter_m_indices_ptr = scatter_m_indices->data_ptr<int>();
             scatter_m_indices_len = static_cast<int>(scatter_m_indices->numel());
@@ -768,6 +831,14 @@ Buffer::intranode_dispatch(
         // stream no longer waits for; notify_dispatch seeds it on the comm stream.
         scatter_counters     = torch::empty({num_local_experts}, i32_opts);
         scatter_counters_ptr = scatter_counters.data_ptr<int>();
+        if (drop_on_overflow) {
+            // Exclusive per-expert row limit; notify_dispatch fills it from the fixed capacity.
+            scatter_limits     = torch::empty({num_local_experts}, i32_opts);
+            scatter_limits_ptr = scatter_limits.data_ptr<int>();
+        }
+        if (scatter_stats.has_value()) {
+            scatter_stats_ptr = scatter_stats->data_ptr<int>();
+        }
     }
 
     // Create handles (only return for non-cached mode)
@@ -815,6 +886,8 @@ Buffer::intranode_dispatch(
             is_token_in_rank.data_ptr<bool>(), channel_prefix_matrix.data_ptr<int>(),
             rank_prefix_matrix.data_ptr<int>(), num_memset_int, expert_alignment, buffer_ptrs_gpu,
             barrier_signal_ptrs_gpu, rank, comm_stream, num_channels, scatter_counters_ptr,
+            scatter_limits_ptr, scatter_stats_ptr,
+            drop_on_overflow ? static_cast<int>(scatter_x->size(0)) : 0,
             scatter_m_indices_ptr, scatter_m_indices_len);
 
         if (num_worst_tokens > 0) {
@@ -851,7 +924,7 @@ Buffer::intranode_dispatch(
     }
 
     if (scatter_x.has_value()) {
-        if (num_worst_tokens == 0) {
+        if (num_worst_tokens == 0 and not cached_mode) {
             // Grow only, so a caller may reuse one buffer across steps; rows = sum of the aligned
             // per-expert counts. On the compute stream: per-stream pools strand 3.3 GB otherwise.
             if (allocate_on_comm_stream)
@@ -862,17 +935,34 @@ Buffer::intranode_dispatch(
             const void *was_index = scatter_output_index->data_ptr();
             const void *was_m_indices = scatter_m_indices.has_value()
                                             ? scatter_m_indices->data_ptr() : nullptr;
+            const void *was_weights = scatter_topk_weights.has_value()
+                                          ? scatter_topk_weights->data_ptr() : nullptr;
             for (const int count : num_recv_tokens_per_expert_list)
                 rows += count;
-            if (scatter_x->size(0) < rows)
-                scatter_x->resize_({rows, hidden});
-            if (num_scales > 0 and scatter_x_scales->size(0) < rows)
-                scatter_x_scales->resize_({rows, num_scales});
-            scatter_output_index->resize_({num_recv_tokens, num_topk});
-            if (scatter_m_indices.has_value() and scatter_m_indices->numel() < rows)
-                scatter_m_indices->resize_({rows});
+            // drop_on_overflow keeps the caller's capacity: notify_dispatch already capped each
+            // expert's block to what fits, so `rows` may exceed it and must not resize.
+            if (not drop_on_overflow) {
+                if (scatter_x->size(0) < rows)
+                    scatter_x->resize_({rows, hidden});
+                if (num_scales > 0 and scatter_x_scales->size(0) < rows)
+                    scatter_x_scales->resize_({rows, num_scales});
+                if (scatter_m_indices.has_value() and scatter_m_indices->numel() < rows)
+                    scatter_m_indices->resize_({rows});
+                // Grow to the same length the zero-fill below covers: a reused payload buffer can
+                // be larger than this call's rows, and the fill goes to the payload's length.
+                const int64_t weight_rows_needed = scatter_x->size(0);
+                if (scatter_topk_weights.has_value() and
+                    scatter_topk_weights->numel() < weight_rows_needed)
+                    scatter_topk_weights->resize_({weight_rows_needed});
+                scatter_output_index->resize_({num_recv_tokens, scatter_topk});
+            } else if (scatter_output_index->size(0) < num_recv_tokens) {
+                // The index is part of the caller's fixed graph state; only the row bound may grow.
+                scatter_output_index->resize_({num_recv_tokens, scatter_topk});
+            }
             const bool fresh = (scatter_m_indices.has_value() and
                                 scatter_m_indices->data_ptr() != was_m_indices) or
+                               (scatter_topk_weights.has_value() and
+                                scatter_topk_weights->data_ptr() != was_weights) or
                                scatter_x->data_ptr() != was_x or
                                scatter_output_index->data_ptr() != was_index or
                                (num_scales > 0 and scatter_x_scales->data_ptr() != was_scale);
@@ -884,7 +974,7 @@ Buffer::intranode_dispatch(
             if (fresh)
                 stream_wait(comm_stream, compute_stream);
         }
-        if (num_worst_tokens == 0 and scatter_m_indices.has_value()) {
+        if (num_worst_tokens == 0 and not cached_mode and scatter_m_indices.has_value()) {
             // The notification already returned the exact padded counts. Initialize
             // the newly sized table on the same comm stream before receive scatter.
             scatter_m_indices_ptr = scatter_m_indices->data_ptr<int>();
@@ -897,6 +987,17 @@ Buffer::intranode_dispatch(
         scatter_output_index_ptr = scatter_output_index->data_ptr<int>();
         if (num_scales > 0)
             scatter_x_scales_ptr = static_cast<float *>(scatter_x_scales->data_ptr());
+        if (scatter_topk_weights.has_value()) {
+            // Padding rows must read as zero, not as whatever the buffer held; the scatter then
+            // overwrites the rows routes actually occupy. Fixed capacity means a full-length fill.
+            scatter_topk_weights_ptr = scatter_topk_weights->data_ptr<float>();
+            const int64_t cleared = drop_on_overflow
+                                        ? static_cast<int64_t>(scatter_topk_weights->numel())
+                                        : static_cast<int64_t>(scatter_x->size(0));
+            if (cleared > 0)
+                CUDA_CHECK(hipMemsetAsync(scatter_topk_weights_ptr, 0,
+                                          cleared * sizeof(float), comm_stream));
+        }
     }
 
     // Allocate new tensors
@@ -957,11 +1058,14 @@ Buffer::intranode_dispatch(
         num_experts, num_scales, scale_token_stride, scale_hidden_stride, buffer_ptrs_gpu, rank,
         num_ranks, comm_stream, config.num_sms, config.num_max_nvl_chunked_send_tokens,
         config.num_max_nvl_chunked_recv_tokens, scatter_x_ptr, scatter_rows, scatter_x_scales_ptr,
-        scatter_output_index_ptr, scatter_m_indices_ptr, scatter_counters_ptr);
+        scatter_topk_weights_ptr, scatter_output_index_ptr, scatter_m_indices_ptr,
+        scatter_counters_ptr, scatter_limits_ptr, scatter_topk);
 
     // Allocated here but consumed on the comm stream; record before it goes out of scope.
-    if (scatter_x.has_value()) {
+    if (scatter_x.has_value() and not cached_mode) {
         scatter_counters.record_stream(comm_stream);
+        if (drop_on_overflow)
+            scatter_limits.record_stream(comm_stream);
     }
 
     // Wait streams
@@ -978,7 +1082,7 @@ Buffer::intranode_dispatch(
              {x_scales, topk_idx, topk_weights, num_tokens_per_rank, num_tokens_per_expert,
               cached_channel_prefix_matrix, cached_rank_prefix_matrix, recv_topk_idx,
               recv_topk_weights, recv_x_scales, scatter_x, scatter_x_scales, scatter_output_index,
-              scatter_m_indices}) {
+              scatter_m_indices, scatter_stats, scatter_topk_weights}) {
             to.has_value() ? to->record_stream(comm_stream) : void();
             if (allocate_on_comm_stream)
                 to.has_value() ? to->record_stream(compute_stream) : void();
@@ -1017,7 +1121,9 @@ Buffer::intranode_combine(const torch::Tensor &x, const std::optional<torch::Ten
                           bool allocate_on_comm_stream,
                           const std::optional<torch::Tensor> &gather_index,
                           const std::optional<torch::Tensor> &gather_topk_ids,
-                          const std::optional<torch::Tensor> &gather_weights) {
+                          const std::optional<torch::Tensor> &gather_weights,
+                          const std::optional<torch::Tensor> &out,
+                          const std::optional<torch::Tensor> &out_topk_weights) {
     EP_HOST_ASSERT(x.dim() == 2 and x.is_contiguous());
     EP_HOST_ASSERT(src_idx.dim() == 1 and src_idx.is_contiguous() and
                        src_idx.scalar_type() == torch::kInt32);
@@ -1062,15 +1168,62 @@ Buffer::intranode_combine(const torch::Tensor &x, const std::optional<torch::Ten
 
     // A gather index means the caller skipped its ep_gather and passes the expanded `x`; all
     // preconditions are asserted here, before the stream switch rewrites the current stream.
-    const int64_t row_bytes = static_cast<int64_t>(hidden) * x.element_size();
-    const int64_t num_slots = row_bytes > 0
-                                  ? static_cast<int64_t>(num_nvl_bytes) / (num_ranks * row_bytes)
-                                  : 0;
+    int gather_topk = 0;
+    int num_topk = 0;
     if (gather_index.has_value()) {
-        // The gather writes through the single-node peer buffers and barrier signals.
+        gather_topk = static_cast<int>(gather_index->size(1));
+    }
+    // Validate topk_weights for gradient passthrough.
+    const float *topk_weights_ptr = nullptr;
+    float *recv_topk_weights_ptr = nullptr;
+    if (topk_weights.has_value()) {
+        EP_HOST_ASSERT(topk_weights->is_contiguous() and
+                       topk_weights->scalar_type() == torch::kFloat32);
+        if (gather_index.has_value()) {
+            // The gather path threads the gradient straight through the scatter buffer: one
+            // value per `x` row, picked up via `gather_index` exactly like `x` itself, in the
+            // same row order `dispatch_scatter`'s `scatter_topk_weights` writes on the way in.
+            EP_HOST_ASSERT(topk_weights->dim() == 1 and topk_weights->size(0) == x.size(0));
+            num_topk = gather_topk;
+        } else {
+            // Gradients arrive in sending-row order; the reduction returns them in
+            // original-token order.
+            EP_HOST_ASSERT(topk_weights->dim() == 2 and topk_weights->size(0) == num_tokens);
+            num_topk = static_cast<int>(topk_weights->size(1));
+        }
+        // Both the send and the reduce write this width with one lane per column inside a single
+        // subgroup wave; columns past the group width would be silently left unwritten.
+        EP_HOST_ASSERT(num_topk <= kWarpSize);
+        topk_weights_ptr = topk_weights->data_ptr<float>();
+    }
+    const int64_t row_bytes = static_cast<int64_t>(hidden) * x.element_size();
+    // Only the gather path carries top-k weight gradients through the peer slots, so only it
+    // pays for the extra region; the default combine keeps its upstream slot capacity.
+    const int64_t weight_bytes =
+        gather_index.has_value() ? static_cast<int64_t>(num_topk) * sizeof(float) : 0;
+    const int64_t slot_bytes = row_bytes + weight_bytes;
+    const int64_t num_slots =
+        slot_bytes > 0 ? static_cast<int64_t>(num_nvl_bytes) / (num_ranks * slot_bytes) : 0;
+    if (gather_index.has_value()) {
         EP_HOST_ASSERT(not normal_mnnvl);
-        // The gather consumed the top-k weights, so they cannot also be returned.
-        EP_HOST_ASSERT(not topk_weights.has_value());
+        // The gather path is where a caller can request both in-place outputs, since it owns
+        // the value channels as well. Validated here, before the stream switch, so a bad
+        // argument cannot leave a peer waiting on a launch that never completes.
+        if (out.has_value()) {
+            EP_HOST_ASSERT(out->dim() == 2 and out->is_contiguous());
+            EP_HOST_ASSERT(out->size(0) == num_recv_tokens and out->size(1) == hidden);
+            EP_HOST_ASSERT(out->scalar_type() == x.scalar_type());
+            EP_HOST_ASSERT(out->device() == x.device());
+        }
+        if (out_topk_weights.has_value()) {
+            EP_HOST_ASSERT(topk_weights.has_value());
+            EP_HOST_ASSERT(out_topk_weights->dim() == 2 and
+                           out_topk_weights->is_contiguous() and
+                           out_topk_weights->scalar_type() == torch::kFloat32);
+            EP_HOST_ASSERT(out_topk_weights->size(0) == num_recv_tokens and
+                           out_topk_weights->size(1) == num_topk);
+            EP_HOST_ASSERT(out_topk_weights->device() == x.device());
+        }
         // One slot per (source rank, recv token), so the capacity comes from the buffer size and
         // not from the chunked ring. Say so with the numbers: the remedy is a config change.
         if (num_slots < num_recv_tokens)
@@ -1098,18 +1251,17 @@ Buffer::intranode_combine(const torch::Tensor &x, const std::optional<torch::Ten
         stream_wait(comm_stream, compute_stream);
     }
 
-    int    num_topk              = 0;
-    auto   recv_topk_weights     = std::optional<torch::Tensor>();
-    float *topk_weights_ptr      = nullptr;
-    float *recv_topk_weights_ptr = nullptr;
+    // Allocate recv_topk_weights if needed.
+    std::optional<torch::Tensor> recv_topk_weights;
     if (topk_weights.has_value()) {
-        EP_HOST_ASSERT(topk_weights->dim() == 2 and topk_weights->is_contiguous());
-        EP_HOST_ASSERT(topk_weights->size(0) == num_tokens);
-        EP_HOST_ASSERT(topk_weights->scalar_type() == torch::kFloat32);
-        num_topk              = static_cast<int>(topk_weights->size(1));
-        topk_weights_ptr      = topk_weights->data_ptr<float>();
-        recv_topk_weights     = torch::empty({num_recv_tokens, num_topk}, topk_weights->options());
+        if (out_topk_weights.has_value()) {
+            recv_topk_weights = out_topk_weights.value();
+        } else {
+            recv_topk_weights = torch::empty({num_recv_tokens, num_topk}, topk_weights->options());
+        }
         recv_topk_weights_ptr = recv_topk_weights->data_ptr<float>();
+    } else {
+        EP_HOST_ASSERT(not out_topk_weights.has_value());
     }
 
     // Launch barrier and reset queue head and tail
@@ -1135,7 +1287,14 @@ Buffer::intranode_combine(const torch::Tensor &x, const std::optional<torch::Ten
         }
 
     // Combine data
-    auto recv_x = torch::empty({num_recv_tokens, hidden}, x.options());
+    torch::Tensor recv_x;
+    if (out.has_value()) {
+        // Already validated before the stream switch: the kernel writes it in place, so the
+        // returned tensor shares the caller's storage (no copy, fixed address for graph replay).
+        recv_x = out.value();
+    } else {
+        recv_x = torch::empty({num_recv_tokens, hidden}, x.options());
+    }
     // 64-bit arithmetic, matching the dispatch-side guard (see comment there).
     const int64_t nch = num_channels, nr = num_ranks, nrt = config.num_max_nvl_chunked_recv_tokens;
     EP_HOST_ASSERT(nch * nr * sizeof(int) * 2 + // Queue head and tail
@@ -1151,7 +1310,7 @@ Buffer::intranode_combine(const torch::Tensor &x, const std::optional<torch::Ten
             static_cast<int>(num_slots), hidden, buffer_ptrs_gpu, barrier_signal_ptrs_gpu, rank,
             num_ranks, comm_stream, gather_index->data_ptr<int>(),
             gather_topk_ids->data_ptr<int64_t>(), gather_weights->data_ptr<float>(),
-            static_cast<int>(gather_index->size(1)));
+            gather_topk, topk_weights_ptr, recv_topk_weights_ptr, num_topk);
     } else {
         const bool super_node_kernels = normal_mnnvl and num_ranks > 16;
         auto combine_launcher =
@@ -1176,7 +1335,7 @@ Buffer::intranode_combine(const torch::Tensor &x, const std::optional<torch::Ten
                 t.record_stream(compute_stream);
         }
         for (auto &to : {topk_weights, recv_topk_weights, bias_0, bias_1, gather_index,
-                         gather_topk_ids, gather_weights}) {
+                         gather_topk_ids, gather_weights, out, out_topk_weights}) {
             to.has_value() ? to->record_stream(comm_stream) : void();
             if (allocate_on_comm_stream)
                 to.has_value() ? to->record_stream(compute_stream) : void();

@@ -210,7 +210,16 @@ public:
                        const std::optional<torch::Tensor> &scatter_x,
                        const std::optional<torch::Tensor> &scatter_x_scales,
                        const std::optional<torch::Tensor> &scatter_output_index,
-                       const std::optional<torch::Tensor> &scatter_m_indices);
+                       const std::optional<torch::Tensor> &scatter_m_indices,
+                       // One FP32 weight per expert-major row: written alongside the row, zero on
+                       // alignment padding. Rows follow `scatter_x`, so this is [scatter_rows].
+                       const std::optional<torch::Tensor> &scatter_topk_weights,
+                       // drop_on_overflow: scatter_x.size(0) is a fixed capacity; routes that do
+                       // not fit are dropped instead of growing it. `scatter_stats` receives
+                       // [4, num_local_experts] int32: first row, kept tokens, padded rows,
+                       // and the pre-truncation required rows.
+                       bool drop_on_overflow,
+                       const std::optional<torch::Tensor> &scatter_stats);
 
     std::tuple<torch::Tensor, std::optional<torch::Tensor>, std::optional<EventHandle>>
     intranode_combine(const torch::Tensor &x, const std::optional<torch::Tensor> &topk_weights,
@@ -223,7 +232,11 @@ public:
                       // Set all three to fold ep_gather into combine.
                       const std::optional<torch::Tensor> &gather_index,
                       const std::optional<torch::Tensor> &gather_topk_ids,
-                      const std::optional<torch::Tensor> &gather_weights);
+                      const std::optional<torch::Tensor> &gather_weights,
+                      // Caller-owned outputs: written in place instead of allocated, so the
+                      // returned tensors share their storage.
+                      const std::optional<torch::Tensor> &out,
+                      const std::optional<torch::Tensor> &out_topk_weights);
 
     std::tuple<torch::Tensor, std::optional<torch::Tensor>, std::optional<torch::Tensor>,
                std::optional<torch::Tensor>, std::vector<int>, torch::Tensor, torch::Tensor,

@@ -22,6 +22,9 @@ notify_dispatch(const int *num_tokens_per_rank, int *moe_recv_counter_mapped,
                 // Atomic slot cursors, pre-seeded with each local expert's first row; seeded
                 // here on the comm stream, before the dispatch kernel consumes them.
                 int *scatter_counters,
+                // With drop_on_overflow: exclusive row limit per expert (start + kept tokens);
+                // routes that would land at or past it are dropped by the receiver.
+                int *scatter_limits, int *scatter_stats, int scatter_capacity,
                 // Dispatch fills only rows that receive a token; alignment padding would keep
                 // stale memory, so pre-fill -1 here (same stream, one launch earlier).
                 int *scatter_m_indices, int scatter_m_indices_len) {
@@ -75,20 +78,29 @@ notify_dispatch(const int *num_tokens_per_rank, int *moe_recv_counter_mapped,
         // host-mapped, and a device read would go over PCIe.
         constexpr int kMaxLocalExpertsForScatter = NUM_MAX_LOCAL_EXPERTS_FOR_SCATTER;
         __shared__ int shared_aligned_counts[kMaxLocalExpertsForScatter];
+        // Unaligned counts, so the drop rule can report valid tokens separately from padded rows.
+        __shared__ int shared_raw_counts[kMaxLocalExpertsForScatter];
         __shared__ int shared_chunk_sums[kNumThreads];
         for (int e = thread_id; e < num_experts_per_rank; e += num_threads) {
             int sum = 0;
 #pragma unroll
             for (int i = 0; i < kNumRanks; ++i)
                 sum += local_per_expert_buffer[i * num_experts_per_rank + e];
+            const int raw = sum;
             sum = (sum + expert_alignment - 1) / expert_alignment * expert_alignment;
-            moe_recv_expert_counter_mapped[e] = sum;
-            moe_recv_tokens_per_experts[e]    = sum;
+            // With drop_on_overflow the published count is the truncated grant, written further
+            // down by one thread. Publishing the untruncated value here would let the host's
+            // "all non-negative" poll succeed before the truncation is known.
+            if (scatter_limits == nullptr) {
+                moe_recv_expert_counter_mapped[e] = sum;
+                moe_recv_tokens_per_experts[e]    = sum;
+            }
             if (scatter_counters != nullptr) {
                 // Guards the store on the next line, so it has to be evaluated by the storing
                 // thread rather than once by thread 0 after the barrier.
                 EP_DEVICE_ASSERT(num_experts_per_rank <= kMaxLocalExpertsForScatter);
                 shared_aligned_counts[e] = sum;
+                shared_raw_counts[e]     = raw;
             }
         }
         __syncthreads();
@@ -97,7 +109,7 @@ notify_dispatch(const int *num_tokens_per_rank, int *moe_recv_counter_mapped,
         // so the serial part is a chunk-sized loop plus a sum over the earlier threads' chunks.
         // `scatter_counters` is a kernel argument, so the whole block takes this branch together
         // and the `__syncthreads()` inside it is safe.
-        if (scatter_counters != nullptr) {
+        if (scatter_counters != nullptr and scatter_limits == nullptr) {
             EP_DEVICE_ASSERT(num_threads == kNumThreads);
             const int chunk       = (num_experts_per_rank + num_threads - 1) / num_threads;
             const int chunk_begin = min(thread_id * chunk, num_experts_per_rank);
@@ -113,6 +125,47 @@ notify_dispatch(const int *num_tokens_per_rank, int *moe_recv_counter_mapped,
             for (int i = chunk_begin; i < chunk_end; ++i) {
                 scatter_counters[i] = acc;
                 acc += shared_aligned_counts[i];
+            }
+        }
+        if (scatter_counters != nullptr and scatter_limits != nullptr) {
+            // drop_on_overflow: blocks stay in expert order. An expert is granted its full aligned
+            // block while it fits; otherwise it is granted the largest multiple of
+            // `expert_alignment` that still fits, and experts after the capacity runs out get
+            // nothing. One thread walks the (at most NUM_MAX_LOCAL_EXPERTS) experts so the
+            // cumulative total and the grants stay consistent.
+            if (thread_id == 0) {
+                int acc = 0;
+                for (int e = 0; e < num_experts_per_rank; ++e) {
+                    const int need    = shared_aligned_counts[e];
+                    const int raw     = shared_raw_counts[e];
+                    int       grant   = 0;
+                    if (acc + need <= scatter_capacity) {
+                        grant = need;
+                    } else {
+                        const int rem = scatter_capacity - acc;
+                        grant = rem >= expert_alignment
+                                    ? rem / expert_alignment * expert_alignment
+                                    : 0;
+                    }
+                    // Valid rows are the unaligned count, capped by what was granted.
+                    const int kept = min(raw, grant);
+                    scatter_counters[e] = acc;
+                    scatter_limits[e]   = acc + kept;
+                    // The counts returned to the host and to the grouped GEMM must describe the
+                    // rows that actually exist in the fixed buffer, not the untruncated demand.
+                    // The host polls this array for "all non-negative", so it is the last thing
+                    // published for each expert: the row limits above must be visible first.
+                    memory_fence_gpu();
+                    moe_recv_expert_counter_mapped[e] = grant;
+                    moe_recv_tokens_per_experts[e]    = grant;
+                    if (scatter_stats != nullptr) {
+                        scatter_stats[e]                          = acc;   // first row
+                        scatter_stats[num_experts_per_rank + e]   = kept;  // valid tokens
+                        scatter_stats[2 * num_experts_per_rank + e] = grant; // padded rows
+                        scatter_stats[3 * num_experts_per_rank + e] = need;  // required rows
+                    }
+                    acc += grant;
+                }
             }
         }
         // Counters hold absolute row starts (in-place scan semantics); do not zero them.
@@ -168,7 +221,8 @@ void notify_dispatch(const int *num_tokens_per_rank, int *moe_recv_counter_mappe
                      const bool *is_token_in_rank, int *channel_prefix_matrix,
                      int *rank_prefix_matrix_copy, int num_memset_int, int expert_alignment,
                      void **buffer_ptrs, int **barrier_signal_ptrs, int rank, hipStream_t stream,
-                     int num_channels, int *scatter_counters,
+                     int num_channels, int *scatter_counters, int *scatter_limits,
+                     int *scatter_stats, int scatter_capacity,
                      int *scatter_m_indices, int scatter_m_indices_len) {
 #define NOTIFY_DISPATCH_LAUNCH_CASE(ranks)                                                         \
     LAUNCH_KERNEL_NON_COOPERATIVE(&cfg, (notify_dispatch<ranks, kNumThreads>), num_tokens_per_rank,               \
@@ -177,7 +231,8 @@ void notify_dispatch(const int *num_tokens_per_rank, int *moe_recv_counter_mappe
                                   num_experts, num_tokens, num_channels, is_token_in_rank,         \
                                   channel_prefix_matrix, rank_prefix_matrix_copy, num_memset_int,  \
                                   expert_alignment, buffer_ptrs, barrier_signal_ptrs, rank,        \
-                                  scatter_counters, scatter_m_indices,                                \
+                                  scatter_counters, scatter_limits, scatter_stats,                  \
+                                  scatter_capacity, scatter_m_indices,                               \
                                   scatter_m_indices_len);                                           \
     break
 
@@ -237,8 +292,14 @@ __global__ void __launch_bounds__(kNumThreads, 1)
              int num_max_send_tokens, int num_recv_buffer_tokens,
              // Non-null `scatter_x`: the receive side writes the expert-major layout instead of
              // the token-ordered `recv_x`. `scatter_rows` bounds the atomic-produced destinations.
-             int4 *scatter_x, int scatter_rows, float *scatter_x_scales, int *scatter_output_index,
-             int *scatter_m_indices, int *scatter_counters) {
+             int4 *scatter_x, int scatter_rows, float *scatter_x_scales,
+             // One float per expert-major row, written alongside the row itself. Padding rows are
+             // zeroed by the host before the launch, so only routes that landed write here.
+             float *scatter_topk_weights, int *scatter_output_index,
+             int *scatter_m_indices, int *scatter_counters,
+             // Non-null `scatter_limits`: drop_on_overflow. Each local expert's routes may only
+             // claim rows below its exclusive limit; a route that finds no room is dropped.
+             int *scatter_limits, int scatter_topk) {
     const auto num_sms = static_cast<int>(gridDim.x), sm_id = static_cast<int>(blockIdx.x);
     constexpr int kGroupSize = kSuperNode ? (kNumRanks == 40 ? 16 : kEmulatedWarpSize) : kWarpSize;
     const auto thread_id = static_cast<int>(threadIdx.x);
@@ -548,6 +609,7 @@ __global__ void __launch_bounds__(kNumThreads, 1)
 
                 // Slot order within an expert block is atomicAdd-nondeterministic -- safe:
                 // rows are GEMM-independent and scatter_output_index records the placement.
+                const bool is_scatter_replay = (scatter_counters == nullptr);
                 for (int chunk_idx = recv_warp_id_in_rank; chunk_idx < num_recv_tokens;
                      chunk_idx += num_recv_warps_per_rank) {
                     int token_idx_in_buffer =
@@ -571,7 +633,7 @@ __global__ void __launch_bounds__(kNumThreads, 1)
                                 scatter_row_reg[r] = ld_nc_global(shifted_buffer_x_int4 + i4);
                         }
                     }
-                    // Resolve all num_topk destinations in one lane-parallel pass (lane k owns
+                    // Resolve all scatter_topk destinations in one lane-parallel pass (lane k owns
                     // topk k), then replay: no per-destination dependent loads or scale re-reads.
                     constexpr int kScatterRegScales = 4;
                     const bool scatter_sc_reg_ok = (num_scales <= kScatterRegScales * kGroupSize);
@@ -585,56 +647,148 @@ __global__ void __launch_bounds__(kNumThreads, 1)
                                                                 token_idx_in_buffer * num_scales + is);
                         }
                     }
-                    int my_expert = -1, my_dst = -1;
-                    if (lane_id < num_topk) {
-                        my_expert = ld_nc_global(channel_topk_idx_buffers.buffer() +
-                                                 token_idx_in_buffer * num_topk + lane_id);
-                        if (my_expert >= 0) {
-                            my_dst = atomicAdd(scatter_counters + my_expert, 1);
-                            // The atomic result is otherwise unbounded; guard undersized scatter_x.
-                            EP_DEVICE_ASSERT(my_dst >= 0 and my_dst < scatter_rows);
+                    int   my_dst = -1;
+                    // This lane owns route k, so its routing weight is already in the channel
+                    // buffer; broadcast it to the lanes that copy the row.
+                    float my_weight = 0.0f;
+                    if (is_scatter_replay) {
+                        // Cached path: read destination row from the forward-generated index.
+                        if (lane_id < scatter_topk) {
+                            my_dst = scatter_output_index[recv_row * scatter_topk + lane_id];
                         }
-                        scatter_output_index[recv_row * num_topk + lane_id] = my_dst;
-                    }
-                    for (int k = 0; k < num_topk; ++k) {
-                        const int expert_local = shfl_sync(my_expert, k, kGroupSize);
-                        const int dst_row      = shfl_sync(my_dst, k, kGroupSize);
-                        if (expert_local < 0)
-                            continue;
-                        auto shifted_scatter_x = scatter_x + static_cast<int64_t>(dst_row) * hidden_int4;
-                        if (scatter_use_reg) {
-                    #pragma unroll
-                            for (int r = 0; r < kScatterRegInt4; ++r) {
-                                const int i4 = lane_id + r * kGroupSize;
-                                if (i4 < hidden_int4)
-                                    st_na_global(shifted_scatter_x + i4, scatter_row_reg[r]);
+                    } else {
+                        // The sender only stages top-k weights on the forward path, where the
+                        // caller declared them; a replay has none to place.
+                        if (scatter_topk_weights != nullptr and lane_id < num_topk)
+                            my_weight = ld_nc_global(channel_topk_weights_buffers.buffer() +
+                                                     token_idx_in_buffer * num_topk + lane_id);
+                        // Forward path: allocate a destination row per route. With
+                        // `scatter_limits` the claim is bounded by the expert's granted block,
+                        // so an overflow drops this route only -- tokens routed to other experts
+                        // keep their own rows.
+                        int my_expert = -1;
+                        if (lane_id < num_topk) {
+                            my_expert = ld_nc_global(channel_topk_idx_buffers.buffer() +
+                                                     token_idx_in_buffer * num_topk + lane_id);
+                            if (my_expert >= 0) {
+                                if (scatter_limits != nullptr) {
+                                    const int limit = ld_relaxed_global(scatter_limits + my_expert);
+                                    int       old   = ld_relaxed_global(scatter_counters + my_expert);
+                                    while (true) {
+                                        if (old >= limit) {
+                                            my_dst = -1;
+                                            break;
+                                        }
+                                        const int assumed =
+                                            atomicCAS(scatter_counters + my_expert, old, old + 1);
+                                        if (assumed == old) {
+                                            my_dst = old;
+                                            break;
+                                        }
+                                        old = assumed;
+                                    }
+                                } else {
+                                    my_dst = atomicAdd(scatter_counters + my_expert, 1);
+                                    // The atomic result is otherwise unbounded; guard undersized scatter_x.
+                                    EP_DEVICE_ASSERT(my_dst >= 0 and my_dst < scatter_rows);
+                                }
                             }
-                        } else {
-                            if constexpr (kSuperNode) {
-                                UNROLLED_WARP_COPY_EMULATED(2, lane_id, hidden_int4, shifted_scatter_x,
-                                                           shifted_buffer_x_int4, ld_nc_global, st_na_global);
+                            scatter_output_index[recv_row * num_topk + lane_id] = my_dst;
+                        }
+                        // Store expert_local for m_indices only in forward path.
+                        const int topk_limit = num_topk;
+                        for (int k = 0; k < topk_limit; ++k) {
+                            const int expert_local = shfl_sync(my_expert, k, kGroupSize);
+                            const int dst_row      = shfl_sync(my_dst, k, kGroupSize);
+                            // The broadcast runs on every lane of the subgroup before the store is
+                            // predicated on lane 0: a shuffle whose source lane never executes it
+                            // is undefined, even when only the result on lane 0 is used.
+                            const float route_weight = shfl_sync(my_weight, k, kGroupSize);
+                            // A dropped route has a valid expert but no row; writing would land
+                            // before the buffer's first row.
+                            if (expert_local < 0 or dst_row < 0)
+                                continue;
+                            auto shifted_scatter_x = scatter_x + static_cast<int64_t>(dst_row) * hidden_int4;
+                            if (scatter_use_reg) {
+                        #pragma unroll
+                                for (int r = 0; r < kScatterRegInt4; ++r) {
+                                    const int i4 = lane_id + r * kGroupSize;
+                                    if (i4 < hidden_int4)
+                                        st_na_global(shifted_scatter_x + i4, scatter_row_reg[r]);
+                                }
                             } else {
-                                UNROLLED_WARP_COPY(2, lane_id, hidden_int4, shifted_scatter_x,
-                                                   shifted_buffer_x_int4, ld_nc_global, st_na_global);
+                                if constexpr (kSuperNode) {
+                                    UNROLLED_WARP_COPY_EMULATED(2, lane_id, hidden_int4, shifted_scatter_x,
+                                                               shifted_buffer_x_int4, ld_nc_global, st_na_global);
+                                } else {
+                                    UNROLLED_WARP_COPY(2, lane_id, hidden_int4, shifted_scatter_x,
+                                                       shifted_buffer_x_int4, ld_nc_global, st_na_global);
+                                }
                             }
-                        }
-                        if (scatter_sc_reg_ok) {
-                    #pragma unroll
-                            for (int r = 0; r < kScatterRegScales; ++r) {
-                                const int is = lane_id + r * kGroupSize;
-                                if (is < num_scales)
+                            if (scatter_sc_reg_ok) {
+                        #pragma unroll
+                                for (int r = 0; r < kScatterRegScales; ++r) {
+                                    const int is = lane_id + r * kGroupSize;
+                                    if (is < num_scales)
+                                        scatter_x_scales[static_cast<int64_t>(dst_row) * num_scales + is] =
+                                            scatter_sc_reg[r];
+                                }
+                            } else {
+                                for (int is = lane_id; is < num_scales; is += kGroupSize)
                                     scatter_x_scales[static_cast<int64_t>(dst_row) * num_scales + is] =
-                                        scatter_sc_reg[r];
+                                        ld_nc_global(channel_x_scales_buffers.buffer() +
+                                                     token_idx_in_buffer * num_scales + is);
                             }
-                        } else {
-                            for (int is = lane_id; is < num_scales; is += kGroupSize)
-                                scatter_x_scales[static_cast<int64_t>(dst_row) * num_scales + is] =
-                                    ld_nc_global(channel_x_scales_buffers.buffer() +
-                                                 token_idx_in_buffer * num_scales + is);
+                            // Optional: mode-2001 never reads m_indices; callers pass null to skip.
+                            if (lane_id == 0 and scatter_m_indices != nullptr)
+                                scatter_m_indices[dst_row] = expert_local;
+                            // One float per expert-major row keeps the weights aligned with
+                            // `scatter_x` row for row; padding keeps the host's zero fill.
+                            if (lane_id == 0 and scatter_topk_weights != nullptr)
+                                scatter_topk_weights[dst_row] = route_weight;
                         }
-                        // Optional: mode-2001 never reads m_indices; callers pass null to skip.
-                        if (lane_id == 0 and scatter_m_indices != nullptr)
-                            scatter_m_indices[dst_row] = expert_local;
+                    }
+                    // Replay path: write all topk destinations using the stored index.
+                    if (is_scatter_replay) {
+                        for (int k = 0; k < scatter_topk; ++k) {
+                            const int dst_row = shfl_sync(my_dst, k, kGroupSize);
+                            if (dst_row < 0)
+                                continue;
+                            // The replayed index was authored against the forward scatter_x; a
+                            // smaller buffer here would write past the caller's rows.
+                            EP_DEVICE_ASSERT(dst_row < scatter_rows);
+                            auto shifted_scatter_x = scatter_x + static_cast<int64_t>(dst_row) * hidden_int4;
+                            if (scatter_use_reg) {
+                        #pragma unroll
+                                for (int r = 0; r < kScatterRegInt4; ++r) {
+                                    const int i4 = lane_id + r * kGroupSize;
+                                    if (i4 < hidden_int4)
+                                        st_na_global(shifted_scatter_x + i4, scatter_row_reg[r]);
+                                }
+                            } else {
+                                if constexpr (kSuperNode) {
+                                    UNROLLED_WARP_COPY_EMULATED(2, lane_id, hidden_int4, shifted_scatter_x,
+                                                               shifted_buffer_x_int4, ld_nc_global, st_na_global);
+                                } else {
+                                    UNROLLED_WARP_COPY(2, lane_id, hidden_int4, shifted_scatter_x,
+                                                       shifted_buffer_x_int4, ld_nc_global, st_na_global);
+                                }
+                            }
+                            if (scatter_sc_reg_ok) {
+                        #pragma unroll
+                                for (int r = 0; r < kScatterRegScales; ++r) {
+                                    const int is = lane_id + r * kGroupSize;
+                                    if (is < num_scales)
+                                        scatter_x_scales[static_cast<int64_t>(dst_row) * num_scales + is] =
+                                            scatter_sc_reg[r];
+                                }
+                            } else {
+                                for (int is = lane_id; is < num_scales; is += kGroupSize)
+                                    scatter_x_scales[static_cast<int64_t>(dst_row) * num_scales + is] =
+                                        ld_nc_global(channel_x_scales_buffers.buffer() +
+                                                     token_idx_in_buffer * num_scales + is);
+                            }
+                        }
                     }
                 }
             }
@@ -648,6 +802,15 @@ __global__ void __launch_bounds__(kNumThreads, 1)
                     channel_src_idx_buffers.buffer() + chunk_idx % num_recv_buffer_tokens);
 
 // Copy `topk_idx` and `topk_weights`
+// With drop_on_overflow the weight copy reads `scatter_output_index`, which the scatter loop
+// above wrote, so fence the two loops the same way this block already fences its warps.
+            if (scatter_limits != nullptr) {
+                if (num_threads_per_rank > kGroupSize) {
+                    __syncthreads();
+                } else {
+                    syncwarp();
+                }
+            }
 #pragma unroll 4
             for (int idx = recv_thread_id_in_rank; idx < num_recv_tokens * num_topk;
                  idx += kGroupSize * num_recv_warps_per_rank) {
@@ -657,10 +820,19 @@ __global__ void __launch_bounds__(kNumThreads, 1)
                 auto recv_idx =
                     static_cast<int64_t>(total_offset + chunk_idx) * num_topk + token_topk_idx;
                 auto buffer_idx = token_idx_in_buffer * num_topk + token_topk_idx;
-                recv_topk_idx[recv_idx] =
-                    ld_nc_global(channel_topk_idx_buffers.buffer() + buffer_idx);
-                recv_topk_weights[recv_idx] =
-                    ld_nc_global(channel_topk_weights_buffers.buffer() + buffer_idx);
+                auto idx_value = ld_nc_global(channel_topk_idx_buffers.buffer() + buffer_idx);
+                auto weight    = ld_nc_global(channel_topk_weights_buffers.buffer() + buffer_idx);
+                // With drop_on_overflow a route that found no room is marked unselected: -1 skips
+                // it in the grouped GEMM and in ep_gather, and the zero weight keeps its output
+                // (and therefore both its gradients) at zero. Remaining weights are not renormalised.
+                if (scatter_limits != nullptr and
+                    scatter_output_index[static_cast<int64_t>(total_offset + chunk_idx) * num_topk +
+                                         token_topk_idx] < 0) {
+                    idx_value = -1;
+                    weight    = 0.0f;
+                }
+                recv_topk_idx[recv_idx]     = idx_value;
+                recv_topk_weights[recv_idx] = weight;
             }
 
 // Copy `x_scales`
@@ -713,8 +885,9 @@ void dispatch(void *recv_x, float *recv_x_scales, int *recv_src_idx, int64_t *re
               int scale_token_stride, int scale_hidden_stride, void **buffer_ptrs, int rank,
               int num_ranks, hipStream_t stream, int num_sms, int num_max_send_tokens,
               int num_recv_buffer_tokens, void *scatter_x, int scatter_rows,
-              float *scatter_x_scales, int *scatter_output_index, int *scatter_m_indices,
-              int *scatter_counters) {
+              float *scatter_x_scales, float *scatter_topk_weights, int *scatter_output_index,
+              int *scatter_m_indices, int *scatter_counters, int *scatter_limits,
+              int scatter_topk) {
     constexpr int kNumThreads = 1024;
 
     // Make sure never OOB
@@ -732,7 +905,8 @@ void dispatch(void *recv_x, float *recv_x_scales, int *recv_src_idx, int64_t *re
             num_experts, num_scales, scale_token_stride, scale_hidden_stride, buffer_ptrs, rank,   \
             num_max_send_tokens, num_recv_buffer_tokens,                                           \
             reinterpret_cast<int4 *>(scatter_x), scatter_rows, scatter_x_scales,                      \
-            scatter_output_index, scatter_m_indices, scatter_counters);                               \
+            scatter_topk_weights, scatter_output_index, scatter_m_indices, scatter_counters,        \
+            scatter_limits, scatter_topk);                                                          \
     }                                                                                              \
     break
 
@@ -754,8 +928,9 @@ void dispatch_super_node(void *recv_x, float *recv_x_scales, int *recv_src_idx,
                          int scale_hidden_stride, void **buffer_ptrs, int rank,
                          int num_ranks, hipStream_t stream, int num_sms,
                          int num_max_send_tokens, int num_recv_buffer_tokens, void *scatter_x,
-                         int scatter_rows, float *scatter_x_scales, int *scatter_output_index,
-                         int *scatter_m_indices, int *scatter_counters) {
+                         int scatter_rows, float *scatter_x_scales, float *scatter_topk_weights,
+                         int *scatter_output_index, int *scatter_m_indices, int *scatter_counters,
+                         int *scatter_limits, int scatter_topk) {
     const int num_threads = num_ranks == 40 ? 640 : 1024;
 
     EP_HOST_ASSERT(static_cast<int64_t>(num_scales) * scale_hidden_stride <
@@ -773,7 +948,8 @@ void dispatch_super_node(void *recv_x, float *recv_x_scales, int *recv_src_idx,
             num_topk, num_experts, num_scales, scale_token_stride, scale_hidden_stride,           \
             buffer_ptrs, rank, num_max_send_tokens, num_recv_buffer_tokens,                      \
             reinterpret_cast<int4 *>(scatter_x), scatter_rows, scatter_x_scales,                  \
-            scatter_output_index, scatter_m_indices, scatter_counters);                         \
+            scatter_topk_weights, scatter_output_index, scatter_m_indices, scatter_counters,      \
+            scatter_limits, scatter_topk);                                                         \
     }                                                                                              \
     break
 
@@ -1257,7 +1433,6 @@ __global__ void __launch_bounds__(kNumThreads, 1)
                                               slot_indices[i] * num_topk + lane_id);
                     recv_topk_weights[token_idx * num_topk + lane_id] = value;
                 }
-
                 // Update head
                 if (lane_id < kNumRanks)
                     warp_channel_head_idx[recv_warp_id][lane_id] =
@@ -1287,7 +1462,8 @@ __global__ void __launch_bounds__(kNumThreads, 1)
 combine_gather_send(const dtype_t *x, int x_rows, const int *src_idx,
                  const int *rank_prefix_matrix, int num_slots, int hidden, int gather_topk,
                  void **buffer_ptrs, int rank, const int *gather_index,
-                 const int64_t *gather_topk_ids, const float *gather_weights) {
+                 const int64_t *gather_topk_ids, const float *gather_weights,
+                 const float *topk_weights, int num_topk) {
     const int hidden_int4 = hidden * sizeof(dtype_t) / sizeof(int4);
     auto      x_int4      = reinterpret_cast<const int4 *>(x);
 
@@ -1327,6 +1503,18 @@ combine_gather_send(const dtype_t *x, int x_rows, const int *src_idx,
         }
         fused_gather_store<dtype_t, kConcK, kTileInt4>(dst, x_int4, hidden_int4, gather_topk,
                                                       gk_row, gk_w, lane_id);
+
+        // Write topk weight gradients if provided: one value per gathered row, read through
+        // the same `gk_row` as the data gather, so the gradient travels in the scatter
+        // buffer's own row order instead of a separate (t, k) layout.
+        if (topk_weights != nullptr and lane_id < num_topk) {
+            const float grad = gk_row >= 0 ? __ldg(topk_weights + gk_row) : 0.0f;
+            // Weight region follows all hidden slots: kNumRanks * num_slots * hidden_int4 int4s.
+            auto weight_dst = reinterpret_cast<float *>(buffer_ptrs[dst_rank]) +
+                              static_cast<int64_t>(kNumRanks) * num_slots * hidden_int4 * (sizeof(int4) / sizeof(float)) +
+                              (static_cast<int64_t>(rank) * num_slots + slot) * num_topk + lane_id;
+            *weight_dst = grad;
+        }
     }
     memory_fence();
 }
@@ -1335,7 +1523,7 @@ template <typename dtype_t, int kNumRanks, int kNumThreads>
 __global__ void __launch_bounds__(kNumThreads, 1)
 combine_gather_reduce(dtype_t *recv_x, const dtype_t *bias_0, const dtype_t *bias_1,
                    const int *send_head, int num_recv_tokens, int num_slots, int hidden,
-                   void **buffer_ptrs, int rank) {
+                   void **buffer_ptrs, int rank, float *recv_topk_weights, int num_topk) {
     constexpr int kDtypePerInt4 = sizeof(int4) / sizeof(dtype_t);
     const int     hidden_int4   = hidden * sizeof(dtype_t) / sizeof(int4);
     auto          recv_int4     = reinterpret_cast<int4 *>(recv_x);
@@ -1387,6 +1575,21 @@ combine_gather_reduce(dtype_t *recv_x, const dtype_t *bias_0, const dtype_t *bia
                 ov[j] = static_cast<dtype_t>(values[j]);
             recv_int4[off] = out_int4;
         }
+
+        // Reduce topk weight gradients if requested.
+        if (recv_topk_weights != nullptr and lane_id < num_topk) {
+            float weight_sum = 0.0f;
+            auto weight_base = reinterpret_cast<const float *>(buffer_ptrs[rank]) +
+                               static_cast<int64_t>(kNumRanks) * num_slots * hidden_int4 * (sizeof(int4) / sizeof(float));
+#pragma unroll
+            for (int j = 0; j < kNumRanks; ++j) {
+                if (j >= num_src)
+                    break;
+                float grad = __ldg(weight_base + (static_cast<int64_t>(srcs[j]) * num_slots + t) * num_topk + lane_id);
+                weight_sum += grad;
+            }
+            recv_topk_weights[static_cast<int64_t>(t) * num_topk + lane_id] = weight_sum;
+        }
     }
 }
 
@@ -1395,7 +1598,8 @@ void combine_gather(hipDataType type, void *recv_x, const void *x, int x_rows, c
                  const int *send_head, int num_recv_tokens, int num_slots, int hidden,
                  void **buffer_ptrs, int **barrier_signal_ptrs, int rank, int num_ranks,
                  hipStream_t stream, const int *gather_index, const int64_t *gather_topk_ids,
-                 const float *gather_weights, int gather_topk) {
+                 const float *gather_weights, int gather_topk, const float *topk_weights,
+                 float *recv_topk_weights, int num_topk) {
     constexpr int kNumThreads = 256;
     constexpr int kNumBlocks  = 1024;
 
@@ -1412,7 +1616,7 @@ void combine_gather(hipDataType type, void *recv_x, const void *x, int x_rows, c
                                       reinterpret_cast<const dtype *>(x), x_rows, src_idx,         \
                                       rank_prefix_matrix, num_slots, hidden, gather_topk,          \
                                       buffer_ptrs, rank, gather_index, gather_topk_ids,            \
-                                      gather_weights);                                             \
+                                      gather_weights, topk_weights, num_topk);                     \
     }                                                                                              \
     break
 #define COMBINE_GATHER_SEND_DTYPE_CASE(dtype)                                                                 \
@@ -1439,7 +1643,8 @@ void combine_gather(hipDataType type, void *recv_x, const void *x, int x_rows, c
                                       reinterpret_cast<dtype *>(recv_x),                           \
                                       reinterpret_cast<const dtype *>(bias_0),                     \
                                       reinterpret_cast<const dtype *>(bias_1), send_head,          \
-                                      num_recv_tokens, num_slots, hidden, buffer_ptrs, rank);      \
+                                      num_recv_tokens, num_slots, hidden, buffer_ptrs, rank,       \
+                                      recv_topk_weights, num_topk);                                \
     }                                                                                              \
     break
 #define COMBINE_GATHER_REDUCE_DTYPE_CASE(dtype)                                                               \
