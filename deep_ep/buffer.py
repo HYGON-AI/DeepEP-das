@@ -161,6 +161,7 @@ class Buffer:
         root_unique_id = None
         if self.runtime.get_num_rdma_ranks() > 1 or low_latency_mode:
             # Enable IBGDA
+            assert Buffer.num_sms % 3 == 0, "Internode ht requires num_sms % 3 == 0"
             self._setup_device_hca_mapping()
             assert num_qps_per_rank > 0
             os.environ["DUSHMEM_DISABLE_P2P"] = "0" if allow_nvlink_for_low_latency_mode else "1"
@@ -171,9 +172,23 @@ class Buffer:
             os.environ["DUSHMEM_MAX_TEAMS"] = "7"
             os.environ["DUSHMEM_DISABLE_NVLS"] = "1"
 
-            self.gda_num_qps_per_pe = max(int(os.environ.get('ROCSHMEM_GDA_NUM_QPS_PER_PE_DEFAULT_CTX', str(num_qps_per_rank))), num_qps_per_rank * self.group_size)
+            ll_need_default = (num_qps_per_rank + 1) * self.group_size
+            ht_need_user_ctx = max(32, Buffer.num_sms)
+            is_pure_ll = (self.num_nvl_bytes == 0 and low_latency_mode)
+            is_pure_ht = (self.num_nvl_bytes > 0 and not low_latency_mode)
+            if is_pure_ll:
+                need_default = ll_need_default
+                need_user_ctx = 1
+            elif is_pure_ht:
+                need_default = self.group_size
+                need_user_ctx = ht_need_user_ctx
+            else:  # auto
+                need_default = ll_need_default
+                need_user_ctx = ht_need_user_ctx
+
+            self.gda_num_qps_per_pe = max(int(os.environ.get('ROCSHMEM_GDA_NUM_QPS_PER_PE_DEFAULT_CTX', '0')), need_default)
             os.environ["ROCSHMEM_GDA_NUM_QPS_DEFAULT_CTX"] = str(self.gda_num_qps_per_pe)
-            os.environ["ROCSHMEM_MAX_NUM_CONTEXTS"] = str(max(32, Buffer.num_sms))
+            os.environ["ROCSHMEM_MAX_NUM_CONTEXTS"] = str(need_user_ctx)
             if self.num_rdma_bytes > 0:
                 os.environ["ROCSHMEM_HEAP_SIZE"] = str(_get_rocshmem_heap_size(self.num_rdma_bytes))
             if self.group_size <= 8 and os.environ.get("ROCSHMEM_BACKEND") is None:
@@ -272,8 +287,6 @@ class Buffer:
         """
 
         assert new_num_sms % 2 == 0, "The SM count must be new_num_sms % 2 == 0"
-        assert new_num_sms % 3 == 0, "The SM count must be new_num_sms % 3 == 0"
-        os.environ["ROCSHMEM_MAX_NUM_CONTEXTS"] = str(max(32, new_num_sms))
         Buffer.num_sms = new_num_sms
 
     @staticmethod
