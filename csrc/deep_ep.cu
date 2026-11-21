@@ -1885,7 +1885,7 @@ void Buffer::clean_low_latency_buffer(int num_max_dispatch_tokens_per_rank,
                                            clean_node_meta_1.first, clean_node_meta_1.second);
 }
 
-std::tuple<torch::Tensor, std::optional<torch::Tensor>, torch::Tensor, torch::Tensor, std::optional<torch::Tensor>, std::optional<torch::Tensor>, std::optional<torch::Tensor>, std::optional<torch::Tensor>, std::optional<torch::Tensor>, torch::Tensor, std::optional<EventHandle>, std::optional<std::function<void()>>>
+std::tuple<torch::Tensor, std::optional<torch::Tensor>, torch::Tensor, torch::Tensor, std::optional<torch::Tensor>, std::optional<torch::Tensor>, std::optional<torch::Tensor>, std::optional<torch::Tensor>, std::optional<torch::Tensor>, torch::Tensor, std::optional<EventHandle>, std::optional<RecvHook>>
 Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_idx, const torch::Tensor& topk_weights,
                              int num_max_dispatch_tokens_per_rank, int num_experts,
                              int quant_type, int quant_group_size, bool fp8_round_scale,
@@ -2084,9 +2084,7 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
         }
 
         // Receiver callback
-        std::optional<std::function<void()>> recv_hook = std::nullopt;
-        if (return_recv_hook)
-            recv_hook = [=]() { launcher(LOW_LATENCY_RECV_PHASE); };
+        auto recv_hook = make_recv_hook(return_recv_hook, [=]() { launcher(LOW_LATENCY_RECV_PHASE); });
 
         // Return values
         return {packed_recv_x, packed_recv_x_scales, packed_recv_count, packed_recv_src_info, packed_recv_weights_info, recv_token_unique_counter, recv_token_meta, node_topk_froward_rank_mask, node_tokens, packed_recv_layout_range, event, recv_hook};
@@ -2121,9 +2119,7 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
         }
 
         // Receiver callback
-        std::optional<std::function<void()>> recv_hook = std::nullopt;
-        if (return_recv_hook)
-            recv_hook = [=]() { launcher(LOW_LATENCY_RECV_PHASE); };
+        auto recv_hook = make_recv_hook(return_recv_hook, [=]() { launcher(LOW_LATENCY_RECV_PHASE); });
 
         // Return values
         return {packed_recv_x, packed_recv_x_scales, packed_recv_count, packed_recv_src_info, packed_recv_weights_info, recv_token_unique_counter, recv_token_meta, node_topk_froward_rank_mask, node_tokens, packed_recv_layout_range, event, recv_hook};
@@ -2131,7 +2127,7 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
 
 }
 
-std::tuple<torch::Tensor, std::optional<EventHandle>, std::optional<std::function<void()>>>
+std::tuple<torch::Tensor, std::optional<EventHandle>, std::optional<RecvHook>>
 Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_idx, const torch::Tensor& topk_weights,
                             const torch::Tensor& src_info, const std::optional<torch::Tensor>& weight_info, const std::optional<torch::Tensor>& token_unique_counter, const std::optional<torch::Tensor>& token_meta,
                              const std::optional<torch::Tensor>& node_topk_froward_rank_mask, const std::optional<torch::Tensor>& node_tokens,
@@ -2300,9 +2296,7 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
         }
     
         // Receiver callback
-        std::optional<std::function<void()>> recv_hook = std::nullopt;
-        if (return_recv_hook)
-            recv_hook = [=]() { launcher(LOW_LATENCY_RECV_PHASE); };
+        auto recv_hook = make_recv_hook(return_recv_hook, [=]() { launcher(LOW_LATENCY_RECV_PHASE); });
     
         // Return values
         return {combined_x, event, recv_hook};
@@ -2337,9 +2331,7 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
         }
 
         // Receiver callback
-        std::optional<std::function<void()>> recv_hook = std::nullopt;
-        if (return_recv_hook)
-            recv_hook = [=]() { launcher(LOW_LATENCY_RECV_PHASE); };
+        auto recv_hook = make_recv_hook(return_recv_hook, [=]() { launcher(LOW_LATENCY_RECV_PHASE); });
 
         // Return values
         return {combined_x, event, recv_hook};
@@ -2378,9 +2370,7 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
         }
 
         // Receiver callback
-        std::optional<std::function<void()>> recv_hook = std::nullopt;
-        if (return_recv_hook)
-            recv_hook = [=]() { launcher(LOW_LATENCY_RECV_PHASE); };
+        auto recv_hook = make_recv_hook(return_recv_hook, [=]() { launcher(LOW_LATENCY_RECV_PHASE); });
 
         // Return values
         return {combined_x, event, recv_hook};        
@@ -2409,6 +2399,9 @@ torch::Tensor Buffer::get_next_low_latency_combine_buffer(int num_max_dispatch_t
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "DeepEP: an efficient expert-parallel communication library";
+
+    pybind11::class_<deep_ep::RecvHook>(m, "_RecvHook")
+        .def("__call__", &deep_ep::RecvHook::operator());
 
     pybind11::class_<deep_ep::Config>(m, "Config")
         .def(pybind11::init<int, int, int, int, int>(),
