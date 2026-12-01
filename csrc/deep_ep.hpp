@@ -301,7 +301,7 @@ public:
 
     std::tuple<torch::Tensor, std::optional<EventHandle>, std::optional<RecvHook>>
     low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_idx, const torch::Tensor& topk_weights,
-                        const torch::Tensor& src_info, const std::optional<torch::Tensor>& weight_info, const std::optional<torch::Tensor>& token_unique_counter, const std::optional<torch::Tensor>& token_meta, 
+                        const torch::Tensor& src_info, const std::optional<torch::Tensor>& weight_info, const std::optional<torch::Tensor>& token_unique_counter, const std::optional<torch::Tensor>& token_meta,
                         const std::optional<torch::Tensor>& other_node_topk_idx, const std::optional<torch::Tensor>& node_tokens,
                         const torch::Tensor& layout_range,
                         const std::optional<torch::Tensor>& packed_recv_count,

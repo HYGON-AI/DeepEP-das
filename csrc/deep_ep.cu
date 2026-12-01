@@ -2284,7 +2284,7 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
                                   phases, layered_nvl_peers);
         };
         launcher(return_recv_hook ? LOW_LATENCY_SEND_PHASE : (LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE));
-    
+
         // Wait streams
         std::optional<EventHandle> event;
         if (async) {
@@ -2294,10 +2294,10 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
         } else if (not return_recv_hook) {
             stream_wait(compute_stream, launch_stream);
         }
-    
+
         // Receiver callback
         auto recv_hook = make_recv_hook(return_recv_hook, [=]() { launcher(LOW_LATENCY_RECV_PHASE); });
-    
+
         // Return values
         return {combined_x, event, recv_hook};
 

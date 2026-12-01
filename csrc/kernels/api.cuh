@@ -232,7 +232,7 @@ void dispatch_ll_layered_opt(void* packed_recv_x, void* packed_recv_x_scales,
               int* global_atomic_counter,
               int*  recv_token_unique_map,      // [num_ranks * num_max_dispatch_tokens_per_rank], init=-1
               int*  recv_token_unique_counter,
-              int64_t* recv_token_meta, 
+              int64_t* recv_token_meta,
               void* rdma_recv_x, int64_t* rdma_recv_count, int64_t* rdma_node_recv_flag, void* rdma_x,
               const void* x, const int64_t* topk_idx, const float* topk_weights, uint64_t* node_topk_froward_rank_mask, int* node_tokens,
               int64_t* next_clean, int num_next_clean_int, int64_t* next_clean_node_tokens, int num_next_clean_node_tokens,
@@ -287,7 +287,7 @@ void combine_sbo(void* combined_x,
                 int num_topk, int num_experts, int rank, int num_ranks,
                 void* workspace, int num_device_sms, hipStream_t stream,
                 int phases, bool zero_copy);
-                
+
 void combine_ll_layered_opt(void* combined_x,
                             void* rdma_recv_x, int64_t* rdma_recv_flag, int64_t* rdma_node_recv_flag, void* rdma_send_x,
                             const void* x, const int64_t* topk_idx, const float* topk_weights, const uint64_t* node_topk_froward_rank_mask, int* node_tokens,

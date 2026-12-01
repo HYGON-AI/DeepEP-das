@@ -271,7 +271,7 @@ class Buffer:
     @staticmethod
     def ll_layered_opt_token_nums_threshold() -> bool:
         """
-        When DEEPEP_ENABLE_LL_LAYERED_OPT is set, optimization will only be enabled if this environment variable 
+        When DEEPEP_ENABLE_LL_LAYERED_OPT is set, optimization will only be enabled if this environment variable
         is set to be greater than or equal to that value.
         A value of 0 means all are enabled by default.
         """
