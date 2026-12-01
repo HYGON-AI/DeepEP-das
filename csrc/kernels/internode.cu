@@ -1166,7 +1166,6 @@ cached_notify(const int rdma_clean_offset, const int rdma_num_int_clean, const i
         EP_DEVICE_ASSERT(rdma_channel_prefix_matrix != nullptr and rdma_rank_prefix_sum != nullptr);
         EP_STATIC_ASSERT(NUM_MAX_NVL_PEERS <= kWarpSize, "Too many NVL peers");
         constexpr int num_clean_sms = 2;
-
         for (int channel_id = warp_id; channel_id < num_channels; channel_id += num_warps) {
             if (lane_id < NUM_MAX_NVL_PEERS ) {
                 for (int dst_rdma_rank = sm_id - num_clean_sms; dst_rdma_rank < num_rdma_ranks;
