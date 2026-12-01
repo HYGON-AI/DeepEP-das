@@ -3,9 +3,9 @@
 本文档是给「测试 Agent（人或 Claude）」用的执行手册：按场景列出**该跑什么、设什么环境变量、预期什么、失败了先查什么**。
 覆盖：普通节点、超节点（MNVL）、XDP、分层（layered）、各类网卡（mlx5 / shca / xsc / bnxt）、环境变量用法与负向用例。
 
-> 来源说明：命令与环境变量语义来自仓库代码（`deep_ep/buffer.py`、`csrc/deep_ep.cu`、`tests/run_*.sh`）、`tests/readme`、`CLAUDE_CHANGES.md` 以及项目记忆。
+> 来源说明：命令与环境变量语义来自仓库代码（`deep_ep/buffer.py`、`csrc/deep_ep.cu`、`tests/run_*.sh`）、`tests/readme`。
 > 性能数字是**参考值**（特定集群、特定日期），不是通过/失败判据。判据以「脚本退出码 0 + 正确性断言全过」为准。
-> 本文档整理时未在硬件上逐条执行；标注「待验证」的条目请先小规模试跑再纳入回归。标注「已实测」的条目是 2026-11-02 在 pod7（40 卡超节点，SHCA，`xdp_size=15`）上跑过的。
+> 本文档整理时未在硬件上逐条执行；标注「待验证」的条目请先小规模试跑再纳入回归。标注「已实测」的条目是 2026-11-02 在参考集群（40 卡超节点，SHCA，`xdp_size=15`）上跑过的。
 
 ---
 
@@ -55,7 +55,7 @@
 |---|---|---|
 | `MASTER_ADDR` / `MASTER_PORT` | node-rank 0 的 IP 与空闲端口。`run_super_node.sh` 默认 `127.0.0.1:12345`，`run_test.sh` 写死 `127.0.0.1:1234`，**换集群必须改** | 所有多机 |
 | `WORLD_SIZE` / `RANK` / `LOCAL_RANK` | torchrun 自动设置，`tests/utils.py` 的 `init_dist` 与 `test_internode.py` 读取 | 不要手设 |
-| `NCCL_SOCKET_IFNAME` / `GLOO_SOCKET_IFNAME` | 控制面网卡名。`run_super_node.sh` 默认 `em2`，p7 节点要 `eno2` | 超节点换机器 |
+| `NCCL_SOCKET_IFNAME` / `GLOO_SOCKET_IFNAME` | 控制面网卡名。`run_super_node.sh` 默认 `em2`，部分节点要 `eno2` | 超节点换机器 |
 | `NCCL_IB_DISABLE=1` | 关闭 NCCL 的 IB，避免与 rocSHMEM 抢网卡 | 超节点脚本已设 |
 | `HIP_VISIBLE_DEVICES` | 限定可见 GPU，如 `0,1,2,3` | 单机少卡、隔离他人任务 |
 | `HIP_BUFFER_EXTRA_SIZE=0` | 超节点脚本已设 | 超节点 |
@@ -294,7 +294,7 @@ ROCSHMEM_GDA_PROVIDER=mlx5  bash run_test.sh ...
 ```bash
 cd tests
 export MASTER_ADDR=<node-rank 0 的 IP> MASTER_PORT=<空闲端口>
-export NCCL_SOCKET_IFNAME=eno2 GLOO_SOCKET_IFNAME=eno2     # p7 节点；默认 em2
+export NCCL_SOCKET_IFNAME=eno2 GLOO_SOCKET_IFNAME=eno2     # 部分节点；默认 em2
 export PYTHONPATH=$(pwd)/..                                # 没装 deep_ep 包时
 ```
 - node-rank 必须**按超节点连续编号**（超节点 A 的机器在前，B 在后）。
@@ -307,7 +307,7 @@ bash run_super_node.sh 8 <0..7> lowl      # EP32
 MNVL_NPES=32 bash run_super_node.sh 8 <0..7> lowl_multi
 ```
 - 预期：脚本设 `ROCSHMEM_IPC_MNVL=1`，后端为 ipc；LL 正确性全过。
-- 参考（已实测，pod7 EP32，256 专家）：Dispatch+Combine 58.6 GB/s / 376 us（dispatch 63 GB/s / 119 us，combine 75 GB/s / 195 us）。XDP 开或关结果一样（58.7 vs 58.6），这一项也是 MNVL+XDP 改动的回归检查。
+- 参考（已实测，参考集群 EP32，256 专家）：Dispatch+Combine 58.6 GB/s / 376 us（dispatch 63 GB/s / 119 us，combine 75 GB/s / 195 us）。XDP 开或关结果一样（58.7 vs 58.6），这一项也是 MNVL+XDP 改动的回归检查。
 
 ### C2 单超节点高吞吐
 
@@ -333,7 +333,7 @@ MNVL_NPES=4 bash run_super_node.sh 2 <0|1> lowl_multi
 - 脚本设置：`ROCSHMEM_IPC_MNVL=1`、`ROCSHMEM_IPC_MNVL_NPES=$MNVL_NPES`、`ROCSHMEM_BACKEND=gda`、`ROCSHMEM_GDA_PROVIDER=shca`、`DEEPEP_ENABLE_LL_LAYERED_OPT=1`；当总卡数 ≤ `MNVL_NPES`（单超节点）时 unset 分层。想测非分层的多组基线，要在容器环境里传 `DEEPEP_ENABLE_LL_LAYERED_OPT=0` 并确认脚本没有把它覆盖成 1（不同版本脚本行为不同，先 `grep LAYERED run_super_node.sh`）。
 - 约束：总卡数 ≤ `MNVL_NPES` 或为其整数倍；`NUM_EXPERTS`（默认 256）整除总卡数。
 - `MNVL_NPES` 是**每个 IPC 组的卡数**，不必等于物理超节点大小（可以把一个超节点切成多组）；但每组必须是 node-rank 连续的一段，否则 rank 被错误分组。
-- 参考（已实测，pod7 EP32，MNVL_NPES=16，每组跨 4 台机器）：
+- 参考（已实测，参考集群 EP32，MNVL_NPES=16，每组跨 4 台机器）：
 
   | 配置 | Dispatch+Combine |
   |---|---|
@@ -395,7 +395,7 @@ DEEP_EP_NORMAL_MNVL=1 torchrun ... tests/test_mnvl_dispatch_scatter.py --local-e
 | ID | 前置 | 命令 | 预期 |
 |---|---|---|---|
 | D1 | `xdp_size=0` | 任意 LL 测试，分别 `ROCSHMEM_GDR_DISABLE_XDP` 不设 / `=1` | **两次结果无差别**（no-op）。有差别说明前提判断错 |
-| D2 | `xdp_size=15`（如 pod7） | `lowl_multi`，**不设** `ROCSHMEM_GDR_DISABLE_XDP`，连跑 ≥3 次 | XDP 生效；EP32（NPES=16）不分层 ~28.8 GB/s（已实测 1 次） |
+| D2 | `xdp_size=15`（如 参考集群） | `lowl_multi`，**不设** `ROCSHMEM_GDR_DISABLE_XDP`，连跑 ≥3 次 | XDP 生效；EP32（NPES=16）不分层 ~28.8 GB/s（已实测 1 次） |
 | D3 | 同 D2 | 同命令但 `ROCSHMEM_GDR_DISABLE_XDP=1` | 退回 Finegrained，应接近旧 rocSHMEM 的 18.3 GB/s（旧代码在 MNVL 下强制 Finegrained，分配方式相同）。修复后的 rocSHMEM 加 `DISABLE_XDP=1` 还没单独跑过，请补测 |
 | D4 | 同 D2 | 分层 + XDP，连跑 ≥7 次 | 全部通过，~32.6 GB/s / 675 us。**已实测 7 次中 1 次 combine 卡死，根因未确认**，当时 /public 共享存储在抖动；之后 6 次连续通过。出现卡死时按 §11 检查残留 `spawn_main` 与存储状态再判断 |
 | D5 | 任意 | 变更 XDP 开关后再跑分层 Develop | 校准缓存应因指纹变化而重测（`DEEPEP_CALIBRATION_FORCE=1` 可强制） |
@@ -412,7 +412,7 @@ DEEP_EP_NORMAL_MNVL=1 torchrun ... tests/test_mnvl_dispatch_scatter.py --local-e
 
 分层 LL：节点（或超节点）内先聚合/转发，再走跨节点 RDMA，减少跨节点消息数。
 
-组宽：普通节点为 8；`ROCSHMEM_IPC_MNVL=1` 时为 `ROCSHMEM_IPC_MNVL_NPES`（4/16/32/40，上限 `NUM_MAX_MNNVL_PEERS=40`）。dispatch 时 token 先通过 RDMA 发到目标组里与自己同序号的 rank，再由它经组内 IPC 分发；转发 mask 为 uint64（每组最多 64 卡）。已实测的组宽：8（普通节点）、16（pod7 EP32）；32、40 未在分层下实测。
+组宽：普通节点为 8；`ROCSHMEM_IPC_MNVL=1` 时为 `ROCSHMEM_IPC_MNVL_NPES`（4/16/32/40，上限 `NUM_MAX_MNNVL_PEERS=40`）。dispatch 时 token 先通过 RDMA 发到目标组里与自己同序号的 rank，再由它经组内 IPC 分发；转发 mask 为 uint64（每组最多 64 卡）。已实测的组宽：8（普通节点）、16（参考集群 EP32）；32、40 未在分层下实测。
 
 ### E1 开关矩阵（EP≥16，多节点）
 
@@ -435,7 +435,7 @@ unset DEEPEP_ENABLE_LL_LAYERED_OPT  && bash run_test.sh 0 lowl   # 另一台同�
 export DEEPEP_ENABLE_LL_LAYERED_OPT=1 && bash run_test.sh 0 lowl
 ```
 - 分层模式下测试**本来就会跳过** `fp8_round_scale=False`、zero_copy 和 `src_info` 校验，pass 行数少属正常，不要当作失败。参考：EP32 下每个打印 rank（`rank % 8 == 0`）分层 28 条、非分层 52 条。真正抓精度问题的是 combine 的 `diff` 断言，分层也会检查。
-- 参考（pod7 EP32，MNVL_NPES=16）：分层 28.9→32.6 GB/s（~762→675us，开 XDP 前后），不分层 18.3→28.8 GB/s。
+- 参考（参考集群 EP32，MNVL_NPES=16）：分层 28.9→32.6 GB/s（~762→675us，开 XDP 前后），不分层 18.3→28.8 GB/s。
 - 分层精度回归提示：曾因转发时对同一 header 地址「先整块 int4 拷贝、再单独改 4B weight」产生重叠 store，经 HSL fabric 后写的先落地，weight 变旧值；已修（寄存器里改好 `value.y` 每个 int4 只 store 一次）。**多 EP 分层数值错误**时先查有无重叠 store，不要先往内存序/fence 方向排查。
 
 ### E3 Develop / 校准

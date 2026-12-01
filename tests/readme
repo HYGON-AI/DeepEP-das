@@ -72,7 +72,7 @@ bash run_test.sh 4 3 <lowl|norm>    # 机器 D
 - 每台机器进同一个容器、同一份代码，在 `tests/` 目录下执行。
 - 设置主节点地址和端口（默认 127.0.0.1:12345，换集群必须改）：
   `export MASTER_ADDR=<node-rank 0 的 ip> MASTER_PORT=<空闲端口>`
-- 通信网卡名默认 em2，不同机器名字不同时（如 p7 节点是 eno2）要设：
+- 通信网卡名默认 em2，不同机器名字不同时（有的节点是 eno2）要设：
   `export NCCL_SOCKET_IFNAME=eno2 GLOO_SOCKET_IFNAME=eno2`
 - 若没装 deep_ep 包：`export PYTHONPATH=$(pwd)/../`
 - node-rank 必须按超节点连续编号：超节点 A 的机器在前，超节点 B 的机器在后。
