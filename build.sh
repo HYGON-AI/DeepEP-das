@@ -154,7 +154,7 @@ build_rocshmem()
         echo "编译XSC rocshmem 成功"
     elif [ "$BUILD_BNXT" == "ON" ]; then
         bash ../scripts/build_configs/gda_bnxt "${rocshmem_target_args[@]}"
-        echo "编译XSC rocshmem 成功"
+        echo "编译BNXT rocshmem 成功"
     elif [ "$BUILD_SHCA" == "ON" ]; then
         bash ../scripts/build_configs/gda_shca "${rocshmem_target_args[@]}"
         echo "编译SHCA rocshmem 成功"

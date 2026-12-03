@@ -1142,7 +1142,7 @@ class Buffer:
                 reason = "single_node_layered_opt"
             else:
                 route_mode = LowLatencyRouteMode.DEVELOP_ADAPTIVE
-            reason = "cpp_record_limit_auto_develop"
+                reason = "cpp_record_limit_auto_develop"
         else:
             route_mode = LowLatencyRouteMode.LEGACY_ENV
 

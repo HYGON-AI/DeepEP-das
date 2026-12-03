@@ -26,7 +26,13 @@ constexpr uint32_t kDefaultMinDevelopAdmissionTokens = 10;
 
 inline float layered_peer_env_float(const char* name, float fallback = 0.0f) {
     const char* value = std::getenv(name);
-    return value == nullptr ? fallback : std::strtof(value, nullptr);
+    if (value == nullptr || *value == '\0')
+        return fallback;
+    char* end = nullptr;
+    const float parsed = std::strtof(value, &end);
+    if (end == value || *end != '\0')
+        return fallback;
+    return parsed;
 }
 
 inline uint32_t layered_peer_min_develop_admission_tokens() {

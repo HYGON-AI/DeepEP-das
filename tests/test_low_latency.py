@@ -133,8 +133,8 @@ def test_main(num_tokens: int,
                     for quant_group_size in (0, 128,):
                         if quant_type == 3 and (fp8_round_scale == False or quant_group_size == 0):
                             continue
-                            if rank % 8 == 0:
-                                print(f"data:{x_i}, return_recv_hook:{return_recv_hook}, quant_type:{quant_type}, ",
+                        if rank % 8 == 0:
+                            print(f"data:{x_i}, return_recv_hook:{return_recv_hook}, quant_type:{quant_type}, ",
                                  f"fp8_round_scale:{fp8_round_scale}, quant_group_size:{quant_group_size} dispatch begin", flush=True)
                         num_times += 1
                         for _ in range((num_times % 2) + 1):
