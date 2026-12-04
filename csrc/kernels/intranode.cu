@@ -302,6 +302,8 @@ __global__ void __launch_bounds__(kNumThreads, 1)
              int *scatter_limits, int scatter_topk) {
     const auto num_sms = static_cast<int>(gridDim.x), sm_id = static_cast<int>(blockIdx.x);
     constexpr int kGroupSize = kSuperNode ? (kNumRanks == 40 ? 16 : kEmulatedWarpSize) : kWarpSize;
+    EP_STATIC_ASSERT(kNumThreads % kNumRanks == 0 and (kNumThreads / kNumRanks) % kGroupSize == 0,
+                     "A rank's threads must be whole subgroups");
     const auto thread_id = static_cast<int>(threadIdx.x);
     const auto lane_id = thread_id % kGroupSize;
     const bool is_sender = sm_id % 2 == 0;
@@ -368,6 +370,10 @@ __global__ void __launch_bounds__(kNumThreads, 1)
     auto channel_x_scales_buffers =
         Buffer<float>(ptr, num_channels_total * num_recv_buffer_tokens64 * num_scales,
                       channel_rank_offset * num_recv_buffer_tokens64 * num_scales);
+
+    __shared__ PeerGroupBarrier<kNumRanks> peer_barrier;
+    peer_barrier.init(thread_id);
+    __syncthreads();
 
     if (is_sender) {
         // Workers for sending
@@ -493,11 +499,8 @@ __global__ void __launch_bounds__(kNumThreads, 1)
 
             // Move tail index
             // NOTES: here all warps should share the same new tail
-            if (num_threads_per_rank > kGroupSize) {
-                __syncthreads();
-            } else {
-                syncwarp();
-            }
+            peer_barrier.template arrive_and_wait<kGroupSize>(responsible_rank,
+                                                              num_send_warps_per_rank);
             if (send_warp_id_in_rank == 0 and lane_id == 0)
                 st_relaxed_sys_global(channel_tail_idx.buffer(), cached_channel_tail_idx);
         }
@@ -570,11 +573,8 @@ __global__ void __launch_bounds__(kNumThreads, 1)
             }
 
             // Synchronize queue tail
-            if (num_threads_per_rank > kGroupSize) {
-                __syncthreads();
-            } else {
-                syncwarp();
-            }
+            peer_barrier.template arrive_and_wait<kGroupSize>(responsible_rank,
+                                                              num_recv_warps_per_rank);
             cached_channel_tail_idx = shared_channel_tail_idx[responsible_rank];
 
             // Copy data
@@ -804,13 +804,9 @@ __global__ void __launch_bounds__(kNumThreads, 1)
 // Copy `topk_idx` and `topk_weights`
 // With drop_on_overflow the weight copy reads `scatter_output_index`, which the scatter loop
 // above wrote, so fence the two loops the same way this block already fences its warps.
-            if (scatter_limits != nullptr) {
-                if (num_threads_per_rank > kGroupSize) {
-                    __syncthreads();
-                } else {
-                    syncwarp();
-                }
-            }
+            if (scatter_limits != nullptr)
+                peer_barrier.template arrive_and_wait<kGroupSize>(responsible_rank,
+                                                                  num_recv_warps_per_rank);
 #pragma unroll 4
             for (int idx = recv_thread_id_in_rank; idx < num_recv_tokens * num_topk;
                  idx += kGroupSize * num_recv_warps_per_rank) {
@@ -851,11 +847,8 @@ __global__ void __launch_bounds__(kNumThreads, 1)
             // Move queue
             cached_channel_head_idx += num_recv_tokens;
             total_offset += num_recv_tokens;
-            if (num_threads_per_rank > kGroupSize) {
-                __syncthreads();
-            } else {
-                syncwarp();
-            }
+            peer_barrier.template arrive_and_wait<kGroupSize>(responsible_rank,
+                                                              num_recv_warps_per_rank);
             if (recv_warp_id_in_rank == num_recv_warps_per_rank - 1 and lane_id == 0)
                 st_relaxed_sys_global(channel_head_idx.buffer(), cached_channel_head_idx);
 
@@ -1126,6 +1119,8 @@ __global__ void __launch_bounds__(kNumThreads, 1)
     const auto num_sms   = static_cast<int>(gridDim.x);
     const auto thread_id = static_cast<int>(threadIdx.x);
     constexpr int kSendWarpSize = kSuperNode ? (kNumRanks == 40 ? 16 : kEmulatedWarpSize) : kWarpSize;
+    EP_STATIC_ASSERT(kNumThreads % kNumRanks == 0 and (kNumThreads / kNumRanks) % kSendWarpSize == 0,
+                     "A rank's threads must be whole subgroups");
     const auto sm_id = static_cast<int>(blockIdx.x);
     auto lane_id = thread_id % kSendWarpSize;
     const auto num_channels        = num_sms / 2;
@@ -1140,12 +1135,15 @@ __global__ void __launch_bounds__(kNumThreads, 1)
     auto          bias_1_int4   = reinterpret_cast<const int4 *>(bias_1);
     auto          recv_int4     = reinterpret_cast<int4 *>(recv_x);
 
+    __shared__ PeerGroupBarrier<kNumRanks> peer_barrier;
+    peer_barrier.init(thread_id);
+    __syncthreads();
+
     if (is_sender) {
         // Workers for sending
         // Several warps are responsible for a single rank
         constexpr int num_send_warps_per_rank = (kNumThreads / kSendWarpSize) / kNumRanks;
         constexpr int num_send_warps          = num_send_warps_per_rank * kNumRanks;
-        const auto    num_threads_per_rank    = num_send_warps_per_rank * kSendWarpSize;
         const auto    send_thread_id          = thread_id;
         const auto    send_warp_id            = send_thread_id / kSendWarpSize;
         const auto    send_rank_id            = (responsible_channel + send_warp_id) % kNumRanks;
@@ -1253,11 +1251,8 @@ __global__ void __launch_bounds__(kNumThreads, 1)
             current_channel_tail_idx += num_round_tokens;
 
             // Move tail index
-            if (num_threads_per_rank > kSendWarpSize) {
-                __syncthreads();
-            } else {
-                syncwarp();
-            }
+            peer_barrier.template arrive_and_wait<kSendWarpSize>(send_rank_id,
+                                                                 num_send_warps_per_rank);
             if (lane_id == 0 and send_warp_id_in_rank == 0)
                 st_relaxed_sys_global(channel_tail_idx.buffer(), current_channel_tail_idx);
         }
