@@ -282,7 +282,7 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     num_nvl_bytes, num_rdma_bytes, num_rdma_bytes_norm = 0, 0, 0
     for config in (deep_ep.Buffer.get_dispatch_config(group.size()), deep_ep.Buffer.get_combine_config(group.size())):
         num_nvl_bytes = max(config.get_nvl_buffer_size_hint(hidden_bytes, group.size()), num_nvl_bytes)
-        num_rdma_bytes_norm = max(config.get_rdma_buffer_size_hint(hidden_bytes, group.size()), num_rdma_bytes)
+        num_rdma_bytes_norm = max(config.get_rdma_buffer_size_hint(hidden_bytes, group.size()), num_rdma_bytes_norm)
 
     num_rdma_bytes = max(num_rdma_bytes_norm, num_rdma_bytes_ll)
     buffer = deep_ep.Buffer(group, num_nvl_bytes, num_rdma_bytes, low_latency_mode=args.test_ll_compatibility,
@@ -316,8 +316,8 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
 
     # Test compatibility with low latency functions
     if args.test_ll_compatibility:
-        buffer.clean_low_latency_buffer(ll_num_tokens, ll_hidden, ll_num_experts)
-        test_low_latency.test_main(ll_num_tokens, ll_hidden, ll_num_experts, ll_num_topk, rank, num_ranks, group, buffer, seed=1)
+        buffer.clean_low_latency_buffer(ll_num_tokens, ll_hidden, ll_num_experts, num_topk=ll_num_topk)
+        test_low_latency.test_main(ll_num_tokens, ll_num_tokens, ll_hidden, ll_num_experts, ll_num_topk, rank, num_ranks, group, buffer, seed=1)
 
     # Destroy the buffer runtime and communication group
     buffer.destroy()

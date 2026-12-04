@@ -38,7 +38,7 @@ def get_version_add(sha: Optional[str] = None) -> str:
     result = subprocess.run(command, shell=True, capture_output=False, text=True)
     deepep_root = os.path.dirname(os.path.abspath(__file__))
     add_version_path = os.path.join(os.path.join(deepep_root, "deep_ep"), "version.py")
-    major, minor, _ = torch.__version__.split('.')
+    major, minor = torch.__version__.split('.')[:2]
     if add_git_version:
         if sha != 'Unknown':
             if sha is None:
@@ -59,9 +59,9 @@ def get_version_add(sha: Optional[str] = None) -> str:
 
     new_version_content = f"""
 try:
-    __version__ = "1.1.0"
-    __version_tuple__ = (1, 1, 0)
-    __hcu_version__ = f'1.1.0+{version}'
+    __version__ = "1.1.1"
+    __version_tuple__ = (1, 1, 1)
+    __hcu_version__ = f'1.1.1+{version}'
 
     from deep_ep.version import __version__, __version_tuple__, __hcu_version__
 except Exception as e:
@@ -116,15 +116,17 @@ class BinaryDistribution(Distribution):
     def has_ext_modules(self):
         return True
 
-version_suffix = '.shca' if build_shca else ''
-
 if __name__ == '__main__':
     setuptools.setup(
-        name='deep_ep',
-        version=get_deepep_version() + version_suffix,
+        name='deep_ep_shca' if build_shca else 'deep_ep',
+        version=get_deepep_version(),
         packages=setuptools.find_packages(include=['deep_ep']),
         include_package_data=True,
-        package_data={"deep_ep": [f"deep_ep_cpp{sysconfig.get_config_var('EXT_SUFFIX')}"]},
+        package_data={"deep_ep": [
+            f"deep_ep_cpp{sysconfig.get_config_var('EXT_SUFFIX')}",
+            "deepep_generate_hardware_calibration.sh",
+        ]},
+        scripts=["deep_ep/deepep_generate_hardware_calibration.sh"],
         zip_safe=False,
         distclass=BinaryDistribution,
     )

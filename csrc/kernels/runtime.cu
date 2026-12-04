@@ -12,9 +12,16 @@
 
 namespace deep_ep {
 
+__device__ int deepep_store_only_barrier = 0;
+
 namespace intranode {
 
-template <int kNumRanks> 
+void set_store_only_barrier(bool enable) {
+    const int value = enable ? 1 : 0;
+    CUDA_CHECK(hipMemcpyToSymbol(HIP_SYMBOL(deepep_store_only_barrier), &value, sizeof(value)));
+}
+
+template <int kNumRanks>
 __global__ void barrier(int **barrier_signal_ptrs, int rank) {
     barrier_block<kNumRanks>(barrier_signal_ptrs, rank);
 }
@@ -45,7 +52,8 @@ std::vector<uint8_t> get_unique_id() {
     return result;
 }
 
-int init(const std::vector<uint8_t> &root_unique_id_val, int rank, int num_ranks, bool low_latency_mode) {
+int init(const std::vector<uint8_t> &root_unique_id_val, int rank, int num_ranks,
+         bool low_latency_mode, int low_latency_nvl_peers) {
     shmemx_uniqueid_t  root_unique_id;
     shmemx_init_attr_t attr;
     std::memcpy(&root_unique_id, root_unique_id_val.data(), sizeof(shmemx_uniqueid_t));
@@ -54,13 +62,15 @@ int init(const std::vector<uint8_t> &root_unique_id_val, int rank, int num_ranks
 
     // Create sub-RDMA teams
     // NOTES: if `num_ranks <= NUM_MAX_NVL_PEERS` then only low-latency kernels are used
-    if (low_latency_mode and num_ranks > NUM_MAX_NVL_PEERS) {
+    const int nvl_peer_width = low_latency_mode ? low_latency_nvl_peers : NUM_MAX_NVL_PEERS;
+    EP_HOST_ASSERT(nvl_peer_width > 0 and nvl_peer_width <= NUM_MAX_MNNVL_PEERS);
+    if (low_latency_mode and num_ranks > nvl_peer_width) {
         shmem_barrier_all();
         EP_HOST_ASSERT(cpu_rdma_team == EP_SHMEM_TEAM_INVALID);
-        EP_HOST_ASSERT(num_ranks % NUM_MAX_NVL_PEERS == 0);
+        EP_HOST_ASSERT(num_ranks % nvl_peer_width == 0);
         EP_HOST_ASSERT(shmem_team_split_strided(
-                               EP_SHMEM_TEAM_WORLD, rank % NUM_MAX_NVL_PEERS,
-                               NUM_MAX_NVL_PEERS, num_ranks / NUM_MAX_NVL_PEERS,
+                               EP_SHMEM_TEAM_WORLD, rank % nvl_peer_width,
+                               nvl_peer_width, num_ranks / nvl_peer_width,
                                &cpu_rdma_team_config, 0, &cpu_rdma_team) == 0);
         EP_HOST_ASSERT(cpu_rdma_team != EP_SHMEM_TEAM_INVALID);
 
@@ -76,16 +86,28 @@ int init(const std::vector<uint8_t> &root_unique_id_val, int rank, int num_ranks
     return shmem_my_pe();
 }
 
-void *alloc(size_t size, size_t alignment) {
+std::pair<void*, void*> alloc(size_t size, size_t alignment) {
     return shmem_align(size, alignment);
 }
 
-void free(void *ptr) {
-    shmem_free(ptr);
+void *ptr(const void *dest, int pe) {
+    return shmem_ptr(dest, pe);
+}
+
+void *ptr_hdp(const void *dest, int pe) {
+    return shmem_ptr_hdp(dest, pe);
+}
+
+void free(void *ptr_xdp, void *ptr_hdp) {
+    shmem_free(ptr_xdp, ptr_hdp);
 }
 
 void barrier() {
     shmem_barrier_all();
+}
+
+bool has_rdma_atomic() {
+    return shmem_has_rdma_atomic();
 }
 
 void finalize() {

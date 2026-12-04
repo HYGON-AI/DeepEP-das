@@ -24,6 +24,30 @@ namespace deep_ep {
 
 namespace internode {
 
+#if !defined(FORCE_DUSHMEM_API) && !defined(ROCM_DISABLE_CTX)
+__device__ __forceinline__ void update_remote_rdma_counter(shmem_ctx_t ctx, bool rdma_atomic_set,
+                                                           uint64_t *remote_counter,
+                                                           uint64_t delta, uint64_t cumulative,
+                                                           int dst_pe) {
+    if (rdma_atomic_set)
+        shmem_ctx_ulong_atomic_set(ctx, remote_counter, cumulative, dst_pe);
+    else
+        shmem_ctx_ulong_atomic_add(ctx, remote_counter, delta, dst_pe);
+}
+#define UPDATE_REMOTE_RDMA_COUNTER(...) update_remote_rdma_counter(ctx, __VA_ARGS__)
+#else
+__device__ __forceinline__ void update_remote_rdma_counter(bool rdma_atomic_set,
+                                                           uint64_t *remote_counter,
+                                                           uint64_t delta, uint64_t cumulative,
+                                                           int dst_pe) {
+    if (rdma_atomic_set)
+        shmem_signal_op_set(remote_counter, cumulative, dst_pe);
+    else
+        shmem_signal_op_add(remote_counter, delta, dst_pe);
+}
+#define UPDATE_REMOTE_RDMA_COUNTER(...) update_remote_rdma_counter(__VA_ARGS__)
+#endif
+
 extern shmem_team_t cpu_rdma_team;
 
 struct SourceMeta {
@@ -101,7 +125,7 @@ dushmem_barrier_with_same_gpu_idx(const shmem_team_t &rdma_team) {
 }
 
 template <bool kLowLatencyMode, int kNumRDMARanks>
-__global__ void
+__global__ void __launch_bounds__(512, 1)
 notify_dispatch(const int *num_tokens_per_rank, int *moe_recv_counter_mapped, int num_ranks,
                 const int *num_tokens_per_rdma_rank, int *moe_recv_rdma_counter_mapped,
                 const int *num_tokens_per_expert, int *moe_recv_expert_counter_mapped,
@@ -110,7 +134,7 @@ notify_dispatch(const int *num_tokens_per_rank, int *moe_recv_counter_mapped, in
                 const int nvl_clean_offset, const int nvl_num_int_clean,
                 int *rdma_channel_prefix_matrix, int *recv_rdma_rank_prefix_sum,
                 int *gbl_channel_prefix_matrix, int *recv_gbl_rank_prefix_sum,
-                void *rdma_buffer_ptr, void **buffer_ptrs, int **barrier_signal_ptrs, int rank,
+                void *rdma_buffer_ptr, void *rdma_buffer_ptr_hdp, void **buffer_ptrs, int **barrier_signal_ptrs, int rank,
                 const shmem_team_t rdma_team) {
     auto sm_id     = static_cast<int>(blockIdx.x);
     auto thread_id = static_cast<int>(threadIdx.x), warp_id = thread_id / kWarpSize,
@@ -131,14 +155,17 @@ notify_dispatch(const int *num_tokens_per_rank, int *moe_recv_counter_mapped, in
 
         // Send numbers of tokens per rank/expert to RDMA ranks
         auto rdma_buffer_ptr_int        = reinterpret_cast<int *>(rdma_buffer_ptr);
-        auto rdma_recv_num_tokens_mixed = SymBuffer<int>(
-            rdma_buffer_ptr, NUM_MAX_NVL_PEERS + num_rdma_experts + 1, kNumRDMARanks);
+        auto rdma_buffer_ptr_int_hdp    = reinterpret_cast<int *>(rdma_buffer_ptr_hdp);
+        auto rdma_recv_num_tokens_mixed = SymBuffer_XDP<int>(
+            rdma_buffer_ptr, rdma_buffer_ptr_hdp, NUM_MAX_NVL_PEERS + num_rdma_experts + 1, kNumRDMARanks);
 
         // Clean up for later data dispatch
         EP_DEVICE_ASSERT(rdma_recv_num_tokens_mixed.total_bytes <=
                                   rdma_clean_offset * sizeof(int));
-        for (int i = thread_id; i < rdma_num_int_clean; i += num_threads)
+        for (int i = thread_id; i < rdma_num_int_clean; i += num_threads) {
             rdma_buffer_ptr_int[rdma_clean_offset + i] = 0;
+            rdma_buffer_ptr_int_hdp[rdma_clean_offset + i] = 0;
+        }
 
         // Copy to send buffer
         for (int i = thread_id; i < num_ranks; i += num_threads)
@@ -336,7 +363,7 @@ void notify_dispatch(const int *num_tokens_per_rank, int *moe_recv_counter_mappe
                      int num_channels, int hidden_int4, int num_scales, int num_topk,
                      int expert_alignment, int *rdma_channel_prefix_matrix,
                      int *recv_rdma_rank_prefix_sum, int *gbl_channel_prefix_matrix,
-                     int *recv_gbl_rank_prefix_sum, void *rdma_buffer_ptr,
+                     int *recv_gbl_rank_prefix_sum, void *rdma_buffer_ptr, void *rdma_buffer_ptr_hdp,
                      int num_max_rdma_chunked_recv_tokens, void **buffer_ptrs,
                      int num_max_nvl_chunked_recv_tokens, int **barrier_signal_ptrs, int rank,
                      hipStream_t stream, int64_t num_rdma_bytes, int64_t num_nvl_bytes,
@@ -352,12 +379,12 @@ void notify_dispatch(const int *num_tokens_per_rank, int *moe_recv_counter_mappe
             num_channels, expert_alignment, rdma_clean_meta.first, rdma_clean_meta.second,         \
             nvl_clean_meta.first, nvl_clean_meta.second, rdma_channel_prefix_matrix,               \
             recv_rdma_rank_prefix_sum, gbl_channel_prefix_matrix, recv_gbl_rank_prefix_sum,        \
-            rdma_buffer_ptr, buffer_ptrs, barrier_signal_ptrs, rank, cpu_rdma_team);               \
+            rdma_buffer_ptr, rdma_buffer_ptr_hdp, buffer_ptrs, barrier_signal_ptrs, rank, cpu_rdma_team);               \
     }                                                                                              \
     break
 
-    constexpr int kNumThreads    = 256;
     const auto    num_rdma_ranks = num_ranks / NUM_MAX_NVL_PEERS;
+    const int     kNumThreads   = num_experts / num_rdma_ranks > 256 ? 512 : 256;
 
     // Get clean meta
     auto rdma_clean_meta =
@@ -372,7 +399,7 @@ void notify_dispatch(const int *num_tokens_per_rank, int *moe_recv_counter_mappe
     EP_HOST_ASSERT(num_nvl_bytes < std::numeric_limits<int>::max());
     // add assert origin kernel
     EP_HOST_ASSERT(num_rdma_ranks <= kNumThreads);
-    EP_STATIC_ASSERT(NUM_MAX_NVL_PEERS <= kNumThreads, "Assert NUM_MAX_NVL_PEERS <= kNumThreads");
+    EP_HOST_ASSERT(NUM_MAX_NVL_PEERS <= kNumThreads);
 
     // Launch kernel
     SETUP_LAUNCH_CONFIG(1 + num_rdma_ranks, kNumThreads, stream);
@@ -400,10 +427,10 @@ dispatch(int4 *recv_x, float *recv_x_scales, int64_t *recv_topk_idx, float *recv
         const int *recv_rdma_rank_prefix_sum, const int *gbl_channel_prefix_matrix,
         const int *recv_gbl_rank_prefix_sum, const bool *is_token_in_rank, int num_tokens,
         int hidden_int4, int num_scales, int num_topk, int num_experts, int scale_token_stride,
-        int scale_hidden_stride, void *rdma_buffer_ptr, int num_max_rdma_chunked_send_tokens,
+        int scale_hidden_stride, void *rdma_buffer_ptr, void *rdma_buffer_ptr_hdp, int num_max_rdma_chunked_send_tokens,
         int num_max_rdma_chunked_recv_tokens, void **buffer_ptrs,
         int num_max_nvl_chunked_send_tokens, int num_max_nvl_chunked_recv_tokens, int rank,
-        int num_ranks) {
+        int num_ranks, bool rdma_atomic_set) {
     enum class WarpRole {
         kRDMASender,
         kRDMASenderCoordinator,
@@ -450,10 +477,10 @@ dispatch(int4 *recv_x, float *recv_x_scales, int64_t *recv_topk_idx, float *recv
     // RDMA symmetric layout
     auto hidden_bytes             = hidden_int4 * sizeof(int4);
     auto num_bytes_per_rdma_token = get_num_bytes_per_rdma_token(hidden_int4, num_scales, num_topk, num_topk);
-    auto rdma_channel_data = SymBuffer<int8_t>(rdma_buffer_ptr, num_max_rdma_chunked_recv_tokens * num_bytes_per_rdma_token, kNumRDMARanks, channel_id, num_channels);
-    auto rdma_channel_meta = SymBuffer<int>(rdma_buffer_ptr, NUM_MAX_NVL_PEERS * 2 + 2, kNumRDMARanks, channel_id, num_channels);
-    auto rdma_channel_head = SymBuffer<uint64_t, false>(rdma_buffer_ptr, 1, kNumRDMARanks, channel_id, num_channels);
-    auto rdma_channel_tail = SymBuffer<uint64_t, false>(rdma_buffer_ptr, 1, kNumRDMARanks, channel_id, num_channels);
+    auto rdma_channel_data = SymBuffer_XDP<int8_t>(rdma_buffer_ptr, rdma_buffer_ptr_hdp, num_max_rdma_chunked_recv_tokens * num_bytes_per_rdma_token, kNumRDMARanks, channel_id, num_channels);
+    auto rdma_channel_meta = SymBuffer_XDP<int>(rdma_buffer_ptr, rdma_buffer_ptr_hdp, NUM_MAX_NVL_PEERS * 2 + 2, kNumRDMARanks, channel_id, num_channels);
+    auto rdma_channel_head = SymBuffer<uint64_t, false>(rdma_buffer_ptr, rdma_buffer_ptr_hdp, 1, kNumRDMARanks, channel_id, num_channels);
+    auto rdma_channel_tail = SymBuffer<uint64_t, false>(rdma_buffer_ptr, rdma_buffer_ptr_hdp, 1, kNumRDMARanks, channel_id, num_channels);
 
     // NVL buffer layouts
     // NOTES: `rs_wr_buffer_ptr` means "Read for Senders, Write for Receivers", `ws_rr_buffer_ptr` means "Write for Senders, Read for Receivers"
@@ -704,12 +731,9 @@ dispatch(int4 *recv_x, float *recv_x_scales, int64_t *recv_topk_idx, float *recv
                 if(lane_id == dst_rdma_rank) {
                     last_issued_tail += num_tokens_to_issue;
                     num_tokens_to_send -= num_tokens_to_issue;
-#if !defined(FORCE_DUSHMEM_API) && !defined(ROCM_DISABLE_CTX)
-                    shmem_ctx_ulong_atomic_add(ctx,
-#else
-                    shmem_signal_op_add(
-#endif
-                        rdma_channel_tail.buffer(rdma_rank), num_tokens_to_issue,
+                    UPDATE_REMOTE_RDMA_COUNTER(
+                        rdma_atomic_set, rdma_channel_tail.buffer(rdma_rank),
+                        static_cast<uint64_t>(num_tokens_to_issue), static_cast<uint64_t>(last_issued_tail),
                         translate_dst_rdma_rank<kLowLatencyMode>(dst_rdma_rank, nvl_rank));
                 }
             }
@@ -906,12 +930,9 @@ dispatch(int4 *recv_x, float *recv_x_scales, int64_t *recv_topk_idx, float *recv
             }
 
             if(min_head != std::numeric_limits<int>::max() && min_head >= last_head + num_max_rdma_chunked_send_tokens && lane_id < kNumRDMARanks){
-#if !defined(FORCE_DUSHMEM_API) && !defined(ROCM_DISABLE_CTX)
-                shmem_ctx_ulong_atomic_add(ctx,
-#else
-                shmem_signal_op_add(
-#endif
-                    rdma_channel_head.buffer(rdma_rank), min_head - last_head,
+                UPDATE_REMOTE_RDMA_COUNTER(
+                    rdma_atomic_set, rdma_channel_head.buffer(rdma_rank),
+                    static_cast<uint64_t>(min_head - last_head), static_cast<uint64_t>(min_head),
                     translate_dst_rdma_rank<kLowLatencyMode>(lane_id, nvl_rank));
                 last_head = min_head;
             }
@@ -1022,11 +1043,11 @@ void dispatch(void *recv_x, float *recv_x_scales, int64_t *recv_topk_idx, float 
               const int *gbl_channel_prefix_matrix, const int *recv_gbl_rank_prefix_sum,
               const bool *is_token_in_rank, int num_tokens, int hidden_int4, int num_scales,
               int num_topk, int num_experts, int scale_token_stride, int scale_hidden_stride,
-              void *rdma_buffer_ptr, int num_max_rdma_chunked_send_tokens,
+              void *rdma_buffer_ptr, void *rdma_buffer_ptr_hdp, int num_max_rdma_chunked_send_tokens,
               int num_max_rdma_chunked_recv_tokens, void **buffer_ptrs,
               int num_max_nvl_chunked_send_tokens, int num_max_nvl_chunked_recv_tokens, int rank,
               int num_ranks, bool is_cached_dispatch, hipStream_t stream, int num_channels,
-              bool low_latency_mode) {
+              bool low_latency_mode, bool rdma_atomic_set) {
     constexpr int kNumDispatchRDMASenderWarps = 7;
     // Make sure never OOB
     EP_HOST_ASSERT(static_cast<int64_t>(num_scales) * scale_hidden_stride < std::numeric_limits<int>::max());
@@ -1048,9 +1069,10 @@ void dispatch(void *recv_x, float *recv_x_scales, int64_t *recv_topk_idx, float 
             send_nvl_head, recv_rdma_channel_prefix_matrix, recv_gbl_channel_prefix_matrix,        \
             rdma_channel_prefix_matrix, recv_rdma_rank_prefix_sum, gbl_channel_prefix_matrix,      \
             recv_gbl_rank_prefix_sum, is_token_in_rank, num_tokens, hidden_int4, num_scales,       \
-            num_topk, num_experts, scale_token_stride, scale_hidden_stride, rdma_buffer_ptr,       \
+            num_topk, num_experts, scale_token_stride, scale_hidden_stride, rdma_buffer_ptr, rdma_buffer_ptr_hdp,       \
             num_max_rdma_chunked_send_tokens, num_max_rdma_chunked_recv_tokens, buffer_ptrs,       \
-            num_max_nvl_chunked_send_tokens, num_max_nvl_chunked_recv_tokens, rank, num_ranks);    \
+            num_max_nvl_chunked_send_tokens, num_max_nvl_chunked_recv_tokens, rank, num_ranks,     \
+            rdma_atomic_set);                                                                      \
     }                                                                                              \
     break
 
@@ -1068,7 +1090,7 @@ __global__ void __launch_bounds__(1024, 1)
 cached_notify(const int rdma_clean_offset, const int rdma_num_int_clean, const int nvl_clean_offset,
               const int nvl_num_int_clean, int *combined_rdma_head, int num_combined_tokens,
               int num_channels, const int *rdma_channel_prefix_matrix,
-              const int *rdma_rank_prefix_sum, int *combined_nvl_head, void *rdma_buffer_ptr,
+              const int *rdma_rank_prefix_sum, int *combined_nvl_head, void *rdma_buffer_ptr, void *rdma_buffer_ptr_hdp,
               void **buffer_ptrs, int **barrier_signal_ptrs, int rank, int num_ranks,
               bool is_cached_dispatch, const shmem_team_t rdma_team) {
     auto sm_id       = static_cast<int>(blockIdx.x);
@@ -1092,8 +1114,11 @@ cached_notify(const int rdma_clean_offset, const int rdma_num_int_clean, const i
 
         // Clean RDMA buffer
         auto rdma_buffer_ptr_int = reinterpret_cast<int *>(rdma_buffer_ptr);
-        for (int i = thread_id; i < rdma_num_int_clean; i += num_threads)
+        auto rdma_buffer_ptr_int_hdp = reinterpret_cast<int *>(rdma_buffer_ptr_hdp);
+        for (int i = thread_id; i < rdma_num_int_clean; i += num_threads) {
             rdma_buffer_ptr_int[rdma_clean_offset + i] = 0;
+            rdma_buffer_ptr_int_hdp[rdma_clean_offset + i] = 0;
+        }
 
         // Clean NVL buffer
         auto nvl_buffer_ptr_int = reinterpret_cast<int *>(buffer_ptrs[nvl_rank]);
@@ -1141,7 +1166,6 @@ cached_notify(const int rdma_clean_offset, const int rdma_num_int_clean, const i
         EP_DEVICE_ASSERT(rdma_channel_prefix_matrix != nullptr and rdma_rank_prefix_sum != nullptr);
         EP_STATIC_ASSERT(NUM_MAX_NVL_PEERS <= kWarpSize, "Too many NVL peers");
         constexpr int num_clean_sms = 2;
-
         for (int channel_id = warp_id; channel_id < num_channels; channel_id += num_warps) {
             if (lane_id < NUM_MAX_NVL_PEERS ) {
                 for (int dst_rdma_rank = sm_id - num_clean_sms; dst_rdma_rank < num_rdma_ranks;
@@ -1176,7 +1200,7 @@ cached_notify(const int rdma_clean_offset, const int rdma_num_int_clean, const i
 void cached_notify(int hidden_int4, int num_scales, int num_topk_idx, int num_topk_weights,
                    int num_ranks, int num_channels, int num_combined_tokens,
                    int *combined_rdma_head, const int *rdma_channel_prefix_matrix,
-                   const int *rdma_rank_prefix_sum, int *combined_nvl_head, void *rdma_buffer_ptr,
+                   const int *rdma_rank_prefix_sum, int *combined_nvl_head, void *rdma_buffer_ptr, void *rdma_buffer_ptr_hdp,
                    int num_max_rdma_chunked_recv_tokens, void **buffer_ptrs,
                    int num_max_nvl_chunked_recv_tokens, int **barrier_signal_ptrs, int rank,
                    hipStream_t stream, int64_t num_rdma_bytes, int64_t num_nvl_bytes,
@@ -1206,7 +1230,7 @@ void cached_notify(int hidden_int4, int num_scales, int num_topk_idx, int num_to
         &cfg, cached_notify_func, rdma_clean_meta.first, rdma_clean_meta.second,
         nvl_clean_meta.first, nvl_clean_meta.second, combined_rdma_head, num_combined_tokens,
         num_channels, rdma_channel_prefix_matrix, rdma_rank_prefix_sum, combined_nvl_head,
-        rdma_buffer_ptr, buffer_ptrs, barrier_signal_ptrs, rank, num_ranks, is_cached_dispatch,
+        rdma_buffer_ptr, rdma_buffer_ptr_hdp, buffer_ptrs, barrier_signal_ptrs, rank, num_ranks, is_cached_dispatch,
         cpu_rdma_team);
 }
 
@@ -1279,10 +1303,10 @@ combine(int4 *combined_x, float *combined_topk_weights, const bool *is_combined_
             const int *combined_rdma_head, const int *combined_nvl_head, const SourceMeta *src_meta,
             const int *rdma_channel_prefix_matrix, const int *rdma_rank_prefix_sum,
             const int *gbl_channel_prefix_matrix, int num_tokens, int num_combined_tokens,
-            int hidden, int num_topk, void *rdma_buffer_ptr, int num_max_rdma_chunked_send_tokens,
+            int hidden, int num_topk, void *rdma_buffer_ptr, void *rdma_buffer_ptr_hdp, int num_max_rdma_chunked_send_tokens,
             int num_max_rdma_chunked_recv_tokens, void **buffer_ptrs,
             int num_max_nvl_chunked_send_tokens, int num_max_nvl_chunked_recv_tokens, int rank,
-            int num_ranks) {
+            int num_ranks, bool rdma_atomic_set) {
     enum class WarpRole {
         kNVLSender,
         kNVLAndRDMAForwarder,
@@ -1458,9 +1482,9 @@ combine(int4 *combined_x, float *combined_topk_weights, const bool *is_combined_
         // RDMA symmetric layout
         auto hidden_bytes = hidden_int4 * sizeof(int4);
         auto num_bytes_per_rdma_token = get_num_bytes_per_rdma_token(hidden_int4, 0, 0, num_topk);
-        auto rdma_channel_data = SymBuffer<int8_t>(rdma_buffer_ptr, num_max_rdma_chunked_recv_tokens * num_bytes_per_rdma_token, kNumRDMARanks, channel_id, num_channels);
-        auto rdma_channel_head = SymBuffer<uint64_t, false>(rdma_buffer_ptr, 1, kNumRDMARanks, channel_id, num_channels);
-        auto rdma_channel_tail = SymBuffer<uint64_t, false>(rdma_buffer_ptr, 1, kNumRDMARanks, channel_id, num_channels);
+        auto rdma_channel_data = SymBuffer_XDP<int8_t>(rdma_buffer_ptr, rdma_buffer_ptr_hdp, num_max_rdma_chunked_recv_tokens * num_bytes_per_rdma_token, kNumRDMARanks, channel_id, num_channels);
+        auto rdma_channel_head = SymBuffer<uint64_t, false>(rdma_buffer_ptr, rdma_buffer_ptr_hdp, 1, kNumRDMARanks, channel_id, num_channels);
+        auto rdma_channel_tail = SymBuffer<uint64_t, false>(rdma_buffer_ptr, rdma_buffer_ptr_hdp, 1, kNumRDMARanks, channel_id, num_channels);
 
         // NVL layouts
         void* local_nvl_buffer = buffer_ptrs[nvl_rank];
@@ -1641,12 +1665,9 @@ combine(int4 *combined_x, float *combined_topk_weights, const bool *is_combined_
                     // Write new RDMA tail
                     syncwarp();
                     if(lane_id == 0) {
-#if !defined(FORCE_DUSHMEM_API) && !defined(ROCM_DISABLE_CTX)
-                        shmem_ctx_ulong_atomic_add(ctx,
-#else
-                        shmem_signal_op_add(
-#endif
-                            rdma_channel_tail.buffer(rdma_rank), num_chunked_tokens,
+                        UPDATE_REMOTE_RDMA_COUNTER(
+                            rdma_atomic_set, rdma_channel_tail.buffer(rdma_rank),
+                            static_cast<uint64_t>(num_chunked_tokens), static_cast<uint64_t>(token_end_idx),
                             translate_dst_rdma_rank<kLowLatencyMode>(dst_rdma_rank, nvl_rank));
                     }
                 }
@@ -1798,12 +1819,9 @@ combine(int4 *combined_x, float *combined_topk_weights, const bool *is_combined_
                             min_head = min(min_head, rdma_receiver_rdma_head[i][dst_rdma_rank]);
 
                     if (min_head != std::numeric_limits<int>::max() and min_head >= last_rdma_head + num_max_rdma_chunked_send_tokens and lane_id < kNumRDMARanks) {
-#if !defined(FORCE_DUSHMEM_API) && !defined(ROCM_DISABLE_CTX)
-                        shmem_ctx_ulong_atomic_add(ctx,
-#else
-                        shmem_signal_op_add(
-#endif
-                            rdma_channel_head.buffer(rdma_rank), min_head - last_rdma_head,
+                        UPDATE_REMOTE_RDMA_COUNTER(
+                            rdma_atomic_set, rdma_channel_head.buffer(rdma_rank),
+                            static_cast<uint64_t>(min_head - last_rdma_head), static_cast<uint64_t>(min_head),
                             translate_dst_rdma_rank<kLowLatencyMode>(dst_rdma_rank, nvl_rank));
 
                         last_rdma_head = min_head;
@@ -1826,10 +1844,11 @@ void combine(hipDataType type, void *combined_x, float *combined_topk_weights,
              const int *combined_nvl_head, const void *src_meta,
              const int *rdma_channel_prefix_matrix, const int *rdma_rank_prefix_sum,
              const int *gbl_channel_prefix_matrix, int num_tokens, int num_combined_tokens,
-             int hidden, int num_topk, void *rdma_buffer_ptr, int num_max_rdma_chunked_send_tokens,
+             int hidden, int num_topk, void *rdma_buffer_ptr, void *rdma_buffer_ptr_hdp, int num_max_rdma_chunked_send_tokens,
              int num_max_rdma_chunked_recv_tokens, void **buffer_ptrs,
              int num_max_nvl_chunked_send_tokens, int num_max_nvl_chunked_recv_tokens, int rank,
-             int num_ranks, hipStream_t stream, int num_channels, bool low_latency_mode) {
+             int num_ranks, hipStream_t stream, int num_channels, bool low_latency_mode,
+             bool rdma_atomic_set) {
     constexpr int kNumCombineForwarderWarps = 8;
 
 #define COMBINE_LAUNCH_CASE(num_rdma_ranks)                                                        \
@@ -1844,9 +1863,10 @@ void combine(hipDataType type, void *combined_x, float *combined_topk_weights,
             reinterpret_cast<const int4 *>(bias_0), reinterpret_cast<const int4 *>(bias_1),        \
             combined_rdma_head, combined_nvl_head, reinterpret_cast<const SourceMeta *>(src_meta), \
             rdma_channel_prefix_matrix, rdma_rank_prefix_sum, gbl_channel_prefix_matrix,           \
-            num_tokens, num_combined_tokens, hidden, num_topk, rdma_buffer_ptr,                    \
+            num_tokens, num_combined_tokens, hidden, num_topk, rdma_buffer_ptr, rdma_buffer_ptr_hdp,                   \
             num_max_rdma_chunked_send_tokens, num_max_rdma_chunked_recv_tokens, buffer_ptrs,       \
-            num_max_nvl_chunked_send_tokens, num_max_nvl_chunked_recv_tokens, rank, num_ranks);    \
+            num_max_nvl_chunked_send_tokens, num_max_nvl_chunked_recv_tokens, rank, num_ranks,     \
+            rdma_atomic_set);                                                                      \
     }                                                                                              \
     break
 
