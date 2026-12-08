@@ -133,6 +133,22 @@ __device__ __forceinline__ void memory_fence_cta() {
     __threadfence_block();
 }
 
+// Block-scope release that also retires outstanding VMEM traffic.
+//
+// On gfx9 `__threadfence_block()` lowers to `s_waitcnt lgkmcnt(0)` alone, which does not track
+// VMEM: the payload is moved with `global_store` and non-temporal `global_load`, both of which
+// only `vmcnt` accounts for. A publish that follows the payload -- a channel tail or head index,
+// read by a peer with a system-scope load -- has to know the payload reached the coherence
+// point, or the peer can consume a slot before its contents arrive. `vmcnt(0)` also retires the
+// loads a receiver issued before publishing its head, so a sender cannot reuse a slot that is
+// still being read.
+//
+// gfx12 splits `s_waitcnt` into per-counter waits; if this tree ever targets it, the drain has
+// to become `s_wait_dscnt 0` / `s_wait_kmcnt 0` / `s_wait_loadcnt 0` / `s_wait_storecnt 0`.
+__device__ __forceinline__ void memory_fence_cta_drain_vmem() {
+    asm volatile("s_waitcnt lgkmcnt(0) vmcnt(0)" ::: "memory");
+}
+
 __device__ __forceinline__ void st_relaxed_sys_global(int *ptr, int val) {
     __hip_atomic_store(ptr, val, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
@@ -472,8 +488,10 @@ __forceinline__ __device__ int get_emulated_lane_id() {
 // kWarpSize) arrives for every group it hosts before waiting on all of them -- the spin is never
 // divergent inside a wave, which would hang it.
 //
-// Ordering matches the `__syncthreads()` this replaces: the workgroup-scope fence lowers to
-// `s_waitcnt vmcnt(0) lgkmcnt(0)`, retiring a subgroup's accesses before it counts as arrived.
+// Ordering matches what the `__syncthreads()` this replaces was relied on for: every subgroup
+// retires its own payload before it counts as arrived, so whoever publishes the queue index
+// afterwards has the payload at the coherence point. `memory_fence_cta_drain_vmem` is what makes
+// that true on gfx9 -- `__threadfence_block()` on its own waits on `lgkmcnt` only.
 template <int kNumGroups> struct PeerGroupBarrier {
     int arrived[kNumGroups];
     int phase[kNumGroups];
@@ -489,19 +507,17 @@ template <int kNumGroups> struct PeerGroupBarrier {
     template <int kGroupSize>
     __device__ __forceinline__ void arrive_and_wait(int group, int num_subgroups) {
         if (num_subgroups <= 1) {
-            syncwarp();
+            memory_fence_cta_drain_vmem();
             return;
         }
 
-        memory_fence_cta();
+        memory_fence_cta_drain_vmem();
         const bool leader  = (get_lane_id() % kGroupSize) == 0;
         int        seen    = 0;
         bool       waiting = false;
         if (leader) {
             seen = __hip_atomic_load(phase + group, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP);
             if (__hip_atomic_fetch_add(arrived + group, 1, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_WORKGROUP) == num_subgroups - 1) {
-                // Last to arrive: re-arm the counter before opening the next phase, so a
-                // subgroup released here cannot see a stale count on its next arrival.
                 __hip_atomic_store(arrived + group, 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP);
                 __hip_atomic_store(phase + group, seen + 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_WORKGROUP);
             } else {
@@ -517,6 +533,8 @@ template <int kNumGroups> struct PeerGroupBarrier {
         while (__ballot(waiting ? 1 : 0) != 0) {
             if (waiting and __hip_atomic_load(phase + group, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_WORKGROUP) != seen)
                 waiting = false;
+            if (waiting)
+                __builtin_amdgcn_s_sleep(1);
             if (++spin >= kTimeoutCheckInterval) {
                 spin = 0;
                 if (waiting and clock64() - start_time > NUM_TIMEOUT_CYCLES) {
