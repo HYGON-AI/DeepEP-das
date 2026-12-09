@@ -1031,6 +1031,10 @@ dispatch(int4 *recv_x, float *recv_x_scales, int64_t *recv_topk_idx, float *recv
         } // while(num_tokens_to_recv > 0)
     }
 #if !defined(FORCE_DUSHMEM_API) && !defined(ROCM_DISABLE_CTX)
+    // 排空本 block ctx 上所有在途 WQE，特别是各队列最后一个 chunk 的
+    // credit atomic（rdma_channel_tail/head 更新）。这些 atomic 如果不等待，
+    // 可能在下次 cached_notify 清零之后才到达对端，污染环形缓冲区的计数器。
+    shmem_ctx_quiet(ctx);
     shmem_wg_ctx_destroy(&ctx);
 #endif
 }
@@ -1834,6 +1838,9 @@ combine(int4 *combined_x, float *combined_topk_weights, const bool *is_combined_
         }
     }
 #if !defined(FORCE_DUSHMEM_API) && !defined(ROCM_DISABLE_CTX)
+    // 与 dispatch 相同：combine 也会发 credit atomic，退出前必须排空，
+    // 否则会在下一次 cached_notify 清零之后落地，污染 ring 计数器。
+    shmem_ctx_quiet(ctx);
     shmem_wg_ctx_destroy(&ctx);
 #endif
 }
