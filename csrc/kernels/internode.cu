@@ -1010,6 +1010,11 @@ dispatch(int4 *recv_x, float *recv_x_scales, int64_t *recv_topk_idx, float *recv
         } // while(num_tokens_to_recv > 0)
     }
 #if !defined(FORCE_DUSHMEM_API) && !defined(ROCM_DISABLE_CTX)
+    // Drain all in-flight WQEs on this block ctx, especially the last chunk's
+    // credit atomics (rdma_channel_tail/head updates) on each queue. Without
+    // waiting, they may reach the peer after the next cached_notify() zeroes
+    // the ring counters and corrupt them.
+    shmem_ctx_quiet(ctx);
     shmem_wg_ctx_destroy(&ctx);
 #endif
 }
@@ -1816,6 +1821,10 @@ combine(int4 *combined_x, float *combined_topk_weights, const bool *is_combined_
         }
     }
 #if !defined(FORCE_DUSHMEM_API) && !defined(ROCM_DISABLE_CTX)
+    // Same as dispatch: combine also issues credit atomics, so drain them
+    // before exit; otherwise they can land after the next cached_notify()
+    // zeroes the counters and corrupt the ring counters.
+    shmem_ctx_quiet(ctx);
     shmem_wg_ctx_destroy(&ctx);
 #endif
 }
