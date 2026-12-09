@@ -718,8 +718,16 @@ __global__ void __launch_bounds__(kNumThreads, 1)
                                 }
                             } else {
                                 if constexpr (kSuperNode) {
-                                    UNROLLED_WARP_COPY_EMULATED(2, lane_id, hidden_int4, shifted_scatter_x,
-                                                               shifted_buffer_x_int4, ld_nc_global, st_na_global);
+                                    // EP40 runs 16-lane groups, so the 32-lane emulated copy
+                                    // would leave half of every stride uncovered.
+                                    if constexpr (kNumRanks == 40) {
+                                        for (int i4 = lane_id; i4 < hidden_int4; i4 += kGroupSize)
+                                            st_na_global(shifted_scatter_x + i4,
+                                                         ld_nc_global(shifted_buffer_x_int4 + i4));
+                                    } else {
+                                        UNROLLED_WARP_COPY_EMULATED(2, lane_id, hidden_int4, shifted_scatter_x,
+                                                                   shifted_buffer_x_int4, ld_nc_global, st_na_global);
+                                    }
                                 } else {
                                     UNROLLED_WARP_COPY(2, lane_id, hidden_int4, shifted_scatter_x,
                                                        shifted_buffer_x_int4, ld_nc_global, st_na_global);
@@ -767,8 +775,16 @@ __global__ void __launch_bounds__(kNumThreads, 1)
                                 }
                             } else {
                                 if constexpr (kSuperNode) {
-                                    UNROLLED_WARP_COPY_EMULATED(2, lane_id, hidden_int4, shifted_scatter_x,
-                                                               shifted_buffer_x_int4, ld_nc_global, st_na_global);
+                                    // EP40 runs 16-lane groups, so the 32-lane emulated copy
+                                    // would leave half of every stride uncovered.
+                                    if constexpr (kNumRanks == 40) {
+                                        for (int i4 = lane_id; i4 < hidden_int4; i4 += kGroupSize)
+                                            st_na_global(shifted_scatter_x + i4,
+                                                         ld_nc_global(shifted_buffer_x_int4 + i4));
+                                    } else {
+                                        UNROLLED_WARP_COPY_EMULATED(2, lane_id, hidden_int4, shifted_scatter_x,
+                                                                   shifted_buffer_x_int4, ld_nc_global, st_na_global);
+                                    }
                                 } else {
                                     UNROLLED_WARP_COPY(2, lane_id, hidden_int4, shifted_scatter_x,
                                                        shifted_buffer_x_int4, ld_nc_global, st_na_global);
@@ -1597,14 +1613,19 @@ void combine_gather(hipDataType type, void *recv_x, const void *x, int x_rows, c
                  float *recv_topk_weights, int num_topk) {
     constexpr int kNumThreads = 256;
     constexpr int kNumBlocks  = 1024;
+    constexpr int kWarpsPerBlock = kNumThreads / kWarpSize;
 
     // The send kernel partitions warps by `global_warp % kNumRanks`, so uneven division would
-    // silently drop each peer's tail; a `config.num_sms` grid could break it.
-    EP_HOST_ASSERT((kNumBlocks * (kNumThreads / kWarpSize)) % num_ranks == 0);
+    // silently drop each peer's tail; a `config.num_sms` grid could break it. Round the grid down
+    // to a multiple of the rank count: every group up to EP32 keeps the full 1024 blocks, and
+    // EP40 lands on 1000 x 4 warps = 100 warps per destination.
+    EP_HOST_ASSERT(kNumBlocks >= num_ranks);
+    const int num_blocks = num_ranks * (kNumBlocks / num_ranks);
+    EP_HOST_ASSERT((num_blocks * kWarpsPerBlock) % num_ranks == 0);
 
 #define COMBINE_GATHER_SEND_CASE(dtype, ranks)                                                                \
     {                                                                                              \
-        SETUP_LAUNCH_CONFIG(kNumBlocks, kNumThreads, stream);                                      \
+        SETUP_LAUNCH_CONFIG(num_blocks, kNumThreads, stream);                                      \
         LAUNCH_KERNEL_NON_COOPERATIVE(&cfg,                                                        \
                                       combine_gather_send<dtype, ranks, kNumThreads, kCombineGatherK,       \
                                                        kCombineGatherT>,                                 \
@@ -1615,7 +1636,7 @@ void combine_gather(hipDataType type, void *recv_x, const void *x, int x_rows, c
     }                                                                                              \
     break
 #define COMBINE_GATHER_SEND_DTYPE_CASE(dtype)                                                                 \
-    SWITCH_LEGACY_NVL_RANKS_WITH_DTYPE(dtype, COMBINE_GATHER_SEND_CASE);                                                 \
+    SWITCH_RANKS_WITH_DTYPE(dtype, COMBINE_GATHER_SEND_CASE);                                                 \
     break
     SWITCH_TYPES(COMBINE_GATHER_SEND_DTYPE_CASE);
 #undef COMBINE_GATHER_SEND_DTYPE_CASE
@@ -1628,12 +1649,12 @@ void combine_gather(hipDataType type, void *recv_x, const void *x, int x_rows, c
                                       rank);                                                       \
     }                                                                                              \
     break
-    SWITCH_LEGACY_NVL_RANKS(COMBINE_GATHER_BARRIER_CASE);
+    SWITCH_RANKS(COMBINE_GATHER_BARRIER_CASE);
 #undef COMBINE_GATHER_BARRIER_CASE
 
 #define COMBINE_GATHER_REDUCE_CASE(dtype, ranks)                                                              \
     {                                                                                              \
-        SETUP_LAUNCH_CONFIG(kNumBlocks, kNumThreads, stream);                                      \
+        SETUP_LAUNCH_CONFIG(num_blocks, kNumThreads, stream);                                      \
         LAUNCH_KERNEL_NON_COOPERATIVE(&cfg, combine_gather_reduce<dtype, ranks, kNumThreads>,         \
                                       reinterpret_cast<dtype *>(recv_x),                           \
                                       reinterpret_cast<const dtype *>(bias_0),                     \
@@ -1643,7 +1664,7 @@ void combine_gather(hipDataType type, void *recv_x, const void *x, int x_rows, c
     }                                                                                              \
     break
 #define COMBINE_GATHER_REDUCE_DTYPE_CASE(dtype)                                                               \
-    SWITCH_LEGACY_NVL_RANKS_WITH_DTYPE(dtype, COMBINE_GATHER_REDUCE_CASE);                                               \
+    SWITCH_RANKS_WITH_DTYPE(dtype, COMBINE_GATHER_REDUCE_CASE);                                               \
     break
     SWITCH_TYPES(COMBINE_GATHER_REDUCE_DTYPE_CASE);
 #undef COMBINE_GATHER_REDUCE_DTYPE_CASE

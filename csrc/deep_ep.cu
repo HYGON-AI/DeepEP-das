@@ -661,6 +661,10 @@ Buffer::intranode_dispatch(
         EP_HOST_ASSERT(topk_weights->scalar_type() == torch::kFloat32);
         topk_idx_ptr     = topk_idx->data_ptr<int64_t>();
         topk_weights_ptr = topk_weights->data_ptr<float>();
+        // An empty batch has no routes. `data_ptr()` on a zero-element tensor is not reliably
+        // null, while the kernels assert the paired pointers agree, so pin both.
+        if (num_tokens == 0)
+            topk_idx_ptr = nullptr, topk_weights_ptr = nullptr;
     }
 
     // FP8 scales checks
@@ -681,6 +685,10 @@ Buffer::intranode_dispatch(
     // Match the launcher's subgroup width: MNVL EP16 and below use full warps,
     // while larger MNVL groups use the emulated-warp specialization.
     const bool super_node_kernels = normal_mnnvl and num_ranks > 16;
+    // A scatter row resolves one route per lane inside that subgroup, so the routing width is
+    // capped by the same group the kernel runs with: 64 lanes up to EP16, 32 at EP32, 16 at EP40.
+    const int scatter_group =
+        super_node_kernels ? (num_ranks == 40 ? 16 : kEmulatedWarpSize) : kWarpSize;
 
     // Validate the fused-scatter destination before the stream switch below: a throw from these
     // must not leave the caller's current stream on our comm stream.
@@ -693,7 +701,7 @@ Buffer::intranode_dispatch(
         EP_HOST_ASSERT(scatter_output_index->scalar_type() == torch::kInt32);
         EP_HOST_ASSERT(scatter_output_index->dim() == 2 and scatter_output_index->is_contiguous());
         scatter_topk = static_cast<int>(scatter_output_index->size(1));
-        EP_HOST_ASSERT(scatter_topk <= (super_node_kernels ? kEmulatedWarpSize : kWarpSize));
+        EP_HOST_ASSERT(scatter_topk <= scatter_group);
 
         if (cached_mode) {
             // Cached scatter replay: validate the index and buffers match the forward layout.
@@ -706,7 +714,9 @@ Buffer::intranode_dispatch(
         } else {
             // Forward scatter: needs notify_dispatch's counts. With num_worst_tokens the outputs
             // are checked here before any traffic; without it they are sized after the CPU sync below.
-            EP_HOST_ASSERT(not super_node_kernels or num_ranks <= kEmulatedWarpSize);
+            // The route-per-lane resolution caps top-k at the subgroup width (checked above),
+            // not the rank count: EP40 runs 16-lane groups, EP32 32-lane ones.
+            EP_HOST_ASSERT(num_ranks <= NUM_MAX_MNNVL_PEERS);
             // notify_dispatch seeds the counters out of a fixed-size shared array, so reject the
             // oversized case here instead of trapping the device mid-run.
             EP_HOST_ASSERT(num_local_experts <= NUM_MAX_LOCAL_EXPERTS_FOR_SCATTER);
@@ -734,7 +744,9 @@ Buffer::intranode_dispatch(
             // The capacity is the caller's buffer and must stay fixed across replays. In cached
             // mode the flag is a no-op: the replay follows the forward index, which already
             // carries -1 for every dropped route and is skipped.
-            EP_HOST_ASSERT(not super_node_kernels or num_ranks <= kEmulatedWarpSize);
+            // The route-per-lane resolution caps top-k at the subgroup width (checked above),
+            // not the rank count: EP40 runs 16-lane groups, EP32 32-lane ones.
+            EP_HOST_ASSERT(num_ranks <= NUM_MAX_MNNVL_PEERS);
             EP_HOST_ASSERT(num_local_experts <= NUM_MAX_LOCAL_EXPERTS_FOR_SCATTER);
             EP_HOST_ASSERT(scatter_x->size(0) > 0);
             if (scatter_stats.has_value()) {
@@ -1205,7 +1217,10 @@ Buffer::intranode_combine(const torch::Tensor &x, const std::optional<torch::Ten
     const int64_t num_slots =
         slot_bytes > 0 ? static_cast<int64_t>(num_nvl_bytes) / (num_ranks * slot_bytes) : 0;
     if (gather_index.has_value()) {
-        EP_HOST_ASSERT(not normal_mnnvl);
+        // MNNVL peers share one address space exactly like same-host ones, so the direct peer
+        // stores plus the single barrier the gather needs are valid there too; only the rank
+        // set is bounded, and the launcher's switch enumerates it.
+        EP_HOST_ASSERT(num_ranks <= NUM_MAX_MNNVL_PEERS);
         // The gather path is where a caller can request both in-place outputs, since it owns
         // the value channels as well. Validated here, before the stream switch, so a bad
         // argument cannot leave a peer waiting on a launch that never completes.
@@ -1230,8 +1245,9 @@ Buffer::intranode_combine(const torch::Tensor &x, const std::optional<torch::Ten
             throw EPException("combine_gather", __FILE__, __LINE__,
                               "NVL slot capacity " + std::to_string(num_slots) +
                                   " < received tokens " + std::to_string(num_recv_tokens) +
-                                  "; raise num_sms or num_max_nvl_chunked_recv_tokens in the "
-                                  "DeepEP config, or turn the gather fusion off (sibling "
+                                  "; enlarge the NVL buffer (" + std::to_string(num_nvl_bytes) +
+                                  " bytes), raise num_sms or num_max_nvl_chunked_recv_tokens in "
+                                  "the DeepEP config, or turn the gather fusion off (sibling "
                                   "ranks already in the combine will report a barrier "
                                   "timeout: same root cause)");
     }
