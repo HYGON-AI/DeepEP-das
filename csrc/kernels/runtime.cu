@@ -2,13 +2,16 @@
 // SPDX-License-Identifier: MIT
 
 #include "hip/hip_runtime.h"
+#include <algorithm>
 #include <cstring>
+#include <utility>
 
 #include "configs.cuh"
 #include "exception.cuh"
 #include "launch.cuh"
 #include "utils.cuh"
 #include "shmem_wrapper.cuh"
+#include "rdma_bytes.hpp"
 
 namespace deep_ep {
 
@@ -86,8 +89,15 @@ int init(const std::vector<uint8_t> &root_unique_id_val, int rank, int num_ranks
     return shmem_my_pe();
 }
 
-std::pair<void*, void*> alloc(size_t size, size_t alignment) {
-    return shmem_align(size, alignment);
+std::pair<void*, void*> alloc(const RDMABytes &bytes, size_t alignment) {
+#ifndef FORCE_DUSHMEM_API
+    const auto xdp_bytes = ALIGN(static_cast<size_t>(bytes.recv), alignment);
+    const auto hdp_bytes = ALIGN(static_cast<size_t>(bytes.send), alignment);
+    return rocshmem::rocshmem_malloc(xdp_bytes, hdp_bytes);
+#else
+    void *ptr = shmem_align(alignment, std::max(bytes.send, bytes.recv));
+    return {ptr, nullptr};
+#endif
 }
 
 void *ptr(const void *dest, int pe) {
@@ -99,7 +109,11 @@ void *ptr_hdp(const void *dest, int pe) {
 }
 
 void free(void *ptr_xdp, void *ptr_hdp) {
+#ifndef FORCE_DUSHMEM_API
     shmem_free(ptr_xdp, ptr_hdp);
+#else
+    shmem_free(ptr_xdp);
+#endif
 }
 
 void barrier() {

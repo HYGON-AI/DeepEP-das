@@ -8,7 +8,16 @@ import torch
 import torch.distributed as dist
 
 from . import deep_ep_cpp
-from .deep_ep_cpp import Config, EventHandle
+from .deep_ep_cpp import Config as _CppConfig, EventHandle
+from .rdma_bytes import RDMABytes
+
+
+class Config(_CppConfig):
+    def get_rdma_buffer_size_hint(self, hidden_bytes: int,
+                                  num_ranks: int) -> RDMABytes:
+        send, recv = super().get_rdma_buffer_size_hint(hidden_bytes, num_ranks)
+        return RDMABytes(send, recv)
+
 
 from .low_latency_policy import LowLatencyRouteMode, RouteHint
 from .low_latency_calibration import (
@@ -41,7 +50,7 @@ class Buffer:
         self,
         group: dist.ProcessGroup,
         num_nvl_bytes: int = 0,
-        num_rdma_bytes: int = 0,
+        num_rdma_bytes: RDMABytes = RDMABytes(0, 0),
         low_latency_mode: bool = False,
         num_qps_per_rank: int = 24,
         allow_nvlink_for_low_latency_mode: bool = True,
@@ -78,7 +87,12 @@ class Buffer:
         self.group_size = group.size()
         self.group = group
         self.num_nvl_bytes = num_nvl_bytes
+        if not isinstance(num_rdma_bytes, RDMABytes):
+            # Legacy callers pass an int; treat it as the same size for both heaps.
+            num_rdma_bytes = RDMABytes(num_rdma_bytes, num_rdma_bytes)
         self.num_rdma_bytes = num_rdma_bytes
+        self.num_rdma_send_bytes = num_rdma_bytes.send
+        self.num_rdma_recv_bytes = num_rdma_bytes.recv
         self.low_latency_mode = low_latency_mode
         self.explicitly_destroy = explicitly_destroy
         self.enable_shrink = enable_shrink
@@ -116,7 +130,7 @@ class Buffer:
         if normal_mnnvl and not low_latency_mode:
             # NOTES: only the runtime skips the RDMA buffer; `self.num_rdma_bytes` keeps the requested size,
             # otherwise callers that reuse buffers by size (e.g. Megatron `get_buffer`) recreate it on every call
-            num_rdma_bytes = 0
+            num_rdma_bytes = RDMABytes(0, 0)
         if lowl_mnnvl:
             mnvl_npes = _get_env_int("ROCSHMEM_IPC_MNVL_NPES", 32)
             if self.group_size <= mnvl_npes:
@@ -190,7 +204,11 @@ class Buffer:
             os.environ["ROCSHMEM_GDA_NUM_QPS_DEFAULT_CTX"] = str(self.gda_num_qps_per_pe)
             os.environ["ROCSHMEM_MAX_NUM_CONTEXTS"] = str(need_user_ctx)
             if self.num_rdma_bytes > 0:
-                os.environ["ROCSHMEM_HEAP_SIZE"] = str(_get_rocshmem_heap_size(self.num_rdma_bytes))
+                heap_send = _get_rocshmem_heap_size(self.num_rdma_bytes.send)
+                heap_recv = _get_rocshmem_heap_size(self.num_rdma_bytes.recv)
+                os.environ["ROCSHMEM_HEAP_SIZE_XDP"] = str(heap_recv)
+                os.environ["ROCSHMEM_HEAP_SIZE_HDP"] = str(heap_send)
+                os.environ["ROCSHMEM_HEAP_SIZE"] = str(max(heap_send, heap_recv))
             if self.group_size <= 8 and os.environ.get("ROCSHMEM_BACKEND") is None:
                 os.environ["ROCSHMEM_BACKEND"] = "ipc"
                 assert not enable_ll_layered_opt, "layered low-latency kernels unsupported with intranode"
@@ -301,9 +319,9 @@ class Buffer:
 
     @staticmethod
     def get_low_latency_rdma_size_hint(
-        num_max_dispatch_tokens_per_rank: int, hidden: int, num_ranks: int, num_experts: int, 
+        num_max_dispatch_tokens_per_rank: int, hidden: int, num_ranks: int, num_experts: int,
         quant_group_size: int = 0, num_topk: int = 8
-    ) -> int:
+    ) -> RDMABytes:
         """
         Get a minimum size requirement for the RDMA buffer. The size calculation will be done with BF16.
 
@@ -327,11 +345,12 @@ class Buffer:
             if _get_env_int("ROCSHMEM_IPC_MNVL", 0) == 1
             else min(8, num_ranks)
         )
-        return deep_ep_cpp.get_low_latency_rdma_size_hint(
-            num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts, 
+        send, recv = deep_ep_cpp.get_low_latency_rdma_size_hint(
+            num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts,
             quant_group_size, enable_ll_layered_opt, False,
             ll_layered_opt_token_nums_threshold, num_topk, layered_nvl_peers
         )
+        return RDMABytes(send, recv)
 
     def get_comm_stream(self) -> torch.Stream:
         """

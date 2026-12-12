@@ -6,6 +6,7 @@
 #include <ATen/hip/HIPDataType.h>
 #include <chrono>
 #include <cstdlib>
+#include <memory>
 #include <hip/hip_runtime.h>
 #include <pybind11/functional.h>
 #include <torch/python.h>
@@ -139,8 +140,8 @@ LayeredDevelopRouteDecision resolve_layered_develop_route(
 
 } // namespace
 
-Buffer::Buffer(int rank, int num_ranks, int64_t num_nvl_bytes, int64_t num_rdma_bytes,
-               bool low_latency_mode, bool explicitly_destroy, bool enable_shrink, 
+Buffer::Buffer(int rank, int num_ranks, int64_t num_nvl_bytes, RDMABytes num_rdma_bytes,
+               bool low_latency_mode, bool explicitly_destroy, bool enable_shrink,
                bool enable_combine_overlap, bool enable_ll_layered_opt,
                bool reserved_layered_backend, int ll_layered_opt_token_nums_threshold,
                bool normal_mnnvl)
@@ -161,9 +162,13 @@ Buffer::Buffer(int rank, int num_ranks, int64_t num_nvl_bytes, int64_t num_rdma_
 
     // Common checks
     EP_HOST_ASSERT(num_nvl_bytes % NUM_BUFFER_ALIGNMENT_BYTES == 0 and
-                       (normal_mnnvl or (num_nvl_bytes <= std::numeric_limits<int>::max() or num_rdma_bytes == 0)));
-    EP_HOST_ASSERT(num_rdma_bytes % NUM_BUFFER_ALIGNMENT_BYTES == 0 and
-                       (normal_mnnvl or (low_latency_mode or num_rdma_bytes <= std::numeric_limits<int>::max())));
+                       (normal_mnnvl or (num_nvl_bytes <= std::numeric_limits<int>::max() or
+                                         num_rdma_bytes.empty())));
+    EP_HOST_ASSERT(num_rdma_bytes.send % NUM_BUFFER_ALIGNMENT_BYTES == 0 and
+                       num_rdma_bytes.recv % NUM_BUFFER_ALIGNMENT_BYTES == 0 and
+                       (normal_mnnvl or (low_latency_mode or
+                        (num_rdma_bytes.send <= std::numeric_limits<int>::max() and
+                         num_rdma_bytes.recv <= std::numeric_limits<int>::max()))));
     EP_HOST_ASSERT(0 <= rank and rank < num_ranks and
                        (normal_mnnvl or num_ranks <= NUM_MAX_NVL_PEERS * NUM_MAX_RDMA_PEERS or low_latency_mode));
     const int nvl_peer_width = low_latency_mode ? layered_nvl_peers : NUM_MAX_NVL_PEERS;
@@ -172,7 +177,7 @@ Buffer::Buffer(int rank, int num_ranks, int64_t num_nvl_bytes, int64_t num_rdma_
                    "layered low-latency requires more than one IPC peer group");
     EP_HOST_ASSERT(not normal_mnnvl or num_ranks == 2 or num_ranks == 4 or num_ranks == 8 or
                    num_ranks == 16 or num_ranks == 32 or num_ranks == 40);
-    if (num_rdma_bytes > 0 and not normal_mnnvl)
+    if (not num_rdma_bytes.empty() and not normal_mnnvl)
         EP_HOST_ASSERT(num_ranks > NUM_MAX_NVL_PEERS or low_latency_mode);
 
     // Get ranks
@@ -327,7 +332,7 @@ torch::Tensor Buffer::get_local_buffer_tensor(const pybind11::object &dtype, int
     auto              element_bytes = static_cast<int64_t>(elementSize(casted_dtype));
     auto              base_ptr =
         static_cast<uint8_t *>(use_rdma_buffer ? rdma_buffer_ptr : buffer_ptrs[nvl_rank]) + offset;
-    auto num_bytes = use_rdma_buffer ? num_rdma_bytes : num_nvl_bytes;
+    auto num_bytes = use_rdma_buffer ? num_rdma_bytes.recv : num_nvl_bytes;
     return torch::from_blob(base_ptr, num_bytes / element_bytes,
                             torch::TensorOptions().dtype(casted_dtype).device(at::kCUDA));
 }
@@ -341,7 +346,7 @@ pybind11::tuple Buffer::measure_low_latency_data_plane() {
     EP_HOST_ASSERT(low_latency_mode && available);
     const auto measured = internode_ll::measure_layered_data_plane(
         rdma_buffer_ptr, rdma_buffer_ptr_hdp,
-        static_cast<size_t>(num_rdma_bytes), workspace, rank, num_ranks,
+        static_cast<size_t>(std::min(num_rdma_bytes.send, num_rdma_bytes.recv)), workspace, rank, num_ranks,
         comm_stream);
     return pybind11::make_tuple(
         measured.valid, measured.notify_us, measured.transfer_fixed_us,
@@ -386,7 +391,7 @@ void Buffer::destroy() {
 
     // Free ROCSHMEM
 #ifndef DISABLE_ROCSHMEM
-    if (is_available() and num_rdma_bytes > 0) {
+    if (is_available() and not num_rdma_bytes.empty()) {
         CUDA_CHECK(hipDeviceSynchronize());
         internode::barrier();
         internode::free(rdma_buffer_ptr, rdma_buffer_ptr_hdp);
@@ -446,7 +451,7 @@ void Buffer::sync(const std::vector<int>                                &device_
 #ifndef DISABLE_ROCSHMEM
 
     // Sync ROCSHMEM handles and allocate memory
-    if (num_rdma_bytes > 0) {
+    if (not num_rdma_bytes.empty()) {
         // Initialize ROCSHMEM
         EP_HOST_ASSERT(root_unique_id_opt.has_value());
         std::vector<uint8_t> root_unique_id(root_unique_id_opt->size());
@@ -468,15 +473,22 @@ void Buffer::sync(const std::vector<int>                                &device_
         std::pair<void*, void*> result = internode::alloc(num_rdma_bytes, NUM_BUFFER_ALIGNMENT_BYTES);
         rdma_buffer_ptr = result.first;
         rdma_buffer_ptr_hdp = result.second;
+        if (rdma_buffer_ptr == nullptr or rdma_buffer_ptr_hdp == nullptr) {
+            printf("Error: rocshmem_malloc failed (xdp=%ld, hdp=%ld). "
+                   "Please check ROCSHMEM_HEAP_SIZE_XDP/_HDP.\n",
+                   static_cast<long>(num_rdma_bytes.recv),
+                   static_cast<long>(num_rdma_bytes.send));
+        }
+        EP_HOST_ASSERT(rdma_buffer_ptr != nullptr and rdma_buffer_ptr_hdp != nullptr);
 
-        auto hip_check = hipMemset(rdma_buffer_ptr, 0, num_rdma_bytes);
+        auto hip_check = hipMemset(rdma_buffer_ptr, 0, num_rdma_bytes.recv);
         if(hip_check != hipSuccess) {
-            printf("Error in hipMemset. Perhaps the value of ROCSHMEM_HEAP_SIZE needs to be greater than num_rdma_bytes(%ld)\n", num_rdma_bytes);
+            printf("Error in hipMemset. Perhaps the value of ROCSHMEM_HEAP_SIZE needs to be greater than num_rdma_bytes.recv(%ld)\n", static_cast<long>(num_rdma_bytes.recv));
             CUDA_CHECK(hip_check);
         }
-        hip_check = hipMemset(rdma_buffer_ptr_hdp, 0, num_rdma_bytes);
+        hip_check = hipMemset(rdma_buffer_ptr_hdp, 0, num_rdma_bytes.send);
         if(hip_check != hipSuccess) {
-            printf("Error in hipMemset. Perhaps the value of ROCSHMEM_HEAP_SIZE needs to be greater than num_rdma_bytes(%ld)\n", num_rdma_bytes);
+            printf("Error in hipMemset. Perhaps the value of ROCSHMEM_HEAP_SIZE needs to be greater than num_rdma_bytes.send(%ld)\n", static_cast<long>(num_rdma_bytes.send));
             CUDA_CHECK(hip_check);
         }
 
@@ -1506,13 +1518,17 @@ Buffer::internode_dispatch(const torch::Tensor &x, const std::optional<torch::Te
         gbl_channel_prefix_matrix  = cached_gbl_channel_prefix_matrix.value();
         recv_gbl_rank_prefix_sum   = cached_recv_gbl_rank_prefix_sum.value();
 
-        EP_HOST_ASSERT(num_rdma_bytes >= config.get_rdma_buffer_size_hint(hidden_int4 * sizeof(int4), num_ranks));
+        {
+            const auto hint = config.get_rdma_buffer_size_hint(hidden_int4 * sizeof(int4), num_ranks);
+            EP_HOST_ASSERT(num_rdma_bytes.send >= hint.send and
+                           num_rdma_bytes.recv >= hint.recv);
+        }
         // Just a barrier and clean flags
         internode::cached_notify(
             hidden_int4, num_scales, num_topk, num_topk, num_ranks, num_channels, 0, nullptr,
             nullptr, nullptr, nullptr, rdma_buffer_ptr, rdma_buffer_ptr_hdp, config.num_max_rdma_chunked_recv_tokens,
             buffer_ptrs_gpu, config.num_max_nvl_chunked_recv_tokens, barrier_signal_ptrs_gpu, rank,
-            comm_stream, config.get_rdma_buffer_size_hint(hidden_int4 * sizeof(int4), num_ranks),
+            comm_stream, std::min(num_rdma_bytes.send, num_rdma_bytes.recv),
             num_nvl_bytes, true, low_latency_mode);
     } else {
         rdma_channel_prefix_matrix =
@@ -1540,7 +1556,7 @@ Buffer::internode_dispatch(const torch::Tensor &x, const std::optional<torch::Te
             recv_gbl_rank_prefix_sum.data_ptr<int>(), rdma_buffer_ptr, rdma_buffer_ptr_hdp,
             config.num_max_rdma_chunked_recv_tokens, buffer_ptrs_gpu,
             config.num_max_nvl_chunked_recv_tokens, barrier_signal_ptrs_gpu, rank, comm_stream,
-            config.get_rdma_buffer_size_hint(hidden_int4 * sizeof(int4), num_ranks), num_nvl_bytes,
+            std::min(num_rdma_bytes.send, num_rdma_bytes.recv), num_nvl_bytes,
             low_latency_mode);
 
         // Synchronize total received tokens and tokens per expert
@@ -1775,7 +1791,11 @@ Buffer::internode_combine(
     EP_HOST_ASSERT(config.num_max_nvl_chunked_recv_tokens % num_rdma_ranks == 0);
     EP_HOST_ASSERT(config.num_max_nvl_chunked_send_tokens <=
                        config.num_max_nvl_chunked_recv_tokens / num_rdma_ranks);
-    EP_HOST_ASSERT(num_rdma_bytes >= config.get_rdma_buffer_size_hint(hidden_int4 * sizeof(int4), num_ranks));
+    {
+        const auto hint = config.get_rdma_buffer_size_hint(hidden_int4 * sizeof(int4), num_ranks);
+        EP_HOST_ASSERT(num_rdma_bytes.send >= hint.send and
+                       num_rdma_bytes.recv >= hint.recv);
+    }
 
     // Launch barrier and reset queue head and tail
     internode::cached_notify(
@@ -1784,7 +1804,7 @@ Buffer::internode_combine(
         rdma_rank_prefix_sum.data_ptr<int>(), combined_nvl_head.data_ptr<int>(), rdma_buffer_ptr, rdma_buffer_ptr_hdp,
         config.num_max_rdma_chunked_recv_tokens, buffer_ptrs_gpu,
         config.num_max_nvl_chunked_recv_tokens, barrier_signal_ptrs_gpu, rank, comm_stream,
-        config.get_rdma_buffer_size_hint(hidden_int4 * sizeof(int4), num_ranks), num_nvl_bytes,
+        std::min(num_rdma_bytes.send, num_rdma_bytes.recv), num_nvl_bytes,
         false, low_latency_mode);
 
     // Assign bias pointers
@@ -1869,7 +1889,7 @@ void Buffer::clean_low_latency_buffer(int num_max_dispatch_tokens_per_rank,
 
     auto check_boundary = [=](void* ptr, size_t num_bytes) {
         auto offset = reinterpret_cast<int64_t>(ptr) - reinterpret_cast<int64_t>(rdma_buffer_ptr);
-        EP_HOST_ASSERT(0 <= offset and offset + num_bytes <= num_rdma_bytes);
+        EP_HOST_ASSERT(0 <= offset and offset + num_bytes <= num_rdma_bytes.recv);
     };
     check_boundary(clean_meta_0.first, clean_meta_0.second * sizeof(int64_t));
     check_boundary(clean_meta_1.first, clean_meta_1.second * sizeof(int64_t));
@@ -1920,7 +1940,8 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
 
     // Buffer control
     LowLatencyLayout layout(rdma_buffer_ptr, rdma_buffer_ptr_hdp, num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts, quant_group_size, enable_ll_layered_opt, ll_layered_opt_token_nums_threshold, num_topk, layered_nvl_peers);
-    EP_HOST_ASSERT(layout.total_bytes <= num_rdma_bytes);
+    EP_HOST_ASSERT(layout.send_total_bytes <= num_rdma_bytes.send and
+                   layout.recv_total_bytes <= num_rdma_bytes.recv);
     auto buffer_idx = low_latency_buffer_idx;
     auto buffer = layout.buffers[buffer_idx];
     auto next_buffer = layout.buffers[low_latency_buffer_idx ^= 1];
@@ -2203,7 +2224,8 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
 
     // Buffer control
     LowLatencyLayout layout(rdma_buffer_ptr, rdma_buffer_ptr_hdp, num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts, 0, enable_ll_layered_opt, ll_layered_opt_token_nums_threshold, num_topk, layered_nvl_peers);
-    EP_HOST_ASSERT(layout.total_bytes <= num_rdma_bytes);
+    EP_HOST_ASSERT(layout.send_total_bytes <= num_rdma_bytes.send and
+                   layout.recv_total_bytes <= num_rdma_bytes.recv);
     auto buffer_idx = low_latency_buffer_idx;
     auto buffer = layout.buffers[buffer_idx];
     auto next_buffer = layout.buffers[low_latency_buffer_idx ^= 1];
@@ -2397,6 +2419,15 @@ torch::Tensor Buffer::get_next_low_latency_combine_buffer(int num_max_dispatch_t
 
 } // namespace deep_ep
 
+namespace {
+
+deep_ep::RDMABytes parse_rdma_bytes(const pybind11::object &obj) {
+    return deep_ep::RDMABytes(obj.attr("send").cast<int64_t>(),
+                              obj.attr("recv").cast<int64_t>());
+}
+
+} // namespace
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "DeepEP: an efficient expert-parallel communication library";
 
@@ -2411,15 +2442,42 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("get_nvl_buffer_size_hint", &deep_ep::Config::get_nvl_buffer_size_hint,
              py::arg("hidden_bytes"), py::arg("num_ranks"),
              py::arg("normal_mnnvl") = false)
-        .def("get_rdma_buffer_size_hint", &deep_ep::Config::get_rdma_buffer_size_hint);
-    m.def("get_low_latency_rdma_size_hint", &deep_ep::get_low_latency_rdma_size_hint);
+        .def("get_rdma_buffer_size_hint",
+             [](const deep_ep::Config &config, int64_t hidden_bytes, int num_ranks) {
+                 const auto bytes = config.get_rdma_buffer_size_hint(hidden_bytes, num_ranks);
+                 return pybind11::make_tuple(bytes.send, bytes.recv);
+             });
+    m.def("get_low_latency_rdma_size_hint",
+          [](int num_max_dispatch_tokens_per_rank, int hidden, int num_ranks,
+             int num_experts, int quant_group_size, bool enable_ll_layered_opt,
+             bool reserved_layered_backend, int ll_layered_opt_token_nums_threshold,
+             int num_topk, int num_layered_nvl_peers) {
+              const auto bytes = deep_ep::get_low_latency_rdma_size_hint(
+                  num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts,
+                  quant_group_size, enable_ll_layered_opt, reserved_layered_backend,
+                  ll_layered_opt_token_nums_threshold, num_topk, num_layered_nvl_peers);
+              return pybind11::make_tuple(bytes.send, bytes.recv);
+          });
 
     pybind11::class_<deep_ep::EventHandle>(m, "EventHandle")
         .def(pybind11::init<>())
         .def("current_stream_wait", &deep_ep::EventHandle::current_stream_wait);
 
     pybind11::class_<deep_ep::Buffer>(m, "Buffer")
-        .def(pybind11::init<int, int, int64_t, int64_t, bool, bool, bool, bool, bool, bool, int, bool>())
+        .def(pybind11::init([](int rank, int num_ranks, int64_t num_nvl_bytes,
+                               pybind11::object num_rdma_bytes, bool low_latency_mode,
+                               bool explicitly_destroy, bool enable_shrink,
+                               bool enable_combine_overlap, bool enable_ll_layered_opt,
+                               bool reserved_layered_backend,
+                               int ll_layered_opt_token_nums_threshold,
+                               bool normal_mnnvl) {
+                 return std::make_unique<deep_ep::Buffer>(
+                     rank, num_ranks, num_nvl_bytes,
+                     parse_rdma_bytes(num_rdma_bytes), low_latency_mode,
+                     explicitly_destroy, enable_shrink, enable_combine_overlap,
+                     enable_ll_layered_opt, reserved_layered_backend,
+                     ll_layered_opt_token_nums_threshold, normal_mnnvl);
+             }))
         .def("is_available", &deep_ep::Buffer::is_available)
         .def("get_num_rdma_ranks", &deep_ep::Buffer::get_num_rdma_ranks)
         .def("get_rdma_rank", &deep_ep::Buffer::get_rdma_rank)
