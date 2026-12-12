@@ -88,10 +88,12 @@ __host__ __device__ __forceinline__ std::pair<int, int>
 get_rdma_clean_meta(int hidden_int4, int num_scales, int num_topk_idx, int num_topk_weights,
                     int num_rdma_ranks, int num_rdma_recv_buffer_tokens, int num_channels) {
 
-    // Return `int32_t` offset and count to clean
+    // Return `int32_t` offset and count to clean.
+    // Compact SymBuffer_XDP: one data region per channel/rank (no *2);
+    // the control area contains meta (2N+2 ints) plus head/tail (4 ints).
     return {(get_num_bytes_per_rdma_token(hidden_int4, num_scales, num_topk_idx, num_topk_weights) *
-           num_rdma_recv_buffer_tokens * num_rdma_ranks * 2 * num_channels) / sizeof(int),
-           (NUM_MAX_NVL_PEERS * 2 + 4) * num_rdma_ranks * 2 * num_channels};
+           num_rdma_recv_buffer_tokens * num_rdma_ranks * num_channels) / sizeof(int),
+           (NUM_MAX_NVL_PEERS * 2 + 6) * num_rdma_ranks * num_channels};
 }
 
 __host__ __device__ __forceinline__ std::pair<int, int>

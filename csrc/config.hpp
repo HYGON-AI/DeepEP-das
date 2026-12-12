@@ -14,6 +14,7 @@
 #include "kernels/api.cuh"
 #include "kernels/configs.cuh"
 #include "kernels/exception.cuh"
+#include "rdma_bytes.hpp"
 
 namespace deep_ep {
 
@@ -112,11 +113,11 @@ struct Config {
         return num_bytes;
     }
 
-    size_t get_rdma_buffer_size_hint(int64_t hidden_bytes, int num_ranks) const {
+    RDMABytes get_rdma_buffer_size_hint(int64_t hidden_bytes, int num_ranks) const {
 #ifndef DISABLE_ROCSHMEM
         // Legacy mode
         if (num_ranks <= NUM_MAX_NVL_PEERS)
-            return 0;
+            return RDMABytes{0, 0};
 
         // Below are some assumptions
         // TODO: add assertions
@@ -135,13 +136,16 @@ struct Config {
             kNumMaxScales * sizeof(float) +
             sizeof(int4);
         
-        size_t num_single_rdma_control_bytes = (NUM_MAX_NVL_PEERS * 2 + 4) * sizeof(int);
+        // Compact SymBuffer_XDP: meta (2N+2 ints) + head/tail (4 ints) = 2N+6.
+        size_t num_single_rdma_control_bytes = (NUM_MAX_NVL_PEERS * 2 + 6) * sizeof(int);
 
+        // RDMA 数据总的字节数（compact: 每个 channel/rank 只有一份数据区）
         size_t num_bytes = (num_single_rdma_bag_bytes * num_max_rdma_chunked_recv_tokens + num_single_rdma_control_bytes) *
-            num_channels * num_rdma_ranks * 2;
+            num_channels * num_rdma_ranks;
 
+        // 128 字节对齐（缓存行对齐），优化内存访问性能
         num_bytes = ((num_bytes + 127) / 128) * 128;
-        return num_bytes;
+        return RDMABytes{static_cast<int64_t>(num_bytes), static_cast<int64_t>(num_bytes)};
 #else
         EP_HOST_ASSERT(false and "rocSHMEM is disabled during compilation, please install "
                                   "rocSHMEM by following docs/install_dependencies.md");
@@ -322,18 +326,23 @@ struct LowLatencyLayout {
     }
 };
 
-inline size_t get_low_latency_rdma_size_hint(int num_max_dispatch_tokens_per_rank, int hidden,
-                                             int num_ranks, int num_experts, int quant_group_size=0, bool enable_ll_layered_opt=false,
-                                             bool reserved_layered_backend=false, int ll_layered_opt_token_nums_threshold = 0, int num_topk=8,
-                                             int num_layered_nvl_peers=NUM_MAX_NVL_PEERS) {
+inline RDMABytes get_low_latency_rdma_size_hint(int num_max_dispatch_tokens_per_rank, int hidden,
+                                                int num_ranks, int num_experts, int quant_group_size=0, bool enable_ll_layered_opt=false,
+                                                bool reserved_layered_backend=false, int ll_layered_opt_token_nums_threshold = 0, int num_topk=8,
+                                                int num_layered_nvl_peers=NUM_MAX_NVL_PEERS) {
     (void)reserved_layered_backend;
-    auto num_bytes =
+    const auto layout =
         LowLatencyLayout(nullptr, nullptr, num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts,
         quant_group_size, enable_ll_layered_opt, ll_layered_opt_token_nums_threshold, num_topk,
-        num_layered_nvl_peers)
-            .total_bytes;
-    return ((num_bytes + NUM_BUFFER_ALIGNMENT_BYTES) / NUM_BUFFER_ALIGNMENT_BYTES) *
-           NUM_BUFFER_ALIGNMENT_BYTES;
+        num_layered_nvl_peers);
+    // Phase 2: send goes to HDP and recv to XDP, so report the two sides
+    // independently. Each side is aligned to the buffer alignment required
+    // by Buffer::Buffer.
+    const auto send_bytes =
+        ALIGN<size_t>(layout.send_total_bytes, NUM_BUFFER_ALIGNMENT_BYTES);
+    const auto recv_bytes =
+        ALIGN<size_t>(layout.recv_total_bytes, NUM_BUFFER_ALIGNMENT_BYTES);
+    return RDMABytes{static_cast<int64_t>(send_bytes), static_cast<int64_t>(recv_bytes)};
 }
 
 } // namespace deep_ep

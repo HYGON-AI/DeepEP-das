@@ -4,9 +4,11 @@
 #pragma once
 
 #include <hip/hip_runtime.h>
+#include <utility>
 #include <vector>
 
 #include "configs.cuh"
+#include "rdma_bytes.hpp"
 
 namespace deep_ep {
 
@@ -29,7 +31,7 @@ std::vector<uint8_t> get_unique_id();
 int init(const std::vector<uint8_t> &root_unique_id_val, int rank, int num_ranks,
          bool low_latency_mode, int low_latency_nvl_peers = NUM_MAX_NVL_PEERS);
 
-std::pair<void*, void*> alloc(size_t size, size_t alignment);
+std::pair<void*, void*> alloc(const RDMABytes &bytes, size_t alignment);
 
 void *ptr(const void *dest, int pe);
 
