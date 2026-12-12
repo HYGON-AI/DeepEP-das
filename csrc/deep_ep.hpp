@@ -110,7 +110,7 @@ private:
     void** nvl_buffer_ptrs_gpu = nullptr;
 
     // DUSHMEM Buffer
-    int64_t num_rdma_bytes;
+    RDMABytes num_rdma_bytes;
     void   *rdma_buffer_ptr = nullptr;
     void   *rdma_buffer_ptr_hdp = nullptr;
 
@@ -165,8 +165,8 @@ private:
     shared_memory::SharedMemoryAllocator shared_memory_allocator;
 
 public:
-    Buffer(int rank, int num_ranks, int64_t num_nvl_bytes, int64_t num_rdma_bytes,
-           bool low_latency_mode, bool explicitly_destroy, bool enable_shrink, 
+    Buffer(int rank, int num_ranks, int64_t num_nvl_bytes, RDMABytes num_rdma_bytes,
+           bool low_latency_mode, bool explicitly_destroy, bool enable_shrink,
            bool enable_combine_overlap, bool enable_ll_layered_opt = false,
            bool reserved_layered_backend = false, int ll_layered_opt_token_nums_threshold = 32,
            bool normal_mnnvl = false);
