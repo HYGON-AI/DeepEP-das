@@ -184,16 +184,25 @@ def bench_kineto(fn, kernel_names: Union[str, tuple], num_tests: int = 30, suppr
                  num_kernels_per_period: int = 1):
     # Profile
     suppress = suppress_stdout_stderr if suppress_kineto_output else empty_suppress
+    barrier_tensor = (
+        torch.ones(1, dtype=torch.float, device='cuda')
+        if barrier_comm_profiling else None)
+    profile_lhs = (
+        torch.ones((1024, 1024), dtype=torch.float, device='cuda')
+        if barrier_comm_profiling else None)
+    profile_rhs = (
+        torch.ones((1024, 1024), dtype=torch.float, device='cuda')
+        if barrier_comm_profiling else None)
     with suppress():
         schedule = torch.profiler.schedule(wait=1, warmup=0, active=1, repeat=1)
         with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA], schedule=schedule) as prof:
             for i in range(2):
-                # NOTES: use a large kernel and a barrier to eliminate the unbalanced CPU launch overhead
+                # Keep a short GPU work window for Kineto, then align ranks.
+                # Reuse small matrices instead of allocating 8192x8192 inputs
+                # in every profiling period.
                 if barrier_comm_profiling:
-                    lhs = torch.randn((8192, 8192), dtype=torch.float, device='cuda')
-                    rhs = torch.randn((8192, 8192), dtype=torch.float, device='cuda')
-                    lhs @ rhs
-                    dist.all_reduce(torch.ones(1, dtype=torch.float, device='cuda'))
+                    profile_lhs @ profile_rhs
+                    dist.all_reduce(barrier_tensor)
                 for _ in range(num_tests):
                     fn()
                 torch.cuda.synchronize()
@@ -206,24 +215,26 @@ def bench_kineto(fn, kernel_names: Union[str, tuple], num_tests: int = 30, suppr
     kernel_names = (kernel_names, ) if isinstance(kernel_names, str) else kernel_names
     assert all([isinstance(name, str) for name in kernel_names])
     for name in kernel_names:
-        assert sum([name in line for line in prof_lines]) == 1, f'Errors of the kernel {name} in the profiling table'
+        matches = sum(name in line for line in prof_lines)
+        assert matches >= 1, (
+            f'Kernel {name} is missing from the profiling table; matches={matches}')
 
     # Save chrome traces
     if trace_path is not None:
         prof.export_chrome_trace(trace_path)
 
-    # Return average kernel durations
-    units = {'ms': 1e3, 'us': 1e6}
+    # Sum every GPU kernel for this stage, including a standalone Plan.
+    # Divide total device time by calls rather than returning the first row.
+    gpu_events = [
+        event for event in prof.events()
+        if event.device_type == torch.autograd.DeviceType.CUDA
+    ]
     kernel_durations = []
     for name in kernel_names:
-        for line in prof_lines:
-            if name in line:
-                time_str = line.split()[-2]
-                for unit, scale in units.items():
-                    if unit in time_str:
-                        kernel_durations.append(float(time_str.replace(unit, '')) / scale)
-                        break
-                break
+        matched = [event for event in gpu_events if name in event.name]
+        assert matched, f"Missing GPU events for {name}"
+        kernel_durations.append(
+            sum(event.device_time_total for event in matched) / num_tests / 1e6)
 
     # Expand the kernels by periods
     if num_kernels_per_period > 1:

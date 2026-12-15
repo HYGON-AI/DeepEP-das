@@ -89,6 +89,59 @@ def per_token_cast_pc_back(x: torch.Tensor, x_scales: torch.Tensor):
     x_deq = (x_fp32_padded * x_scales).view(m, aligned_n)
     return x_deq[:, :n].to(torch.bfloat16).contiguous()
 
+kFinfoAmaxE4M3 = 448.0
+kFinfoAmaxInvE4M3 = 1.0 / 448.0
+kFinfoAmaxE5M2 = 57344.0
+kFinfoAmaxInvE5M2 = 1.0 / 57344.0
+
+def deepep_per_token_quantize(x, quant_type: int, group_size: int):
+    n, h = x.shape
+    if quant_type == 0:
+        return x, None
+
+    assert h % group_size == 0
+    xg = x.view(n, -1, group_size).float()
+    amax = xg.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6)
+
+    if quant_type == 1:
+        scale = 127.0 / amax
+        scale_inv = amax / 127.0
+        xq = torch.round(xg * scale).clamp(-127, 127).to(torch.int8)
+    elif quant_type == 2:
+        scale = kFinfoAmaxE4M3 / amax
+        scale_inv = amax * kFinfoAmaxInvE4M3
+        xq = (xg * scale).clamp(-kFinfoAmaxE4M3, kFinfoAmaxE4M3).to(torch.float8_e4m3fn)
+    elif quant_type == 4:
+        scale = kFinfoAmaxE5M2 / amax
+        scale_inv = amax * kFinfoAmaxInvE5M2
+        xq = (xg * scale).clamp(-kFinfoAmaxE5M2, kFinfoAmaxE5M2).to(torch.float8_e5m2)
+    else:
+        raise ValueError(f"Unsupported quant_type: {quant_type}")
+
+    return xq.view(n, h), scale_inv.squeeze(-1).contiguous()
+
+# ==========================================
+# 统一反量化还原器 (用于后端结果校验)
+# ==========================================
+def per_token_cast_back_generic(x: torch.Tensor, x_scales: Optional[torch.Tensor], quant_type: int, group_size: int):
+    if x.numel() == 0 or quant_type == 0 or x_scales is None:
+        return x.to(torch.bfloat16)
+
+    assert x.dim() == 2
+    m, n = x.shape
+    aligned_n = align_up(n, group_size)
+
+    # 填充对齐
+    x_padded = torch.nn.functional.pad(x.float(), (0, aligned_n - n), mode='constant', value=0)
+    x_fp32_padded = x_padded.view(x.size(0), -1, group_size)
+
+    # 兼容处理位移打包过的 scale
+    if x_scales.dtype == torch.int:
+        x_scales = x_scales.view(dtype=torch.uint8).to(torch.int) << 23
+        x_scales = x_scales.view(dtype=torch.float)
+
+    x_scales = x_scales.view(x.size(0), -1, 1)
+    return (x_fp32_padded * x_scales).view(x_padded.shape).to(torch.bfloat16)[:, :n].contiguous()
 
 def inplace_unique(x: torch.Tensor, num_slots: int):
     assert x.dim() == 2

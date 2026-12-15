@@ -97,7 +97,7 @@ def test_main(args: argparse.Namespace, num_sms: int,
     time.sleep(1)
 
     # Config
-    rdma_buffer_size, nvl_buffer_size = 128, (720 if num_ranks in (48, 96, 144, 160) else 512)
+    rdma_buffer_size, nvl_buffer_size = get_test_buffer_chunk_sizes(num_ranks)
     config = deep_ep.Config(num_sms, 8, nvl_buffer_size, 16, rdma_buffer_size)
 
     # Test dispatch
@@ -266,6 +266,36 @@ def get_hidden_bytes(args: argparse.Namespace) -> int:
     t = x[0] if isinstance(x, tuple) else x
     return t.size(1) * max(t.element_size(), 2)
 
+
+def get_test_buffer_chunk_sizes(num_ranks: int):
+    return 128, (720 if num_ranks in (48, 96, 144, 160) else 512)
+
+
+def iter_test_configs(num_sms: int, num_ranks: int, num_nodes: int, include_benchmark_configs: bool):
+    rdma_buffer_size, nvl_buffer_size = get_test_buffer_chunk_sizes(num_ranks)
+
+    yield deep_ep.Buffer.get_dispatch_config(num_ranks)
+    yield deep_ep.Buffer.get_combine_config(num_ranks)
+    yield deep_ep.Config(num_sms, 8, nvl_buffer_size, 16, rdma_buffer_size)
+
+    if not include_benchmark_configs:
+        return
+
+    for nvl_chunk_size in range(4, 45, 4):
+        for rdma_chunk_size in range(4, 33, 4):
+            if rdma_buffer_size % rdma_chunk_size != 0:
+                continue
+            yield deep_ep.Config(num_sms, nvl_chunk_size, nvl_buffer_size,
+                                 rdma_chunk_size, rdma_buffer_size)
+
+    for nvl_chunk_size in range(1, 8, 1):
+        for rdma_chunk_size in range(12 if num_nodes == 2 else 8, 33, 4):
+            if rdma_buffer_size % rdma_chunk_size != 0:
+                continue
+            yield deep_ep.Config(num_sms, nvl_chunk_size, nvl_buffer_size,
+                                 rdma_chunk_size, rdma_buffer_size)
+
+
 # noinspection PyUnboundLocalVariable,PyShadowingNames
 def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     rank, num_ranks, group = init_dist(args.rank, args.world_size, args.local_rank, args.dist_url)
@@ -285,10 +315,10 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     deep_ep.Buffer.set_num_sms(num_sms)
 
     hidden_bytes = get_hidden_bytes(args)
-    num_nvl_bytes, num_rdma_bytes, num_rdma_bytes_norm = 0, 0, 0
-    for config in (deep_ep.Buffer.get_dispatch_config(group.size()), deep_ep.Buffer.get_combine_config(group.size())):
+    num_nvl_bytes, num_rdma_bytes_norm = 0, 0
+    for config in iter_test_configs(num_sms, group.size(), num_nodes, args.pressure_test_mode == 0):
         num_nvl_bytes = max(config.get_nvl_buffer_size_hint(hidden_bytes, group.size()), num_nvl_bytes)
-        num_rdma_bytes_norm = max(config.get_rdma_buffer_size_hint(hidden_bytes, group.size()), num_rdma_bytes)
+        num_rdma_bytes_norm = max(config.get_rdma_buffer_size_hint(hidden_bytes, group.size()), num_rdma_bytes_norm)
 
     num_rdma_bytes = max(num_rdma_bytes_norm, num_rdma_bytes_ll)
     buffer = deep_ep.Buffer(group, num_nvl_bytes, num_rdma_bytes, low_latency_mode=args.test_ll_compatibility,
@@ -322,7 +352,7 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
 
     # Test compatibility with low latency functions
     if args.test_ll_compatibility:
-        buffer.clean_low_latency_buffer(ll_num_tokens, ll_hidden, ll_num_experts)
+        buffer.clean_low_latency_buffer(ll_num_tokens, ll_hidden, ll_num_experts, num_topk=ll_num_topk)
         test_low_latency.test_main(ll_num_tokens, ll_hidden, ll_num_experts, ll_num_topk, rank, num_ranks, group, buffer, seed=1)
 
     # Destroy the buffer runtime and communication group

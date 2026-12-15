@@ -5,11 +5,31 @@
 #include <ATen/dtk_macros.h>
 #pragma once
 
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
 #include "kernels/api.cuh"
 #include "kernels/configs.cuh"
 #include "kernels/exception.cuh"
 
 namespace deep_ep {
+
+// NOTES: keep consistent with `_get_env_bool` in `deep_ep/utils.py`
+inline bool env_flag_enabled(const char *name) {
+    const char *raw = std::getenv(name);
+    if (raw == nullptr)
+        return false;
+    std::string value(raw);
+    value.erase(0, value.find_first_not_of(" \t\r\n"));
+    value.erase(value.find_last_not_of(" \t\r\n") + 1);
+    std::transform(value.begin(), value.end(), value.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return value == "1" or value == "true" or value == "t" or value == "yes" or value == "y" or
+           value == "on";
+}
 
 struct Config {
     int num_sms;
@@ -41,16 +61,39 @@ struct Config {
                            num_max_rdma_chunked_recv_tokens / 2);
     }
 
-    size_t get_nvl_buffer_size_hint(size_t hidden_bytes, int num_ranks) const {
+    size_t get_nvl_buffer_size_hint(size_t hidden_bytes, int num_ranks,
+                                    bool normal_mnnvl = false) const {
+        normal_mnnvl = normal_mnnvl or env_flag_enabled("DEEP_EP_NORMAL_MNVL");
         // Below are some assumptions
         // TODO: add assertions
         constexpr int kNumMaxTopK   = 128;
         constexpr int kNumMaxScales = 128;
-        EP_HOST_ASSERT(num_ranks < NUM_MAX_NVL_PEERS or num_ranks % NUM_MAX_NVL_PEERS == 0);
-        EP_HOST_ASSERT(num_ranks <= NUM_MAX_NVL_PEERS or num_sms % (2 * NUM_INTERNODE_DISPATCH_BLOCKS_PER_CHANNEL) == 0);
-        const auto num_rdma_ranks = std::max(num_ranks / NUM_MAX_NVL_PEERS, 1);
-        const auto num_nvl_ranks  = std::min(num_ranks, NUM_MAX_NVL_PEERS);
-        const int  num_channels   = num_ranks <= NUM_MAX_NVL_PEERS ? num_sms / 2 : num_sms / NUM_INTERNODE_DISPATCH_BLOCKS_PER_CHANNEL;
+        if (normal_mnnvl) {
+            EP_HOST_ASSERT(num_ranks == 2 or num_ranks == 4 or num_ranks == 8 or
+                           num_ranks == 16 or num_ranks == 32 or num_ranks == 40);
+            EP_HOST_ASSERT(num_sms % 2 == 0);
+            const int num_channels = num_sms / 2;
+            size_t num_bytes = num_ranks * num_ranks * sizeof(int);
+            num_bytes += 4 * num_channels * num_ranks * sizeof(int);
+            num_bytes += num_channels * num_ranks * num_max_nvl_chunked_recv_tokens * hidden_bytes;
+            num_bytes += num_channels * num_ranks * num_max_nvl_chunked_recv_tokens * sizeof(int);
+            num_bytes += num_channels * num_ranks * num_max_nvl_chunked_recv_tokens *
+                         kNumMaxTopK * sizeof(int64_t);
+            num_bytes += num_channels * num_ranks * num_max_nvl_chunked_recv_tokens *
+                         kNumMaxTopK * sizeof(float);
+            num_bytes += num_channels * num_ranks * num_max_nvl_chunked_recv_tokens *
+                         kNumMaxScales * sizeof(float);
+            return ALIGN<size_t>(num_bytes, NUM_BUFFER_ALIGNMENT_BYTES);
+        }
+        const int nvl_peer_limit = normal_mnnvl ? NUM_MAX_MNNVL_PEERS : NUM_MAX_NVL_PEERS;
+        EP_HOST_ASSERT(num_ranks < nvl_peer_limit or num_ranks % nvl_peer_limit == 0);
+        EP_HOST_ASSERT(normal_mnnvl or num_ranks <= NUM_MAX_NVL_PEERS or
+                       num_sms % (2 * NUM_INTERNODE_DISPATCH_BLOCKS_PER_CHANNEL) == 0);
+        const auto num_rdma_ranks = std::max(num_ranks / nvl_peer_limit, 1);
+        const auto num_nvl_ranks  = std::min(num_ranks, nvl_peer_limit);
+        const int  num_channels   = normal_mnnvl || num_ranks <= NUM_MAX_NVL_PEERS
+                                        ? num_sms / 2
+                                        : num_sms / NUM_INTERNODE_DISPATCH_BLOCKS_PER_CHANNEL;
 
         size_t num_single_nvl_bag_bytes =
             hidden_bytes +
@@ -108,6 +151,14 @@ struct Config {
 
 struct LowLatencyBuffer {
     int num_clean_int = 0;
+    int num_clean_node_int = 0;
+
+    size_t signaling_buffer_bytes_aligned = 0;
+    size_t send_buffer_bytes = 0;
+    size_t send_buffer_stride = 0;
+    size_t recv_buffer_bytes = 0;
+    size_t recv_buffer_stride = 0;
+    size_t signaling_node_buffer_bytes_aligned = 0;
 
     void* dispatch_rdma_send_buffer = nullptr;
     void* dispatch_rdma_recv_data_buffer = nullptr;
@@ -118,17 +169,28 @@ struct LowLatencyBuffer {
     int64_t* combine_rdma_recv_flag_buffer = nullptr;
 
     void* combine_rdma_send_buffer_data_start = nullptr;
+
+    int64_t* dispatch_rdma_node_recv_flag_buffer = nullptr;
+    int64_t* combine_rdma_node_recv_flag_buffer = nullptr;
+
     size_t num_bytes_per_combine_msg = 0;
 
     std::pair<int64_t*, int> clean_meta() {
         EP_HOST_ASSERT(dispatch_rdma_recv_count_buffer == combine_rdma_recv_flag_buffer);
         return {dispatch_rdma_recv_count_buffer, num_clean_int};
     }
+
+    std::pair<int64_t*, int> clean_node_meta() {
+        EP_HOST_ASSERT(dispatch_rdma_node_recv_flag_buffer == combine_rdma_node_recv_flag_buffer);
+        return {dispatch_rdma_node_recv_flag_buffer, num_clean_node_int};
+    }
 };
 
 struct LowLatencyLayout {
     size_t           total_bytes = 0;
     LowLatencyBuffer buffers[2];
+    size_t           send_total_bytes = 0;
+    size_t           recv_total_bytes = 0;
 
     template <typename out_ptr_t = void *, typename count_ptr_t = uint8_t *,
               typename in_ptr_t = void *>
@@ -136,16 +198,17 @@ struct LowLatencyLayout {
         return reinterpret_cast<out_ptr_t>(reinterpret_cast<count_ptr_t>(ptr) + count);
     }
 
-    LowLatencyLayout(void *rdma_buffer, int num_max_dispatch_tokens_per_rank, int hidden,
-                     int num_ranks, int num_experts, bool enable_dispatch_ll_layered=false, int quant_group_size=0) {
-        const int num_scales = hidden / QUANTIZATION_GROUPSIZE;
+    LowLatencyLayout(void *rdma_buffer, void *rdma_buffer_hdp, int num_max_dispatch_tokens_per_rank, int hidden,
+                     int num_ranks, int num_experts, int quant_group_size=0, bool enable_ll_layered_opt=false, int ll_layered_opt_token_nums_threshold=32, int num_topk=8,
+                     int num_layered_nvl_peers=NUM_MAX_NVL_PEERS) {
+        const int num_scales = hidden / QUANTIZATION_GROUPSIZE; // 128
 
-        const int num_nodes = num_ranks / NUM_MAX_NVL_PEERS;
+        EP_HOST_ASSERT(num_layered_nvl_peers > 0 and num_ranks % num_layered_nvl_peers == 0);
+        const int num_nodes = num_ranks / num_layered_nvl_peers;
 
         // Dispatch and combine layout:
-        //  - 2 symmetric odd/even send buffer
-        //  - 2 symmetric odd/even receive buffers
-        //  - 2 symmetric odd/even signaling buffers
+        //  - 2 symmetric odd/even buffers
+        //  - each buffer stores signaling, send, receive, and node-signaling areas contiguously
 
         // Message sizes
         // NOTES: you should add a control `int4` for combine messages if you want to do data
@@ -155,58 +218,104 @@ struct LowLatencyLayout {
             sizeof(int4) + std::max(hidden * sizeof(hip_bfloat16), hidden +
             (quant_group_size == 0 ? 4 : num_scales) * sizeof(float));
 
-        size_t num_bytes_per_combine_msg = hidden * sizeof(hip_bfloat16) + 
-                                           (enable_dispatch_ll_layered ? 0 :
-                                           num_scales * sizeof(__hip_bfloat162));
+        size_t num_bytes_per_combine_msg = hidden * sizeof(hip_bfloat16) +
+                                           num_scales * sizeof(__hip_bfloat162);
+        size_t num_bytes_per_dispatch_msg_ll_opt = sizeof(int4) + std::max(hidden * sizeof(hip_bfloat16), hidden + num_scales * sizeof(float));
+        size_t num_bytes_per_combine_msg_ll_opt =  hidden * sizeof(hip_bfloat16);
 
         // Send buffer
         size_t dispatch_send_buffer_bytes =
             num_max_dispatch_tokens_per_rank * num_bytes_per_dispatch_msg;
         size_t combine_send_buffer_bytes =
             num_experts * num_max_dispatch_tokens_per_rank * num_bytes_per_combine_msg;
+        if (enable_ll_layered_opt && (ll_layered_opt_token_nums_threshold <= 0)) {
+            // only local node
+            dispatch_send_buffer_bytes = num_max_dispatch_tokens_per_rank * (num_bytes_per_dispatch_msg_ll_opt +
+                num_topk * sizeof(int64_t) + num_topk * sizeof(float)); // token + topk_idx + topk_weights
+            combine_send_buffer_bytes = num_ranks * num_max_dispatch_tokens_per_rank * num_bytes_per_combine_msg_ll_opt +
+                num_nodes * num_max_dispatch_tokens_per_rank * num_bytes_per_combine_msg_ll_opt;
+        } else if (enable_ll_layered_opt && ll_layered_opt_token_nums_threshold > 0) {
+            dispatch_send_buffer_bytes = std::max(dispatch_send_buffer_bytes, num_max_dispatch_tokens_per_rank * (num_bytes_per_dispatch_msg_ll_opt +
+                num_topk * sizeof(int64_t) + num_topk * sizeof(float)));
+            combine_send_buffer_bytes = std::max(combine_send_buffer_bytes, num_ranks * num_max_dispatch_tokens_per_rank * num_bytes_per_combine_msg_ll_opt +
+                    num_nodes * num_max_dispatch_tokens_per_rank * num_bytes_per_combine_msg_ll_opt);
+        }
         size_t send_buffer_bytes = std::max(dispatch_send_buffer_bytes, combine_send_buffer_bytes);
         EP_HOST_ASSERT(send_buffer_bytes % sizeof(int4) == 0);
-        total_bytes += send_buffer_bytes * 2;
 
         // Symmetric receive buffers
         // TODO: optimize memory usages
         size_t dispatch_recv_data_buffer_bytes =
-            num_experts * num_max_dispatch_tokens_per_rank * num_bytes_per_dispatch_msg;
+            num_experts * num_max_dispatch_tokens_per_rank * num_bytes_per_dispatch_msg_ll_opt;
         size_t combine_recv_buffer_bytes =
             num_experts * num_max_dispatch_tokens_per_rank * num_bytes_per_combine_msg;
+        if (enable_ll_layered_opt && (ll_layered_opt_token_nums_threshold <= 0)) {
+            combine_recv_buffer_bytes = num_nodes * num_max_dispatch_tokens_per_rank * num_bytes_per_combine_msg_ll_opt; // Weighted summation from each node
+            dispatch_recv_data_buffer_bytes += (num_nodes) * dispatch_send_buffer_bytes;
+        } else if (enable_ll_layered_opt && ll_layered_opt_token_nums_threshold > 0) {
+            combine_recv_buffer_bytes = std::max(combine_recv_buffer_bytes, num_nodes * num_max_dispatch_tokens_per_rank * num_bytes_per_combine_msg_ll_opt);
+            dispatch_recv_data_buffer_bytes += (num_nodes) * dispatch_send_buffer_bytes;
+        }
         size_t recv_buffer_bytes =
             std::max(dispatch_recv_data_buffer_bytes, combine_recv_buffer_bytes);
         EP_HOST_ASSERT(recv_buffer_bytes % sizeof(int4) == 0);
-        total_bytes += recv_buffer_bytes * 2;
 
         // Symmetric signaling buffers
         size_t dispatch_recv_count_buffer_bytes = num_experts * sizeof(int64_t);
-        if (enable_dispatch_ll_layered) {
-            dispatch_recv_count_buffer_bytes +=
-                NUM_MAX_NVL_PEERS * num_nodes * num_max_dispatch_tokens_per_rank * sizeof(int) + NUM_MAX_NVL_PEERS * sizeof(int);
-        }
         size_t combine_recv_flag_buffer_bytes = dispatch_recv_count_buffer_bytes;
         size_t signaling_buffer_bytes = std::max(dispatch_recv_count_buffer_bytes, combine_recv_flag_buffer_bytes);
         size_t signaling_buffer_bytes_aligned = ALIGN<size_t>(signaling_buffer_bytes, 128);
-        total_bytes += signaling_buffer_bytes_aligned * 2;
+
+        size_t signaling_node_buffer_bytes_aligned = 0;
+
+        if (enable_ll_layered_opt) {
+            size_t dispatch_node_recv_flag_buffer_bytes = num_nodes * sizeof(int64_t) + sizeof(int);
+            size_t combine_node_recv_flag_buffer_bytes = num_nodes * sizeof(int64_t) + sizeof(int);
+            size_t signaling_node_buffer_bytes = std::max(dispatch_node_recv_flag_buffer_bytes, combine_node_recv_flag_buffer_bytes);
+            signaling_node_buffer_bytes_aligned = ALIGN<size_t>(signaling_node_buffer_bytes, 128);
+        }
+
+        const size_t buffer_bytes = signaling_buffer_bytes_aligned + send_buffer_bytes +
+                                    recv_buffer_bytes + signaling_node_buffer_bytes_aligned;
+        size_t send_buffer_stride = send_buffer_bytes;
+        size_t recv_buffer_stride = recv_buffer_bytes + signaling_buffer_bytes_aligned + signaling_node_buffer_bytes_aligned;
+        send_total_bytes = send_buffer_stride * 2;
+        recv_total_bytes = recv_buffer_stride * 2;
+        total_bytes += std::max(send_total_bytes, recv_total_bytes);
 
         // Assign pointers
         // NOTES: we still leave some space for distinguishing dispatch/combine buffer,
         // so you may see some parameters are duplicated
         for (int i = 0; i < 2; ++i) {
+            const size_t send_buffer_offset = send_buffer_stride * i;
+            const size_t recv_buffer_offset = recv_buffer_stride * i;
+            const size_t signaling_offset = recv_buffer_offset;
+            const size_t send_offset = send_buffer_offset;
+            const size_t recv_offset = signaling_offset + signaling_buffer_bytes_aligned;
+            const size_t node_signaling_offset = recv_offset + recv_buffer_bytes;
             buffers[i] = {
                 static_cast<int>(signaling_buffer_bytes / sizeof(int64_t)),
+                num_nodes,
+                signaling_buffer_bytes_aligned,
+                send_buffer_bytes,
+                send_buffer_stride,
+                recv_buffer_bytes,
+                recv_buffer_stride,
+                signaling_node_buffer_bytes_aligned,
                 // dispatch：send_buffer + recv_buffer + recv_count
-                advance(rdma_buffer, signaling_buffer_bytes_aligned * 2 + send_buffer_bytes * i),
-                advance(rdma_buffer, signaling_buffer_bytes_aligned * 2 + send_buffer_bytes * 2 + recv_buffer_bytes * i),
-                advance<int64_t*>(rdma_buffer, signaling_buffer_bytes_aligned * i),
+                advance(rdma_buffer_hdp, send_offset),
+                advance(rdma_buffer, recv_offset),
+                advance<int64_t*>(rdma_buffer, signaling_offset),
                 // combine：send_buffer + recv_buffer + recv_count
-                advance(rdma_buffer, signaling_buffer_bytes_aligned * 2 + send_buffer_bytes * i),
-                advance(rdma_buffer, signaling_buffer_bytes_aligned * 2 + send_buffer_bytes * 2 + recv_buffer_bytes * i),
-                advance<int64_t*>(rdma_buffer, signaling_buffer_bytes_aligned * i),
+                advance(rdma_buffer_hdp, send_offset),
+                advance(rdma_buffer, recv_offset),
+                advance<int64_t*>(rdma_buffer, signaling_offset),
                 // combine_rdma_send_buffer_data_start
-                advance(rdma_buffer, signaling_buffer_bytes_aligned * 2 + send_buffer_bytes * i),
+                advance(rdma_buffer_hdp, send_offset),
                 //
+                advance<int64_t*>(rdma_buffer, node_signaling_offset),
+                advance<int64_t*>(rdma_buffer, node_signaling_offset),
+
                 num_bytes_per_combine_msg
             };
         }
@@ -214,11 +323,14 @@ struct LowLatencyLayout {
 };
 
 inline size_t get_low_latency_rdma_size_hint(int num_max_dispatch_tokens_per_rank, int hidden,
-                                             int num_ranks, int num_experts, 
-                                             bool enable_dispatch_ll_layered=false, int quant_group_size=0) {
+                                             int num_ranks, int num_experts, int quant_group_size=0, bool enable_ll_layered_opt=false,
+                                             bool reserved_layered_backend=false, int ll_layered_opt_token_nums_threshold = 0, int num_topk=8,
+                                             int num_layered_nvl_peers=NUM_MAX_NVL_PEERS) {
+    (void)reserved_layered_backend;
     auto num_bytes =
-        LowLatencyLayout(nullptr, num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts, 
-        enable_dispatch_ll_layered, quant_group_size)
+        LowLatencyLayout(nullptr, nullptr, num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts,
+        quant_group_size, enable_ll_layered_opt, ll_layered_opt_token_nums_threshold, num_topk,
+        num_layered_nvl_peers)
             .total_bytes;
     return ((num_bytes + NUM_BUFFER_ALIGNMENT_BYTES) / NUM_BUFFER_ALIGNMENT_BYTES) *
            NUM_BUFFER_ALIGNMENT_BYTES;
