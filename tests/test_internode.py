@@ -194,6 +194,20 @@ def test_main(args: argparse.Namespace, num_sms: int,
     if local_rank == 0:
         print('', flush=True)
 
+    if args.pressure_test_mode:
+        # Reuse the same rings without host waits. Alternate signs to expose stale data;
+        # sums of +/-1 are exactly representable in BF16 for the supported rank counts.
+        probe = x_pure_rand.sign()
+        inputs = (probe, -probe)
+        counts = is_token_in_rank.sum(dim=1, keepdim=True).to(probe.dtype)
+        expected = (probe * counts, -probe * counts)
+        checks = []
+        for step in range(16):
+            recv_x, _, _, _, _, _ = buffer.dispatch(x=inputs[step % 2], handle=handle, config=config)
+            combined_x, _, _ = buffer.combine(x=recv_x, handle=handle, config=config)
+            checks.append(combined_x.eq(expected[step % 2]).all())
+        assert torch.stack(checks).all().item(), f'Cached dispatch/combine mismatch on rank {rank}'
+
     if skip_benchmark:
         return hash_value
 
