@@ -90,6 +90,7 @@ class Buffer:
         self._fused_gather = None
         # Public backend switches are process-startup contracts. Snapshot them
         # once so the hot selector does not repeatedly parse the environment.
+        self.use_layout_opt = not _get_env_bool("DEEP_EP_DISABLE_LAYOUT_OPT", False)
         self._low_latency_opt_requested = _get_env_bool(
             "DEEPEP_ENABLE_LL_LAYERED_OPT", False)
         self._low_latency_develop_requested = _get_env_bool(
@@ -448,12 +449,15 @@ class Buffer:
         allocate_on_comm_stream: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor, torch.Tensor, EventOverlap]:
         """
-        Calculate the layout required for later communication.
+        Calculate the layout required for later communication. Standard internode and normal MNVL
+        layouts use the legacy kernel. Incompatible low-latency IPC group widths are rejected.
+        Set DEEP_EP_DISABLE_LAYOUT_OPT=1 before constructing the Buffer to force the legacy
+        kernel for both layout APIs.
 
         Arguments:
             topk_idx: `[num_tokens, num_topk]`, dtype must be `torch.int64`, the expert indices selected by each token,
                 `-1` means no selections.
-            num_experts: the number of experts.
+            num_experts: the number of experts, divisible by the group size.
             previous_event: the event to wait before actually executing the kernel.
             async_finish: the current stream will not wait for the communication kernels to be finished if set.
             allocate_on_comm_stream: control whether all the allocated tensors' ownership to be on the communication stream.
@@ -473,6 +477,7 @@ class Buffer:
                 getattr(previous_event, "event", None),
                 async_finish,
                 allocate_on_comm_stream,
+                self.use_layout_opt,
             )
         )
         return (
@@ -481,6 +486,29 @@ class Buffer:
             num_tokens_per_expert,
             is_token_in_rank,
             EventOverlap(event),
+        )
+
+    def get_dispatch_layout_out(
+        self,
+        topk_idx: torch.Tensor,
+        num_experts: int,
+        num_tokens_per_rank: torch.Tensor,
+        num_tokens_per_rdma_rank: Optional[torch.Tensor],
+        num_tokens_per_expert: torch.Tensor,
+        is_token_in_rank: torch.Tensor,
+    ) -> None:
+        """Write intranode layout outputs on the current stream.
+
+        Requires one ordinary IPC group of at most eight ranks, without normal MNVL.
+        Pass None for num_tokens_per_rdma_rank and contiguous, non-overlapping
+        tensors with the same shapes, dtypes and device as the normal API.
+        Contents are overwritten, not accumulated. The caller owns the outputs
+        and must finish consuming them before reuse. Use get_dispatch_layout
+        for asynchronous communication-stream execution and event handling.
+        """
+        self.runtime.get_dispatch_layout_out(
+            topk_idx, num_experts, num_tokens_per_rank, num_tokens_per_rdma_rank,
+            num_tokens_per_expert, is_token_in_rank, self.use_layout_opt,
         )
 
     # noinspection PyTypeChecker

@@ -131,6 +131,10 @@ private:
     int               num_ranks, num_rdma_ranks, num_nvl_ranks;
     shared_memory::MemHandle ipc_handles[NUM_MAX_MNNVL_PEERS];
 
+    bool is_intranode_layout() const {
+        return !normal_mnnvl && num_ranks <= NUM_MAX_NVL_PEERS && num_rdma_ranks == 1 && num_nvl_ranks == num_ranks;
+    }
+
     // Stream for communication
     TorchStream comm_stream;
 
@@ -148,6 +152,9 @@ private:
 
     // Workspace
     void *workspace = nullptr;
+    torch::Tensor layout_scratch;
+    c10::StreamId layout_stream = 0;
+    unsigned long long layout_capture_id = 0;
 
     // Host-side MoE info
     volatile int *moe_recv_counter        = nullptr;
@@ -203,11 +210,17 @@ public:
 
     void destroy();
 
+    void get_dispatch_layout_out(const torch::Tensor &topk_idx, int num_experts,
+                                 const torch::Tensor &per_rank,
+                                 const std::optional<torch::Tensor> &per_rdma,
+                                 const torch::Tensor &per_expert, const torch::Tensor &in_rank,
+                                 bool use_layout_opt = true);
+
     std::tuple<torch::Tensor, std::optional<torch::Tensor>, torch::Tensor, torch::Tensor,
                std::optional<EventHandle>>
     get_dispatch_layout(const torch::Tensor &topk_idx, int num_experts,
                         std::optional<EventHandle> &previous_event, bool async,
-                        bool allocate_on_comm_stream);
+                        bool allocate_on_comm_stream, bool use_layout_opt = true);
 
     std::tuple<torch::Tensor, std::optional<torch::Tensor>, std::optional<torch::Tensor>,
                std::optional<torch::Tensor>, std::vector<int>, torch::Tensor, torch::Tensor,
