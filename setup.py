@@ -124,9 +124,7 @@ if __name__ == '__main__':
         include_package_data=True,
         package_data={"deep_ep": [
             f"deep_ep_cpp{sysconfig.get_config_var('EXT_SUFFIX')}",
-            "deepep_generate_hardware_calibration.sh",
         ]},
-        scripts=["deep_ep/deepep_generate_hardware_calibration.sh"],
         zip_safe=False,
         distclass=BinaryDistribution,
     )
