@@ -25,6 +25,15 @@ namespace deep_ep {
 namespace internode {
 
 #if !defined(FORCE_DUSHMEM_API) && !defined(ROCM_DISABLE_CTX)
+__device__ __forceinline__ void drain_and_destroy_rdma_ctx(shmem_ctx_t *ctx) {
+    // Wait for every warp to post its final head/tail update before draining the shared context.
+    __syncthreads();
+    if (threadIdx.x == 0)
+        shmem_ctx_quiet(*ctx);
+    __syncthreads();
+    shmem_wg_ctx_destroy(ctx);
+}
+
 __device__ __forceinline__ void update_remote_rdma_counter(shmem_ctx_t ctx, bool rdma_atomic_set,
                                                            uint64_t *remote_counter,
                                                            uint64_t delta, uint64_t cumulative,
@@ -436,12 +445,9 @@ dispatch(int4 *recv_x, float *recv_x_scales, int64_t *recv_topk_idx, float *recv
         kRDMASenderCoordinator,
         kRDMAAndNVLForwarder,
         kForwarderCoordinator,
-        kNVLReceivers
+        kNVLReceivers,
+        kIdle
     };
-#if !defined(FORCE_DUSHMEM_API) && !defined(ROCM_DISABLE_CTX)
-    __shared__ shmem_ctx_t ctx;
-    shmem_wg_ctx_create(&ctx);
-#endif
 
     const auto sm_id       = static_cast<int>(blockIdx.x);
     const auto num_threads = static_cast<int>(blockDim.x), num_warps = num_threads / kWarpSize;
@@ -453,13 +459,15 @@ dispatch(int4 *recv_x, float *recv_x_scales, int64_t *recv_topk_idx, float *recv
     EP_STATIC_ASSERT(NUM_MAX_NVL_PEERS * sizeof(bool) == sizeof(uint64_t), "Invalid number of NVL peers");
     EP_DEVICE_ASSERT(num_warps == 1 + NUM_MAX_NVL_PEERS);
 
+    const bool is_sender_block = sm_id % NUM_INTERNODE_DISPATCH_BLOCKS_PER_CHANNEL == 0;
     const auto role_meta = [=]() -> std::pair<WarpRole, int> {
-        if (sm_id % NUM_INTERNODE_DISPATCH_BLOCKS_PER_CHANNEL == 0) {
+        if (is_sender_block) {
             if(warp_id < kNumDispatchRDMASenderWarps) {
                 return {WarpRole::kRDMASender, -1};
             } else if(warp_id == kNumDispatchRDMASenderWarps) {
                 return {WarpRole::kRDMASenderCoordinator, -1};
             }
+            return {WarpRole::kIdle, -1};
         } else if (sm_id % NUM_INTERNODE_DISPATCH_BLOCKS_PER_CHANNEL == 1) {
             if(warp_id < NUM_MAX_NVL_PEERS) {
                 return {WarpRole::kRDMAAndNVLForwarder, (warp_id + channel_id) % NUM_MAX_NVL_PEERS};
@@ -473,6 +481,15 @@ dispatch(int4 *recv_x, float *recv_x_scales, int64_t *recv_topk_idx, float *recv
 
     auto warp_role = role_meta.first;
     auto target_rank = role_meta.second; // Not applicable for RDMA senders
+
+#if !defined(FORCE_DUSHMEM_API) && !defined(ROCM_DISABLE_CTX)
+    __shared__ shmem_ctx_t ctx;
+    const bool uses_rdma_ctx = warp_role != WarpRole::kNVLReceivers;
+    if (uses_rdma_ctx) {
+        shmem_wg_ctx_create(&ctx);
+        EP_DEVICE_ASSERT(shmem_ctx_is_valid(ctx));
+    }
+#endif
 
     // RDMA symmetric layout
     auto hidden_bytes             = hidden_int4 * sizeof(int4);
@@ -511,9 +528,9 @@ dispatch(int4 *recv_x, float *recv_x_scales, int64_t *recv_topk_idx, float *recv
     __shared__ volatile int forward_channel_head[NUM_MAX_NVL_PEERS][kNumRDMARanks];
     __shared__ volatile bool forward_channel_retired[NUM_MAX_NVL_PEERS];
 
-    // Place the main logic of your kernel here, using the parameters above.
-    if(warp_role == WarpRole::kRDMASender) {
-        int token_start_idx, token_end_idx;
+    // All warps in a sender block share metadata setup and the barrier; only sender warps copy tokens.
+    int token_start_idx, token_end_idx;
+    if (is_sender_block) {
         get_channel_task_range(num_tokens, num_channels, channel_id, token_start_idx, token_end_idx);
 
         EP_STATIC_ASSERT(kNumRDMARanks <= kWarpSize, "无效的RDMA秩数量");
@@ -526,7 +543,7 @@ dispatch(int4 *recv_x, float *recv_x_scales, int64_t *recv_topk_idx, float *recv
         }
 
         EP_STATIC_ASSERT(NUM_MAX_NVL_PEERS * 2 + 2 <= kWarpSize, "无效的NVL对等体数量");
-        for(int dst_rdma_rank = warp_id; dst_rdma_rank < kNumRDMARanks; dst_rdma_rank += kNumDispatchRDMASenderWarps) {
+        for(int dst_rdma_rank = warp_id; dst_rdma_rank < kNumRDMARanks; dst_rdma_rank += num_warps) {
             auto dst_ptr = dst_rdma_rank == rdma_rank ? rdma_channel_meta.recv_buffer(dst_rdma_rank) : rdma_channel_meta.send_buffer(dst_rdma_rank);
             if (lane_id < NUM_MAX_NVL_PEERS) {
                 dst_ptr[lane_id] = -(channel_id == 0 ? 0 : gbl_channel_prefix_matrix[(dst_rdma_rank * NUM_MAX_NVL_PEERS + lane_id) * num_channels + channel_id - 1]) - 1;
@@ -556,10 +573,10 @@ dispatch(int4 *recv_x, float *recv_x_scales, int64_t *recv_topk_idx, float *recv
 #else
         shmem_fence();
 #endif
-
-        // sync_rdma_sender_smem();
         __syncthreads();
+    }
 
+    if(warp_role == WarpRole::kRDMASender) {
         int64_t token_idx;
         int cached_rdma_channel_head = 0, last_rdma_tail_idx = -1;
         auto send_buffer = lane_id == rdma_rank ? rdma_channel_data.recv_buffer(lane_id) : rdma_channel_data.send_buffer(lane_id);
@@ -669,13 +686,7 @@ dispatch(int4 *recv_x, float *recv_x_scales, int64_t *recv_topk_idx, float *recv
             rdma_send_next_token_idx += 1;
         }
     } else if(warp_role == WarpRole::kRDMASenderCoordinator) {
-        if(warp_id > kNumDispatchRDMASenderWarps) {
-            return;
-        }
         EP_DEVICE_ASSERT(num_max_rdma_chunked_recv_tokens % num_max_rdma_chunked_send_tokens == 0);
-
-        // sync_rdma_sender_smem();
-        __syncthreads();
 
         int num_tokens_to_send = 0;
         if(lane_id < kNumRDMARanks) {
@@ -902,10 +913,6 @@ dispatch(int4 *recv_x, float *recv_x_scales, int64_t *recv_topk_idx, float *recv
             forward_channel_retired[dst_nvl_rank] = true;
         }
     } else if(warp_role == WarpRole::kForwarderCoordinator) {
-        // Extra warps for forwarder coordinator should exit directly
-        if (warp_id > NUM_MAX_NVL_PEERS)
-            return;
-
         EP_STATIC_ASSERT(kNumRDMARanks <= kWarpSize, "无效的RDMA对等体数量");
         EP_STATIC_ASSERT(NUM_MAX_NVL_PEERS <= kWarpSize, "无效的NVL对等体数量");
 #pragma unroll
@@ -1031,7 +1038,8 @@ dispatch(int4 *recv_x, float *recv_x_scales, int64_t *recv_topk_idx, float *recv
         } // while(num_tokens_to_recv > 0)
     }
 #if !defined(FORCE_DUSHMEM_API) && !defined(ROCM_DISABLE_CTX)
-    shmem_wg_ctx_destroy(&ctx);
+    if (uses_rdma_ctx)
+        drain_and_destroy_rdma_ctx(&ctx);
 #endif
 }
 
@@ -1314,10 +1322,6 @@ combine(int4 *combined_x, float *combined_topk_weights, const bool *is_combined_
         kRDMACoordinator,
         kNVLCoordinator
     };
-#if !defined(FORCE_DUSHMEM_API) && !defined(ROCM_DISABLE_CTX)
-    __shared__ shmem_ctx_t ctx;
-    shmem_wg_ctx_create(&ctx);
-#endif
     EP_STATIC_ASSERT(kNumCombineForwarderWarps <= kWarpSize, "Invalid number of forwarder warps");
 
     const auto sm_id       = static_cast<int>(blockIdx.x);
@@ -1351,6 +1355,15 @@ combine(int4 *combined_x, float *combined_topk_weights, const bool *is_combined_
 
     auto warp_role = role_meta.first;
     auto target_rank = role_meta.second; // Not applicable for RDMA senders
+
+#if !defined(FORCE_DUSHMEM_API) && !defined(ROCM_DISABLE_CTX)
+    __shared__ shmem_ctx_t ctx;
+    const bool uses_rdma_ctx = warp_role != WarpRole::kNVLSender;
+    if (uses_rdma_ctx) {
+        shmem_wg_ctx_create(&ctx);
+        EP_DEVICE_ASSERT(shmem_ctx_is_valid(ctx));
+    }
+#endif
 
     EP_DEVICE_ASSERT(num_warps == NUM_MAX_NVL_PEERS + 1);
     auto num_max_nvl_chunked_recv_tokens_per_rdma = num_max_nvl_chunked_recv_tokens / kNumRDMARanks;
@@ -1474,9 +1487,8 @@ combine(int4 *combined_x, float *combined_topk_weights, const bool *is_combined_
             }
         }
     } else {
-        if(warp_id > kNumForwarders) {
-            return;
-        }
+        // The host launch requires at least NUM_MAX_NVL_PEERS forwarder warps.
+        EP_DEVICE_ASSERT(warp_id <= kNumForwarders);
 
         // Combiners and coordinators
         // RDMA symmetric layout
@@ -1834,7 +1846,8 @@ combine(int4 *combined_x, float *combined_topk_weights, const bool *is_combined_
         }
     }
 #if !defined(FORCE_DUSHMEM_API) && !defined(ROCM_DISABLE_CTX)
-    shmem_wg_ctx_destroy(&ctx);
+    if (uses_rdma_ctx)
+        drain_and_destroy_rdma_ctx(&ctx);
 #endif
 }
 
