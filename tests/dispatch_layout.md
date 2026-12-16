@@ -16,10 +16,11 @@ with `previous_event` or `async_finish` for communication-stream handoffs.
 
 The out API requires one ordinary IPC group (at most eight ranks, normal MNVL
 off) and `nrdma=None`. The allocating API keeps the legacy kernel for standard
-internode and normal MNVL layouts, including small asynchronous calls. Both
-APIs reject incompatible low-latency IPC group widths before launch: the legacy
-RDMA kernel counts groups of eight, not groups of arbitrary width. This does
-not change the low-latency dispatch/combine APIs.
+internode and normal MNVL layouts, including small asynchronous calls. Normal
+MNVL produces no RDMA counts, so its layout does not require the low-latency
+IPC group to span all ranks. Outside normal MNVL, incompatible low-latency IPC
+widths are rejected because the legacy RDMA kernel counts groups of eight.
+This does not change the low-latency dispatch/combine APIs.
 
 Both APIs require `num_experts` to be divisible by the group size. Eligible
 intranode calls use the histogram by default. Set `DEEP_EP_DISABLE_LAYOUT_OPT=1`
@@ -31,8 +32,11 @@ methods pass `buffer.use_layout_opt` to the runtime on each call. Direct runtime
 calls default to `use_layout_opt=True` when the argument is omitted.
 
 The intranode histogram covers up to 4096 evenly partitioned experts. Larger
-layouts use the legacy kernel. A single block needs no scratch. For multiple
-blocks, one 64-bit slot per expert and per rank packs
+layouts use the legacy kernel. On the `comm_stream` path (`async_finish=True`,
+`previous_event`, or `allocate_on_comm_stream=True`), `get_dispatch_layout` uses
+the histogram only for `num_tokens <= 256` (single block, no scratch) and falls
+back to the legacy kernel for larger token counts. For multiple blocks on the
+current stream, one 64-bit slot per expert and per rank packs
 the arrival count and the sum. In EP2 with 256 experts this is 2064 bytes per
 active workspace. Each slot resets on its last contribution. The Buffer caches
 one workspace keyed by stream and capture ID; a new graph initializes its own
@@ -40,7 +44,7 @@ workspace, so independent graphs and eager calls do not share counters.
 
 ## Reproduction
 
-Build the parent of this commit and this commit separately for the same target
+Build the baseline (`408affa`) and the optimized version separately for the same target
 and rocSHMEM revision. Run the benchmark with the same test script and change
 `PYTHONPATH` to the **parent** of each built `deep_ep` package. The script prints
 its import path. Disable any application-level layout monkey patch.

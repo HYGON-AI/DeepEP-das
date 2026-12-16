@@ -99,7 +99,93 @@ def check_topology_guards():
                 assert torch.cuda.current_stream() == stream
         finally:
             buf.runtime.destroy()
+
+    # Normal MNVL always has num_rdma_ranks == 1 and emits no RDMA counts, so
+    # combining it with low_latency_mode must not be rejected when layered_nvl_peers != num_ranks.
+    hybrid_cases = [
+        (8, {'ROCSHMEM_IPC_MNVL': '1', 'ROCSHMEM_IPC_MNVL_NPES': '4'}),
+        (16, {'ROCSHMEM_IPC_MNVL': '1', 'ROCSHMEM_IPC_MNVL_NPES': '4'}),
+        (32, {'ROCSHMEM_IPC_MNVL': '1', 'ROCSHMEM_IPC_MNVL_NPES': '16'}),
+        (40, {'ROCSHMEM_IPC_MNVL': '1', 'ROCSHMEM_IPC_MNVL_NPES': '4'}),
+        # Runtime only: Buffer.__init__ rejects EP40 because 40 is not divisible by 32.
+        (40, {'ROCSHMEM_IPC_MNVL': '1', 'ROCSHMEM_IPC_MNVL_NPES': '32'}),
+        (16, {'ROCSHMEM_IPC_MNVL': '0'}),
+        (32, {'ROCSHMEM_IPC_MNVL': '0'}),
+        (40, {'ROCSHMEM_IPC_MNVL': '0'}),
+    ]
+    for ranks, env in hybrid_cases:
+        with patch.dict(os.environ, env):
+            buf = make_buffer(ranks, mnvl=True, low_latency=True)
+        try:
+            experts = ranks * 8
+            idx = torch.randint(-1, experts, (64, 8), device='cuda')
+            expected = reference(idx, ranks, experts, False)
+            actual = buf.get_dispatch_layout(idx, experts)
+            check(actual[:4], expected)
+            async_res = buf.get_dispatch_layout(idx, experts, async_finish=True)
+            async_res[-1].current_stream_wait()
+            check(async_res[:4], expected)
+            with TestCase().assertRaisesRegex(RuntimeError, 'intranode'):
+                buf.get_dispatch_layout_out(idx, experts, *actual[:4])
+        finally:
+            buf.runtime.destroy()
     print('PASS: variable IPC guards', flush=True)
+
+
+def check_disable_opt():
+    with patch.dict(os.environ, DEEP_EP_DISABLE_LAYOUT_OPT='1'):
+        buf = make_buffer(2)
+        assert buf.use_layout_opt is False
+        try:
+            for tokens in (0, 128, 3200):
+                ids = torch.randint(-1, 256, (tokens, 8), device='cuda')
+                expected = reference(ids, 2, 256, False)
+                actual = buf.get_dispatch_layout(ids, 256)
+                check(actual[:4], expected)
+                async_res = buf.get_dispatch_layout(ids, 256, async_finish=True)
+                async_res[-1].current_stream_wait()
+                check(async_res[:4], expected)
+                for out in actual[:4]:
+                    if out is not None:
+                        out.fill_(1)
+                buf.get_dispatch_layout_out(ids, 256, *actual[:4])
+                check(actual[:4], expected)
+            with TestCase().assertRaisesRegex(RuntimeError, 'divisible'):
+                buf.get_dispatch_layout(ids, 255)
+            # Runtime toggling on an existing Buffer.
+            for enabled in (True, False):
+                buf.use_layout_opt = enabled
+                ids = torch.randint(-1, 256, (512, 8), device='cuda')
+                expected = reference(ids, 2, 256, False)
+                actual = buf.get_dispatch_layout(ids, 256)
+                check(actual[:4], expected)
+                for out in actual[:4]:
+                    if out is not None:
+                        out.fill_(1)
+                buf.get_dispatch_layout_out(ids, 256, *actual[:4])
+                check(actual[:4], expected)
+        finally:
+            buf.runtime.destroy()
+
+        # Topology checks must still apply when layout optimization is disabled.
+        internode_buf = make_buffer(16)
+        try:
+            ids = torch.randint(128, (32, 8), device='cuda')
+            actual = internode_buf.get_dispatch_layout(ids, 128)
+            with TestCase().assertRaisesRegex(RuntimeError, 'intranode'):
+                internode_buf.get_dispatch_layout_out(ids, 128, *actual[:4])
+        finally:
+            internode_buf.runtime.destroy()
+
+        with patch.dict(os.environ, ROCSHMEM_IPC_MNVL='1', ROCSHMEM_IPC_MNVL_NPES='4'):
+            var_buf = make_buffer(8, low_latency=True)
+        try:
+            ids = torch.randint(64, (32, 8), device='cuda')
+            with TestCase().assertRaisesRegex(RuntimeError, 'variable IPC'):
+                var_buf.get_dispatch_layout(ids, 64)
+        finally:
+            var_buf.runtime.destroy()
+    print('PASS: DEEP_EP_DISABLE_LAYOUT_OPT', flush=True)
 
 
 def check_streams(buf):
@@ -113,11 +199,14 @@ def check_streams(buf):
     with TestCase().assertRaisesRegex(RuntimeError, 'divisible'):
         buf.get_dispatch_layout_out(idx, 255, outputs[0], None, outputs[2][:255], outputs[3])
 
-    for async_finish, previous, allocate in [(True, False, False), (True, True, True), (False, True, False)]:
-        result = buf.get_dispatch_layout(idx, 256, buf.capture() if previous else None, async_finish, allocate)
-        if async_finish:
-            result[-1].current_stream_wait()
-        check(result[:4], expected)
+    # Cover both comm_stream histogram (<= 256 tokens) and legacy fallback (> 256 tokens).
+    for sample in (idx[:128], idx[:256], idx[:257], idx):
+        sample_ref = reference(sample, 2, 256, False)
+        for async_finish, previous, allocate in [(True, False, False), (True, True, True), (False, True, False)]:
+            result = buf.get_dispatch_layout(sample, 256, buf.capture() if previous else None, async_finish, allocate)
+            if async_finish:
+                result[-1].current_stream_wait()
+            check(result[:4], sample_ref)
 
     streams = [torch.cuda.Stream(), torch.cuda.Stream()]
     pending = []
@@ -193,6 +282,7 @@ def test_dispatch_layout():
         finally:
             buf.runtime.destroy()
     check_topology_guards()
+    check_disable_opt()
 
 
 if __name__ == '__main__':

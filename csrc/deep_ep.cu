@@ -574,13 +574,16 @@ Buffer::get_dispatch_layout(const torch::Tensor &topk_idx, int num_experts,
 
     // The legacy RDMA kernel also groups ranks in fixed blocks of eight. A
     // different IPC width can make its output larger than the allocated tensor.
-    EP_HOST_ASSERT((!low_latency_mode || layered_nvl_peers == (normal_mnnvl ? num_ranks : std::min(num_ranks, NUM_MAX_NVL_PEERS))) &&
+    // Normal MNVL always uses a single RDMA rank with no RDMA count output.
+    EP_HOST_ASSERT((normal_mnnvl || !low_latency_mode ||
+                    layered_nvl_peers == std::min(num_ranks, NUM_MAX_NVL_PEERS)) &&
                    "get_dispatch_layout does not support variable IPC groups");
     const bool allow_histogram = use_layout_opt && is_intranode_layout();
 
     // A synchronous call has no work to overlap. Keep it on the caller's
     // stream, avoiding two event hand-offs. Explicit dependencies and async
-    // calls retain the original communication-stream path below.
+    // calls retain the original communication-stream path below (without
+    // scratch, so num_tokens > kHistogramThreads falls back to the legacy kernel).
     if (allow_histogram && !previous_event && !async && !allocate_on_comm_stream &&
         layout::use_histogram(num_ranks, num_experts)) {
         const auto opts = topk_idx.options().dtype(torch::kInt32);

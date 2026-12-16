@@ -4,14 +4,16 @@
 
 ### Intranode dispatch layout
 
-Initial commit: `54b44e4` - `perf(layout): optimize intranode dispatch layout with IPC guards`.
-
 #### Changed
 
 - `Buffer.get_dispatch_layout()` keeps its Python signature and return values. Eligible
   intranode calls use the single-pass HIP kernel `layout_histogram` by default for up to
-  4,096 experts. The synchronous fast path runs on the current stream. Standard
-  internode and normal MNVL layouts keep the legacy kernel.
+  4,096 experts. The synchronous fast path runs on the current stream; calls with
+  `async_finish=True`, `previous_event`, or `allocate_on_comm_stream=True` run on
+  `comm_stream` and use `layout_histogram` only for `num_tokens <= 256` (larger inputs
+  fall back to the legacy kernel). Standard internode and normal MNVL layouts keep the
+  legacy kernel. Normal MNVL no longer rejects `get_dispatch_layout()` when the
+  low-latency IPC group is smaller than the full rank group.
 - Both layout APIs now reject `num_experts` values that are not positive multiples of
   the group size. They also reject incompatible variable-width IPC groups before launch.
 
