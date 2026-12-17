@@ -4,7 +4,8 @@
 import torch
 
 from .utils import EventOverlap
-from .buffer import Buffer
+from .rdma_bytes import RDMABytes
+from .buffer import Buffer, Config
 from .low_latency_policy import (
     LowLatencyDemandClass,
     LowLatencyDemandHint,
@@ -14,6 +15,3 @@ from .low_latency_policy import (
     choose_low_latency_route,
     select_low_latency_route,
 )
-
-# noinspection PyUnresolvedReferences
-from .deep_ep_cpp import Config #, topk_idx_t

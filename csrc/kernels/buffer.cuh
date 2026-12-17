@@ -114,11 +114,15 @@ public:
         num_bytes = num_elems * static_cast<int64_t>(sizeof(dtype_t));
 
         int64_t per_channel_bytes = num_bytes * num_ranks;
-        total_bytes               = per_channel_bytes * num_sms * (static_cast<int64_t>(kDecoupled) + 1);
-        send_ptr                  = reinterpret_cast<uint8_t *>(gbl_ptr_hdp) + per_channel_bytes * sm_id;
-        recv_ptr = reinterpret_cast<uint8_t *>(gbl_ptr) + per_channel_bytes * (static_cast<int64_t>(sm_id) + num_sms);
-        gbl_ptr_hdp  = reinterpret_cast<uint8_t *>(gbl_ptr_hdp) + total_bytes;
-        gbl_ptr  = reinterpret_cast<uint8_t *>(gbl_ptr) + total_bytes;
+        // Compact layout: send lives only in the HDP heap and recv only in the
+        // XDP heap. Both bases advance by the same amount, so offsets stay
+        // aligned across the two heaps, but neither heap reserves the unused
+        // half of the old decoupled (send+recv) layout.
+        total_bytes = per_channel_bytes * num_sms;
+        send_ptr    = reinterpret_cast<uint8_t *>(gbl_ptr_hdp) + per_channel_bytes * sm_id;
+        recv_ptr    = reinterpret_cast<uint8_t *>(gbl_ptr) + per_channel_bytes * sm_id;
+        gbl_ptr_hdp = reinterpret_cast<uint8_t *>(gbl_ptr_hdp) + total_bytes;
+        gbl_ptr     = reinterpret_cast<uint8_t *>(gbl_ptr) + total_bytes;
     }
 
     __device__ __forceinline__ dtype_t *send_buffer(int64_t idx = 0) {
