@@ -1,0 +1,203 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+---
+
+name: Release PyPI (HCU)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+  checks: read
+
+env:
+  PYPI_URL: ${{ vars.PYPI_URL }}
+  RESOURCE_SERVER_URL: ${{ vars.RESOURCE_SERVER_URL }}
+
+jobs:
+  compile:
+    name: ${{ matrix.build_variant }} (dtk${{ matrix.dtk_version }}, torch${{ matrix.torch_version }})
+    concurrency:
+      group: release-hcu-${{ github.ref }}-${{ matrix.build_variant }}-dtk${{ matrix.dtk_version }}-torch${{ matrix.torch_version }}
+      cancel-in-progress: true
+    runs-on: hygon-build
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 与内网 ci-release 分支的打包矩阵保持一致。
+          - build_variant: standard
+            dtk_version: "26.10"
+            dtk_ver: "2610"
+            os: rockylinux8.6
+            py_version: "3.12"
+            torch_version: "2.11.0"
+            image_suffix: ""
+          - build_variant: standard
+            dtk_version: "26.10"
+            dtk_ver: "2610"
+            os: rockylinux8.6
+            py_version: "3.12"
+            torch_version: "2.13.0"
+            image_suffix: ""
+          - build_variant: standard
+            dtk_version: "26.04"
+            dtk_ver: "2604"
+            os: rockylinux8.6
+            py_version: "3.10"
+            torch_version: "2.11.0"
+            image_suffix: ""
+          - build_variant: shca
+            dtk_version: "26.10"
+            dtk_ver: "2610"
+            os: ubuntu22.04
+            py_version: "3.12"
+            torch_version: "2.11.0"
+            image_suffix: "-sf_b075"
+          - build_variant: shca
+            dtk_version: "26.10"
+            dtk_ver: "2610"
+            os: ubuntu22.04
+            py_version: "3.12"
+            torch_version: "2.13.0"
+            image_suffix: "-sf_b075"
+          - build_variant: shca
+            dtk_version: "26.04"
+            dtk_ver: "2604"
+            os: ubuntu22.04
+            py_version: "3.10"
+            torch_version: "2.11.0"
+            image_suffix: "-sf_b075"
+    env:
+      BUILD_VARIANT: ${{ matrix.build_variant }}
+      DTK_VERSION: ${{ matrix.dtk_version }}
+      DTK_VER: ${{ matrix.dtk_ver }}
+      TORCH_VERSION: ${{ matrix.torch_version }}
+    container:
+      # DTK 基础镜像自带 /opt/dtk；设备和共享内存由 ARC job 模板注入。
+      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ matrix.dtk_version }}-${{ matrix.os }}-py${{ matrix.py_version }}${{ matrix.image_suffix }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: 配置内网 pip 源
+        shell: bash
+        run: |
+          pypi_url="${PYPI_URL%/}"
+          trusted_host="${pypi_url#*://}"
+          trusted_host="${trusted_host%%/*}"
+          {
+            echo "PIP_INDEX_URL=${pypi_url}/nightly/dtk${DTK_VERSION//./}/+simple/"
+            echo "PIP_TRUSTED_HOST=${trusted_host}"
+          } >> "${GITHUB_ENV}"
+
+      - name: 检出 rocSHMEM 子模块
+        shell: bash
+        run: |
+          set -euo pipefail
+          url="$(git config -f .gitmodules --get submodule.third-party/rocshmem.url)"
+          if [[ "${url}" != "https://github.com/HYGON-AI/rocSHMEM-das.git" ]]; then
+            echo "unexpected rocSHMEM submodule URL: ${url}" >&2
+            exit 1
+          fi
+          git submodule update --init --recursive -- third-party/rocshmem
+
+      - name: 安装构建依赖
+        shell: bash
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          source /opt/dtk/env.sh
+          python3 -m pip install --no-cache-dir \
+            "torch==${TORCH_VERSION}" \
+            pyyaml hypothesis ninja monkeytype wheel setuptools \
+            "patchelf==0.14.5" ciupload
+
+      - name: 准备网卡头文件
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${BUILD_VARIANT}" == "shca" ]]; then
+            exit 0
+          fi
+          [[ -n "${RESOURCE_SERVER_URL}" ]] || {
+            echo "RESOURCE_SERVER_URL is required to stage xsc/shca headers" >&2
+            exit 1
+          }
+          base="${RESOURCE_SERVER_URL%/}"
+          include_dir="/usr/include/infiniband"
+          mkdir -p "${include_dir}"
+          wget -q -P "${include_dir}/" \
+            "${base}/pkg/xsc/others/xscdv.h" \
+            "${base}/pkg/xsc/others/xsc_api.h" \
+            "${base}/pkg/xsc/others/xsc_user_ioctl_cmds.h" \
+            "${base}/pkg/xsc/others/xsc_user_ioctl_verbs.h" \
+            "${base}/pkg/shca/others/shca_dv.h" \
+            "${base}/pkg/shca/others/shca_types.h"
+
+      - name: 编译 wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          source /opt/dtk/env.sh
+          case "${BUILD_VARIANT}" in
+            standard) bash build.sh rocshmem BUILD_ALL_NIC=ON ;;
+            shca) bash build.sh rocshmem BUILD_SHCA=ON ;;
+            *)
+              echo "unknown build variant: ${BUILD_VARIANT}" >&2
+              exit 1
+              ;;
+          esac
+          ls -lh dist/*.whl
+
+      - name: CIUpload REPAIR
+        shell: bash
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          source /opt/dtk/env.sh
+          CIUpload REPAIR \
+            --dtk_version "${DTK_VER}" \
+            --torch_version "${TORCH_VERSION}" \
+            --git_commit "$(git rev-parse --short=6 HEAD)" \
+            --outputdir output \
+            -f dist/*.whl
+
+      - name: CIUpload NIGHTLY
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PYPI_PASSWORD: ${{ secrets.PYPI_PASSWORD }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          source /opt/dtk/env.sh
+          CIUpload NIGHTLY \
+            --devpi_url "${PYPI_URL}" \
+            --password "${PYPI_PASSWORD}" \
+            --dtk_version "${DTK_VER}" \
+            -f output/*.whl \
+            --record
+
+      - name: 归档 wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: deepep-${{ matrix.build_variant }}-dtk${{ matrix.dtk_version }}-torch${{ matrix.torch_version }}-py${{ matrix.py_version }}
+          path: output/*.whl
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 清理 workspace
+        if: always()
+        run: rm -rf "${GITHUB_WORKSPACE}"/* "${GITHUB_WORKSPACE}"/.[!.]* || true

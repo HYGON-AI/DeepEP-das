@@ -3,3 +3,6 @@ self-hosted-runner:
   labels:
     - ci
     - bw1100
+    - hygon-cpu
+    - hygon-build
+    - hygon-bw1100-8card
