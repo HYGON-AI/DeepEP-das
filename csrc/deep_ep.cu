@@ -169,8 +169,8 @@ Buffer::Buffer(int rank, int num_ranks, int64_t num_nvl_bytes, int64_t num_rdma_
                        (normal_mnnvl or num_ranks <= NUM_MAX_NVL_PEERS * NUM_MAX_RDMA_PEERS or low_latency_mode));
     const int nvl_peer_width = low_latency_mode ? layered_nvl_peers : NUM_MAX_NVL_PEERS;
     EP_HOST_ASSERT(normal_mnnvl or num_ranks < nvl_peer_width or num_ranks % nvl_peer_width == 0);
-    EP_HOST_ASSERT(not (low_latency_mode and enable_ll_layered_opt and num_ranks <= layered_nvl_peers) &&
-                   "layered low-latency requires more than one IPC peer group");
+    EP_HOST_ASSERT(not (low_latency_mode and enable_ll_layered_opt and num_ranks < layered_nvl_peers) &&
+                   "layered low-latency requires num_ranks >= layered_nvl_peers");
     EP_HOST_ASSERT(not normal_mnnvl or num_ranks == 2 or num_ranks == 4 or num_ranks == 8 or
                    num_ranks == 16 or num_ranks == 32 or num_ranks == 40);
     if (num_rdma_bytes > 0 and not normal_mnnvl)
@@ -491,6 +491,7 @@ void Buffer::sync(const std::vector<int>                                &device_
                 if (i < layered_nvl_peers && peer_rank < num_ranks) {
                     nvl_buffer_ptrs[i] = internode::ptr(rdma_buffer_ptr, peer_rank);
                     nvl_buffer_ptrs[hdp_offset + i] = internode::ptr_hdp(rdma_buffer_ptr_hdp, peer_rank);
+                    EP_HOST_ASSERT(nvl_buffer_ptrs[i] != nullptr && nvl_buffer_ptrs[hdp_offset + i] != nullptr);
                 }
             }
             CUDA_CHECK(hipMalloc(reinterpret_cast<void**>(&nvl_buffer_ptrs_gpu),
