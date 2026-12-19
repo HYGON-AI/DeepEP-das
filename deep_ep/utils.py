@@ -77,7 +77,7 @@ def check_nvlink_connections(group: dist.ProcessGroup):
 
 _ROCSHMEM_DEFAULT_HEAP_SIZE = 1 << 29
 _ROCSHMEM_ALLOCATOR_ALIGNMENT = 128
-_ROCSHMEM_INTERNAL_HEAP_OVERHEAD = 1 << 27
+_ROCSHMEM_INTERNAL_HEAP_OVERHEAD = 1 << 26
 
 def _get_rocshmem_heap_size(num_rdma_bytes: int) -> int:
     required_size = num_rdma_bytes + _ROCSHMEM_INTERNAL_HEAP_OVERHEAD
