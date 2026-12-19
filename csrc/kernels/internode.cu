@@ -93,6 +93,8 @@ __host__ __device__ __forceinline__ int get_num_bytes_per_rdma_token(int hidden_
                                   num_topk_weights * sizeof(float), sizeof(int4)));
 }
 
+constexpr int kNumRDMAChannelMetaInts = ((NUM_MAX_NVL_PEERS * 2 + 2 + 31) / 32) * 32;
+
 __host__ __device__ __forceinline__ std::pair<int, int>
 get_rdma_clean_meta(int hidden_int4, int num_scales, int num_topk_idx, int num_topk_weights,
                     int num_rdma_ranks, int num_rdma_recv_buffer_tokens, int num_channels) {
@@ -100,7 +102,7 @@ get_rdma_clean_meta(int hidden_int4, int num_scales, int num_topk_idx, int num_t
     // Return `int32_t` offset and count to clean
     return {(get_num_bytes_per_rdma_token(hidden_int4, num_scales, num_topk_idx, num_topk_weights) *
            num_rdma_recv_buffer_tokens * num_rdma_ranks * 2 * num_channels) / sizeof(int),
-           (NUM_MAX_NVL_PEERS * 2 + 4) * num_rdma_ranks * 2 * num_channels};
+           (kNumRDMAChannelMetaInts + 2) * num_rdma_ranks * 2 * num_channels};
 }
 
 __host__ __device__ __forceinline__ std::pair<int, int>
@@ -495,7 +497,7 @@ dispatch(int4 *recv_x, float *recv_x_scales, int64_t *recv_topk_idx, float *recv
     auto hidden_bytes             = hidden_int4 * sizeof(int4);
     auto num_bytes_per_rdma_token = get_num_bytes_per_rdma_token(hidden_int4, num_scales, num_topk, num_topk);
     auto rdma_channel_data = SymBuffer_XDP<int8_t>(rdma_buffer_ptr, rdma_buffer_ptr_hdp, num_max_rdma_chunked_recv_tokens * num_bytes_per_rdma_token, kNumRDMARanks, channel_id, num_channels);
-    auto rdma_channel_meta = SymBuffer_XDP<int>(rdma_buffer_ptr, rdma_buffer_ptr_hdp, NUM_MAX_NVL_PEERS * 2 + 2, kNumRDMARanks, channel_id, num_channels);
+    auto rdma_channel_meta = SymBuffer_XDP<int>(rdma_buffer_ptr, rdma_buffer_ptr_hdp, kNumRDMAChannelMetaInts, kNumRDMARanks, channel_id, num_channels);
     auto rdma_channel_head = SymBuffer<uint64_t, false>(rdma_buffer_ptr, rdma_buffer_ptr_hdp, 1, kNumRDMARanks, channel_id, num_channels);
     auto rdma_channel_tail = SymBuffer<uint64_t, false>(rdma_buffer_ptr, rdma_buffer_ptr_hdp, 1, kNumRDMARanks, channel_id, num_channels);
 
@@ -555,6 +557,7 @@ dispatch(int4 *recv_x, float *recv_x_scales, int64_t *recv_topk_idx, float *recv
                 dst_ptr[lane_id] = -rdma_channel_prefix_matrix[dst_rdma_rank * num_channels + channel_id] - 1;
             }
 
+            __threadfence_system();
             syncwarp();
             if (dst_rdma_rank != rdma_rank) {
 #if !defined(FORCE_DUSHMEM_API) && !defined(ROCM_DISABLE_CTX)
@@ -1368,11 +1371,9 @@ combine(int4 *combined_x, float *combined_topk_weights, const bool *is_combined_
     EP_DEVICE_ASSERT(num_warps == NUM_MAX_NVL_PEERS + 1);
     auto num_max_nvl_chunked_recv_tokens_per_rdma = num_max_nvl_chunked_recv_tokens / kNumRDMARanks;
 
-    // This approach is designed to sync multiple warps in a loop
-    constexpr int num_sync_large_iteration = 64;
-    constexpr int rdma_warp_counters = kNumRDMARanks * num_sync_large_iteration;
-    __shared__ volatile int sync_large_warp_counters[2 * rdma_warp_counters];
-    for (int i = thread_id; i < 2 * rdma_warp_counters; i += num_threads) {
+    // Monotonic per-(dst_rdma_rank, mode) warp-group barrier counters (reset-free, wrap-free)
+    __shared__ int sync_large_warp_counters[2 * kNumRDMARanks];
+    for (int i = thread_id; i < 2 * kNumRDMARanks; i += num_threads) {
         sync_large_warp_counters[i] = 0;
     }
     __syncthreads();
@@ -1531,33 +1532,31 @@ combine(int4 *combined_x, float *combined_topk_weights, const bool *is_combined_
             //         syncwarp();
             //     }
             // };
-            auto sync_large_warp = [=](const int iter, const int mode) {
+            auto sync_large_warp = [&](const int chunk_iter, const int mode) {
                 if (kNumWarpsPerForwarder == 1) {
+                    if (mode == 1) __threadfence_system();
                     syncwarp();
                 } else {
-                        // LDS index to store for sync
-                        int lds_dst_rdma_rank = dst_rdma_rank + (iter % num_sync_large_iteration) * kNumRDMARanks + mode * rdma_warp_counters;
-                        //reset index in the LDS to avoid race condition due to warp scheduling
-                        int reset_idx =         dst_rdma_rank + ((iter + num_sync_large_iteration/2) % num_sync_large_iteration) * kNumRDMARanks + mode * rdma_warp_counters;
+                    const int idx = dst_rdma_rank + mode * kNumRDMARanks;
+                    const int target = (chunk_iter + 1) * kNumWarpsPerForwarder;
+                    if (mode == 1) __threadfence_system();
+                    syncwarp();
+                    if (lane_id == 0) {
+                        __hip_atomic_fetch_add(&sync_large_warp_counters[idx], 1,
+                                               __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_WORKGROUP);
                         auto start_time = wall_clock64();
-                        if (lane_id == 0){
-                            volatile int ret = atomicAdd((int*)&sync_large_warp_counters[lds_dst_rdma_rank], 1);
-                        }
-                        syncwarp();
-                        //The while(...) loop polls the counter until all warps have arrived
-                        if (lane_id == 0){
-                            while (sync_large_warp_counters[lds_dst_rdma_rank] < (kNumWarpsPerForwarder)){
-                                if (wall_clock64() - start_time > NUM_TIMEOUT_CYCLES) {
-                                    printf("DeepEP combine sync timeout. current num_sync_large_iteration %d. double it.\n", num_sync_large_iteration );
-                                    trap();
-                                }
+                        while (__hip_atomic_load(&sync_large_warp_counters[idx],
+                                                 __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_WORKGROUP) < target) {
+                            if (wall_clock64() - start_time > NUM_TIMEOUT_CYCLES) {
+                                printf("DeepEP combine sync timeout, ch: %d, rdma: %d, nvl: %d, dst_rdma: %d, mode: %d, iter: %d, cur: %d, target: %d\n",
+                                       channel_id, rdma_rank, nvl_rank, dst_rdma_rank, mode, chunk_iter,
+                                       __hip_atomic_load(&sync_large_warp_counters[idx], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP),
+                                       target);
+                                trap();
                             }
                         }
-                        syncwarp();
-                        if (lane_id == 0 && sync_large_warp_counters[reset_idx] == kNumWarpsPerForwarder){
-                            sync_large_warp_counters[reset_idx] = 0;
-                        }
-                        syncwarp();
+                    }
+                    syncwarp();
                 }
             };
             EP_STATIC_ASSERT(kNumWarpsPerForwarder == 1 or kNumRDMARanks + 2 <= kNumCombineForwarderWarps, "Barriers are not enough");
@@ -1584,7 +1583,8 @@ combine(int4 *combined_x, float *combined_topk_weights, const bool *is_combined_
             combined_nvl_head += num_tokens_prefix * NUM_MAX_NVL_PEERS;
 
             // Iterate over all tokens and combine by chunks
-            for(int token_start_idx = 0; token_start_idx < num_tokens_to_combine; token_start_idx += num_max_rdma_chunked_send_tokens) {
+            int chunk_iter = 0;
+            for(int token_start_idx = 0; token_start_idx < num_tokens_to_combine; token_start_idx += num_max_rdma_chunked_send_tokens, ++chunk_iter) {
                 // Check destination queue emptiness, or wait a buffer to be released
                 auto token_end_idx      = min(token_start_idx + num_max_rdma_chunked_send_tokens, num_tokens_to_combine);
                 auto num_chunked_tokens = token_end_idx - token_start_idx;
@@ -1605,7 +1605,7 @@ combine(int4 *combined_x, float *combined_topk_weights, const bool *is_combined_
                     }
                 }
                 // sync_large_warp();
-                sync_large_warp(token_start_idx, 0);
+                sync_large_warp(chunk_iter, 0);
 
                 // Combine and write to the RDMA buffer
                 for(int token_idx = token_start_idx + sub_warp_id; token_idx < token_end_idx; token_idx += kNumWarpsPerForwarder) {
@@ -1648,7 +1648,7 @@ combine(int4 *combined_x, float *combined_topk_weights, const bool *is_combined_
                     }
                 }
                 // sync_large_warp();
-                sync_large_warp(token_start_idx, 1);
+                sync_large_warp(chunk_iter, 1);
 
                 // Issue RDMA send
                 if(sub_warp_id == kNumWarpsPerForwarder - 1) {

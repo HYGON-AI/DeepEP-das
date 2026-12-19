@@ -173,8 +173,9 @@ class Buffer:
             os.environ["DUSHMEM_MAX_TEAMS"] = "7"
             os.environ["DUSHMEM_DISABLE_NVLS"] = "1"
 
+            env_max_num_contexts = int(os.environ.get("ROCSHMEM_MAX_NUM_CONTEXTS", "").strip() or "0")
             ll_need_default = (num_qps_per_rank + 1) * self.group_size
-            ht_need_user_ctx = max(32, Buffer.num_sms)
+            ht_need_user_ctx = max(32, Buffer.num_sms, num_qps_per_rank, env_max_num_contexts)
             is_pure_ll = (self.num_nvl_bytes == 0 and low_latency_mode)
             is_pure_ht = (self.num_nvl_bytes > 0 and not low_latency_mode)
             if is_pure_ll:
@@ -187,6 +188,7 @@ class Buffer:
                 need_default = ll_need_default
                 need_user_ctx = ht_need_user_ctx
 
+            need_user_ctx = max(need_user_ctx, env_max_num_contexts)
             self.gda_num_qps_per_pe = max(int(os.environ.get('ROCSHMEM_GDA_NUM_QPS_PER_PE_DEFAULT_CTX', '0')), need_default)
             os.environ["ROCSHMEM_GDA_NUM_QPS_DEFAULT_CTX"] = str(self.gda_num_qps_per_pe)
             os.environ["ROCSHMEM_MAX_NUM_CONTEXTS"] = str(need_user_ctx)
