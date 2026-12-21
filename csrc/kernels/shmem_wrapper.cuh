@@ -176,11 +176,6 @@ __device__ inline int shmem_wg_ctx_create(shmem_ctx_t *ctx) {
     return rocshmem::rocshmem_wg_ctx_create(0, ctx);
 }
 
-// Only the creating thread receives the error code; the handle is shared by the whole block.
-__device__ inline bool shmem_ctx_is_valid(shmem_ctx_t ctx) {
-    return ctx != rocshmem::ROCSHMEM_CTX_INVALID;
-}
-
 __device__ inline void shmem_wg_ctx_destroy(shmem_ctx_t *ctx) {
     rocshmem::rocshmem_wg_ctx_destroy(ctx);
 }
