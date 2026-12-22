@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: MIT
 ---
 
-name: PR Test HCU
+name: PR Test (HCU)
 
 on:
+  # pull_request_target 在 base 仓库上下文运行，fork PR 才能读取仓库/组织变量。
   pull_request_target:
     branches:
       - main
@@ -12,211 +13,423 @@ on:
       - opened
       - synchronize
       - reopened
-      - ready_for_review
-  workflow_dispatch:
-    inputs:
-      ref:
-        description: Branch, tag, or commit to test
-        required: true
-        default: main
-        type: string
+      - labeled
 
 permissions:
   contents: read
 
 concurrency:
-  group: deepep-pr-hcu-${{ github.event.pull_request.number || inputs.ref || github.ref }}
+  group: pr-test-hcu-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 env:
-  PIP_INDEX_URL: http://10.16.1.201:9929/nightly/dtk2604/+simple/
-  PIP_TRUSTED_HOST: 10.16.1.201
-  CISMI_TIMEOUT: "3600"
-  CI: "false"
-  FREE_BUILD_DIR: "0"
+  PYPI_URL: ${{ vars.PYPI_URL }}
+  RESOURCE_SERVER_URL: ${{ vars.RESOURCE_SERVER_URL }}
 
 jobs:
-  authorize:
-    name: Authorize PR source
-    runs-on:
-      group: ci-general
-      labels: [self-hosted, ci, bw1100]
+  revoke:
+    name: revoke ready hcu
+    # 新提交 push 后自动撤销 ready hcu，要求维护者复审最新 commit 后重新打标签。
+    if: github.event.action == 'synchronize'
+    # 辅助 job，不需要卡；使用 CPU 池。
+    runs-on: hygon-cpu
     timeout-minutes: 5
-    outputs:
-      should_run: ${{ steps.authorize.outputs.should_run }}
-      controller_ref: ${{ steps.authorize.outputs.controller_ref }}
-      source_ref: ${{ steps.authorize.outputs.source_ref }}
-      base_sha: ${{ steps.authorize.outputs.base_sha }}
-      head_sha: ${{ steps.authorize.outputs.head_sha }}
+    permissions:
+      issues: write
     steps:
-      - name: Authorize source ref
-        id: authorize
+      - name: 移除 ready hcu 标签
         shell: bash
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_REPOSITORY: ${{ github.repository }}
-          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_DRAFT: ${{ github.event.pull_request.draft }}
-          MANUAL_REF: ${{ inputs.ref }}
-          WORKFLOW_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
-            {
-              echo "should_run=true"
-              echo "controller_ref=${WORKFLOW_SHA}"
-              echo "source_ref=${MANUAL_REF}"
-              echo "base_sha="
-              echo "head_sha="
-            } >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.request
 
-          if [[ "${HEAD_REPOSITORY}" != "${BASE_REPOSITORY}" ]]; then
-            echo "Fork PR execution is disabled until an isolated approval path is configured." >&2
+          repo = os.environ["GITHUB_REPOSITORY"]
+          pr = os.environ["PR_NUMBER"]
+          token = os.environ["GH_TOKEN"]
+          base = f"https://api.github.com/repos/{repo}/issues/{pr}/labels"
+
+          def request(url, method="GET"):
+              req = urllib.request.Request(
+                  url,
+                  method=method,
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github+json",
+                      "User-Agent": "deepep-ci",
+                  },
+              )
+              with urllib.request.urlopen(req) as response:
+                  return response.read()
+
+          labels = [item["name"] for item in json.loads(request(base))]
+          if "ready hcu" in labels:
+              request(base + "/ready%20hcu", method="DELETE")
+              print("Removed 'ready hcu' label; new commits require a new label.")
+          else:
+              print("'ready hcu' label is not present; nothing to remove.")
+          PY
+
+  build:
+    name: build (dtk${{ matrix.dtk_version }}, torch${{ matrix.torch_version }})
+    # 只有本次事件是新打上 ready hcu 标签时才跑；synchronize 等事件不会执行 PR 代码。
+    if: github.event.action == 'labeled' && github.event.label.name == 'ready hcu'
+    # 编译不占卡，使用 hygon-build 池。
+    runs-on: hygon-build
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - build_variant: standard
+            dtk_version: "26.10"
+            dtk_ver: "2610"
+            os: rockylinux8.6
+            py_version: "3.12"
+            torch_version: "2.13.0"
+            image_suffix: ""
+    env:
+      BUILD_VARIANT: ${{ matrix.build_variant }}
+      DTK_VERSION: ${{ matrix.dtk_version }}
+      DTK_VER: ${{ matrix.dtk_ver }}
+      TORCH_VERSION: ${{ matrix.torch_version }}
+    container:
+      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ matrix.dtk_version }}-${{ matrix.os }}-py${{ matrix.py_version }}${{ matrix.image_suffix }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # 固定到 labeled 事件快照的 PR head，避免批准后新推送被构建。
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          submodules: false
+          persist-credentials: false
+
+      - name: 校验 PR head 与事件一致
+        shell: bash
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          actual_head="$(git rev-parse HEAD)"
+          if [[ "${actual_head}" != "${EXPECTED_HEAD}" ]]; then
+            echo "PR head changed after event: expected ${EXPECTED_HEAD}, got ${actual_head}" >&2
             exit 1
           fi
+          echo "PR head ${actual_head} matches event"
 
-          should_run=true
-          if [[ "${PR_DRAFT}" == "true" ]]; then
-            should_run=false
-          fi
-          {
-            echo "should_run=${should_run}"
-            echo "controller_ref=${BASE_SHA}"
-            echo "source_ref=refs/pull/${PR_NUMBER}/merge"
-            echo "base_sha=${BASE_SHA}"
-            echo "head_sha=${HEAD_SHA}"
-          } >> "${GITHUB_OUTPUT}"
-
-  test:
-    name: standard / torch-2.10.0
-    needs: authorize
-    if: needs.authorize.outputs.should_run == 'true'
-    runs-on:
-      group: ci-general
-      labels: [self-hosted, ci, bw1100]
-    timeout-minutes: 180
-    env:
-      IMAGE: ${{ vars.DEEPEP_CI_PR_IMAGE }}
-      BUILD_VARIANT: standard
-      TORCH_VERSION: "2.10.0"
-      DEEPEP_USE_PREINSTALLED_RUNTIME: "true"
-      DEEPEP_SOURCE_REF: ${{ needs.authorize.outputs.source_ref }}
-      DEEPEP_PR_BASE_SHA: ${{ needs.authorize.outputs.base_sha }}
-      DEEPEP_PR_HEAD_SHA: ${{ needs.authorize.outputs.head_sha }}
-      DTK_PACKAGE: ${{ vars.DEEPEP_CI_PR_DTK_PACKAGE }}
-      CI_PUBLIC_ROOT: ${{ vars.DEEPEP_CI_PUBLIC_ROOT }}
-      CI_PUBLIC_OUTPUT_DIR: >-
-        ${{ vars.DEEPEP_CI_PUBLIC_ROOT }}/${{ github.run_id }}/attempt-${{ github.run_attempt
-        }}/pr-standard-torch-2.10.0
-    steps:
-      - name: Normalize workspace ownership before checkout
-        shell: bash
-        run: |
-          set -euo pipefail
-          workspace="$(realpath -m -- "${GITHUB_WORKSPACE}")"
-          runner_temp="$(realpath -m -- "${RUNNER_TEMP}")"
-          work_root="$(dirname -- "${runner_temp}")"
-          case "${workspace}" in "${work_root}"/*/*) ;; *) exit 1 ;; esac
-          runner_owner="$(stat -c '%u:%g' -- "${RUNNER_TEMP}")"
-          [[ "${runner_owner}" =~ ^[1-9][0-9]*:[0-9]+$ ]]
-          runner_container=""
-          if [[ -f /.dockerenv ]]; then
-            current_hostname="$(hostname)"
-            if docker inspect --type container "${current_hostname}" >/dev/null 2>&1; then
-              runner_container="${current_hostname}"
-            else
-              while IFS= read -r container_id; do
-                container_hostname="$(docker inspect --format '{{.Config.Hostname}}' "${container_id}")"
-                if [[ "${container_hostname}" == "${current_hostname}" ]]; then
-                  runner_container="${container_id}"
-                  break
-                fi
-              done < <(docker ps --quiet)
-            fi
-          fi
-          if [[ -n "${runner_container}" ]]; then
-            docker exec --user 0 "${runner_container}" \
-              /bin/chown -R -- "${runner_owner}" "${workspace}"
-          else
-            docker run --rm --user 0:0 \
-              --volume "${workspace}:/workspace" \
-              --entrypoint /bin/chown \
-              "${IMAGE}" -R -- "${runner_owner}" /workspace
-          fi
-
-      - name: Checkout trusted controller
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
-        with:
-          ref: ${{ needs.authorize.outputs.controller_ref }}
-          path: controller
-          fetch-depth: 1
-          submodules: false
-          persist-credentials: false
-
-      - name: Checkout selected source
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
-        with:
-          ref: ${{ needs.authorize.outputs.source_ref }}
-          path: source
-          fetch-depth: 2
-          submodules: false
-          persist-credentials: false
-
-      - name: Prepare CI public root
-        shell: bash
-        run: >-
-          bash controller/.github/scripts/hcu/ci.sh
-          prepare-ci-public-root "${CI_PUBLIC_ROOT}"
-
-      - name: Build and verify PR wheel in container
+      - name: 合入最新目标分支
         shell: bash
         env:
-          HYGON_AI_CI_TOKEN: ${{ secrets.HYGON_AI_CI_TOKEN }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
         run: |
-          bash controller/.github/scripts/hcu/ci.sh \
-            run-ci-container controller source "${IMAGE}" \
-            "${BUILD_VARIANT}" "${TORCH_VERSION}" "${DTK_PACKAGE}" pr-build \
-            source/final source/ci-logs/build
+          set -euo pipefail
+          git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+          git fetch origin "refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+          target_sha="$(git rev-parse "origin/${BASE_REF}")"
+          git -c user.name='DeepEP CI' -c user.email='ci@localhost' \
+              merge --no-edit "${target_sha}"
+          echo "Integrated ${BASE_REF} ${target_sha}"
 
-      - name: Install wheel and run single-node PR tests in container
+      - name: 配置内网 pip 源
         shell: bash
         run: |
-          bash controller/.github/scripts/hcu/ci.sh \
-            run-ci-container controller source "${IMAGE}" \
-            "${BUILD_VARIANT}" "${TORCH_VERSION}" "${DTK_PACKAGE}" pr-test \
-            source/final source/ci-logs/tests
+          pypi_url="${PYPI_URL%/}"
+          trusted_host="${pypi_url#*://}"
+          trusted_host="${trusted_host%%/*}"
+          {
+            echo "PIP_INDEX_URL=${pypi_url}/nightly/dtk${DTK_VERSION//./}/+simple/"
+            echo "PIP_TRUSTED_HOST=${trusted_host}"
+          } >> "${GITHUB_ENV}"
 
-      - name: Restore workspace ownership
-        if: always()
+      - name: 检出 rocSHMEM 子模块
         shell: bash
         run: |
           set -euo pipefail
-          if [[ -f controller/.github/scripts/hcu/ci.sh ]]; then
-            bash controller/.github/scripts/hcu/ci.sh \
-              restore-workspace-with-container "${GITHUB_WORKSPACE}" "${IMAGE}"
-          else
-            workspace="$(realpath -m -- "${GITHUB_WORKSPACE}")"
-            runner_owner="$(stat -c '%u:%g' -- "${RUNNER_TEMP}")"
-            [[ "${runner_owner}" =~ ^[1-9][0-9]*:[0-9]+$ ]]
-            docker run --rm --user 0:0 \
-              --volume "${workspace}:/workspace" \
-              --entrypoint /bin/chown \
-              "${IMAGE}" -R -- "${runner_owner}" /workspace
+          url="$(git config -f .gitmodules --get submodule.third-party/rocshmem.url)"
+          if [[ "${url}" != "https://github.com/HYGON-AI/rocSHMEM-das.git" ]]; then
+            echo "unexpected rocSHMEM submodule URL: ${url}" >&2
+            exit 1
           fi
+          git submodule update --init --recursive -- third-party/rocshmem
 
-      - name: Save wheel and test logs to CI public directory
-        if: always()
+      - name: 安装构建依赖
         shell: bash
         run: |
           set -euo pipefail
-          if [[ -f controller/.github/scripts/hcu/ci.sh ]]; then
-            bash controller/.github/scripts/hcu/ci.sh \
-              save-ci-output source "${CI_PUBLIC_OUTPUT_DIR}"
-          else
-            echo "CI controller was not checked out; no output is available to save."
+          # shellcheck disable=SC1091
+          source /opt/dtk/env.sh
+          python3 -m pip install --no-cache-dir \
+            "torch==${TORCH_VERSION}" \
+            pyyaml hypothesis ninja monkeytype wheel setuptools \
+            "patchelf==0.14.5" ciupload
+
+      - name: 准备网卡头文件
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${BUILD_VARIANT}" == "shca" ]]; then
+            exit 0
           fi
+          [[ -n "${RESOURCE_SERVER_URL}" ]] || {
+            echo "RESOURCE_SERVER_URL is required to stage xsc/shca headers" >&2
+            exit 1
+          }
+          base="${RESOURCE_SERVER_URL%/}"
+          include_dir="/usr/include/infiniband"
+          mkdir -p "${include_dir}"
+          wget -q -P "${include_dir}/" \
+            "${base}/pkg/xsc/others/xscdv.h" \
+            "${base}/pkg/xsc/others/xsc_api.h" \
+            "${base}/pkg/xsc/others/xsc_user_ioctl_cmds.h" \
+            "${base}/pkg/xsc/others/xsc_user_ioctl_verbs.h" \
+            "${base}/pkg/shca/others/shca_dv.h" \
+            "${base}/pkg/shca/others/shca_types.h"
+
+      - name: 编译 wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          source /opt/dtk/env.sh
+          case "${BUILD_VARIANT}" in
+            standard) bash build.sh rocshmem BUILD_ALL_NIC=ON ;;
+            shca) bash build.sh rocshmem BUILD_SHCA=ON ;;
+            *)
+              echo "unknown build variant: ${BUILD_VARIANT}" >&2
+              exit 1
+              ;;
+          esac
+          ls -lh dist/*.whl
+
+      - name: CIUpload REPAIR
+        shell: bash
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          source /opt/dtk/env.sh
+          CIUpload REPAIR \
+            --dtk_version "${DTK_VER}" \
+            --torch_version "${TORCH_VERSION}" \
+            --git_commit "$(git rev-parse --short=6 HEAD)" \
+            --outputdir output \
+            -f dist/*.whl
+
+      - name: 上传 wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: deepep-dtk${{ matrix.dtk_version }}-torch${{ matrix.torch_version }}-py${{ matrix.py_version }}
+          path: output/*.whl
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: 清理 workspace
+        if: always()
+        run: rm -rf "${GITHUB_WORKSPACE}"/* "${GITHUB_WORKSPACE}"/.[!.]* || true
+
+  test:
+    name: test (dtk${{ matrix.dtk_version }}, torch${{ matrix.torch_version }})
+    needs: build
+    # 单机 8 卡 PR 单测，使用 ARC 8 卡池。
+    runs-on: hygon-bw1100-8card
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - build_variant: standard
+            dtk_version: "26.10"
+            dtk_ver: "2610"
+            os: rockylinux8.6
+            py_version: "3.12"
+            torch_version: "2.13.0"
+            image_suffix: ""
+    env:
+      BUILD_VARIANT: ${{ matrix.build_variant }}
+      DTK_VERSION: ${{ matrix.dtk_version }}
+      DTK_VER: ${{ matrix.dtk_ver }}
+      TORCH_VERSION: ${{ matrix.torch_version }}
+      PYTHONIOENCODING: utf-8
+      PYTHONUNBUFFERED: "1"
+    container:
+      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ matrix.dtk_version }}-${{ matrix.os }}-py${{ matrix.py_version }}${{ matrix.image_suffix }}
+    steps:
+      - name: Checkout 测试用例
+        uses: actions/checkout@v4
+        with:
+          # 固定到 labeled 事件快照的 PR head，避免测试脚本来自未经批准的提交。
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: 校验 PR head 与事件一致
+        shell: bash
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          actual_head="$(git rev-parse HEAD)"
+          if [[ "${actual_head}" != "${EXPECTED_HEAD}" ]]; then
+            echo "PR head changed after event: expected ${EXPECTED_HEAD}, got ${actual_head}" >&2
+            exit 1
+          fi
+          echo "PR head ${actual_head} matches event"
+
+      - name: 配置内网 pip 源
+        shell: bash
+        run: |
+          pypi_url="${PYPI_URL%/}"
+          trusted_host="${pypi_url#*://}"
+          trusted_host="${trusted_host%%/*}"
+          {
+            echo "PIP_INDEX_URL=${pypi_url}/nightly/dtk${DTK_VERSION//./}/+simple/"
+            echo "PIP_TRUSTED_HOST=${trusted_host}"
+          } >> "${GITHUB_ENV}"
+
+      - name: 下载 wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: deepep-dtk${{ matrix.dtk_version }}-torch${{ matrix.torch_version }}-py${{ matrix.py_version }}
+          path: dist
+
+      - name: 安装 wheel 与测试依赖
+        shell: bash
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          source /opt/dtk/env.sh
+          python3 -m pip install --no-cache-dir \
+            "torch==${TORCH_VERSION}" numpy pytest
+          python3 -m pip install --no-cache-dir \
+            --force-reinstall --no-deps dist/*.whl
+
+      - name: 运行单机 PR 测试
+        shell: bash
+        env:
+          DEEPEP_SOURCE_DIR: ${{ github.workspace }}
+          DEEPEP_TEST_LOG_DIR: ${{ github.workspace }}/ci-logs
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          source /opt/dtk/env.sh
+          mkdir -p ci-logs
+          python3 -m pytest -v -p no:cacheprovider \
+            -o junit_family=xunit1 \
+            --junitxml="${GITHUB_WORKSPACE}/ci-logs/junit.xml" \
+            tests/ci/test_pr_single_node.py
+
+      - name: 上传测试日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deepep-pr-test-logs-dtk${{ matrix.dtk_version }}-torch${{ matrix.torch_version }}
+          path: ci-logs/
+          if-no-files-found: warn
+
+      - name: 上传 JUnit XML
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-dtk${{ matrix.dtk_version }}-torch${{ matrix.torch_version }}
+          path: ci-logs/junit.xml
+          if-no-files-found: warn
+
+      - name: 清理 workspace
+        if: always()
+        run: rm -rf "${GITHUB_WORKSPACE}"/* "${GITHUB_WORKSPACE}"/.[!.]* || true
+
+  report:
+    name: report (junit)
+    needs: [build, test]
+    if: >-
+      always() &&
+      (needs.test.result == 'success' || needs.test.result == 'failure')
+    # 汇总 job 不需要卡；使用 CPU 池。
+    runs-on: hygon-cpu
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: 下载 JUnit XML
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: junit-*
+          merge-multiple: true
+          path: reports
+
+      - name: 写入测试摘要
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import glob
+          import os
+          from xml.etree import ElementTree as ET
+
+          files = sorted(glob.glob("reports/*.xml"))
+          lines = ["## DeepEP HCU PR 测试结果", ""]
+          if not files:
+              lines.append("未找到 JUnit XML 报告。")
+          else:
+              rows = []
+              passed = failed = errors = skipped = 0
+              total_time = 0.0
+              for path in files:
+                  root = ET.parse(path).getroot()
+                  for case in root.iter("testcase"):
+                      status = "passed"
+                      message = ""
+                      for tag in ("failure", "error"):
+                          node = case.find(tag)
+                          if node is not None:
+                              status = "failed" if tag == "failure" else "error"
+                              message = node.get("message") or (node.text or "").strip()
+                              break
+                      else:
+                          if case.find("skipped") is not None:
+                              status = "skipped"
+                      try:
+                          duration = float(case.get("time") or 0)
+                      except ValueError:
+                          duration = 0.0
+                      total_time += duration
+                      if status == "passed":
+                          passed += 1
+                      elif status == "failed":
+                          failed += 1
+                      elif status == "error":
+                          errors += 1
+                      else:
+                          skipped += 1
+                      rows.append((
+                          case.get("classname", ""),
+                          case.get("name", "?"),
+                          status,
+                          " ".join(message.split())[:200].replace("|", "\\|"),
+                      ))
+              lines += [
+                  f"**{len(rows)} 个用例**：✅ {passed} 通过 · ❌ {failed} 失败 · "
+                  f"🚨 {errors} 报错 · ⏭ {skipped} 跳过（耗时 {total_time:.2f}s）",
+                  "",
+                  "| 用例 | 结果 | 信息 |",
+                  "| --- | --- | --- |",
+              ]
+              for classname, name, status, message in rows:
+                  case_id = f"{classname}.{name}" if classname else name
+                  lines.append(f"| `{case_id}` | {status} | {message} |")
+
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          text = "\n".join(lines) + "\n"
+          if summary:
+              with open(summary, "a", encoding="utf-8") as handle:
+                  handle.write(text)
+          else:
+              print(text)
+          PY

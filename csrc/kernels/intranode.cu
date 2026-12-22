@@ -302,6 +302,8 @@ __global__ void __launch_bounds__(kNumThreads, 1)
              int *scatter_limits, int scatter_topk) {
     const auto num_sms = static_cast<int>(gridDim.x), sm_id = static_cast<int>(blockIdx.x);
     constexpr int kGroupSize = kSuperNode ? (kNumRanks == 40 ? 16 : kEmulatedWarpSize) : kWarpSize;
+    EP_STATIC_ASSERT(kNumThreads % kNumRanks == 0 and (kNumThreads / kNumRanks) % kGroupSize == 0,
+                     "A rank's threads must be whole subgroups");
     const auto thread_id = static_cast<int>(threadIdx.x);
     const auto lane_id = thread_id % kGroupSize;
     const bool is_sender = sm_id % 2 == 0;
@@ -368,6 +370,10 @@ __global__ void __launch_bounds__(kNumThreads, 1)
     auto channel_x_scales_buffers =
         Buffer<float>(ptr, num_channels_total * num_recv_buffer_tokens64 * num_scales,
                       channel_rank_offset * num_recv_buffer_tokens64 * num_scales);
+
+    __shared__ PeerGroupBarrier<kNumRanks> peer_barrier;
+    peer_barrier.init(thread_id);
+    __syncthreads();
 
     if (is_sender) {
         // Workers for sending
@@ -493,11 +499,8 @@ __global__ void __launch_bounds__(kNumThreads, 1)
 
             // Move tail index
             // NOTES: here all warps should share the same new tail
-            if (num_threads_per_rank > kGroupSize) {
-                __syncthreads();
-            } else {
-                syncwarp();
-            }
+            peer_barrier.template arrive_and_wait<kGroupSize>(responsible_rank,
+                                                              num_send_warps_per_rank);
             if (send_warp_id_in_rank == 0 and lane_id == 0)
                 st_relaxed_sys_global(channel_tail_idx.buffer(), cached_channel_tail_idx);
         }
@@ -570,11 +573,8 @@ __global__ void __launch_bounds__(kNumThreads, 1)
             }
 
             // Synchronize queue tail
-            if (num_threads_per_rank > kGroupSize) {
-                __syncthreads();
-            } else {
-                syncwarp();
-            }
+            peer_barrier.template arrive_and_wait<kGroupSize>(responsible_rank,
+                                                              num_recv_warps_per_rank);
             cached_channel_tail_idx = shared_channel_tail_idx[responsible_rank];
 
             // Copy data
@@ -718,8 +718,16 @@ __global__ void __launch_bounds__(kNumThreads, 1)
                                 }
                             } else {
                                 if constexpr (kSuperNode) {
-                                    UNROLLED_WARP_COPY_EMULATED(2, lane_id, hidden_int4, shifted_scatter_x,
-                                                               shifted_buffer_x_int4, ld_nc_global, st_na_global);
+                                    // EP40 runs 16-lane groups, so the 32-lane emulated copy
+                                    // would leave half of every stride uncovered.
+                                    if constexpr (kNumRanks == 40) {
+                                        for (int i4 = lane_id; i4 < hidden_int4; i4 += kGroupSize)
+                                            st_na_global(shifted_scatter_x + i4,
+                                                         ld_nc_global(shifted_buffer_x_int4 + i4));
+                                    } else {
+                                        UNROLLED_WARP_COPY_EMULATED(2, lane_id, hidden_int4, shifted_scatter_x,
+                                                                   shifted_buffer_x_int4, ld_nc_global, st_na_global);
+                                    }
                                 } else {
                                     UNROLLED_WARP_COPY(2, lane_id, hidden_int4, shifted_scatter_x,
                                                        shifted_buffer_x_int4, ld_nc_global, st_na_global);
@@ -767,8 +775,16 @@ __global__ void __launch_bounds__(kNumThreads, 1)
                                 }
                             } else {
                                 if constexpr (kSuperNode) {
-                                    UNROLLED_WARP_COPY_EMULATED(2, lane_id, hidden_int4, shifted_scatter_x,
-                                                               shifted_buffer_x_int4, ld_nc_global, st_na_global);
+                                    // EP40 runs 16-lane groups, so the 32-lane emulated copy
+                                    // would leave half of every stride uncovered.
+                                    if constexpr (kNumRanks == 40) {
+                                        for (int i4 = lane_id; i4 < hidden_int4; i4 += kGroupSize)
+                                            st_na_global(shifted_scatter_x + i4,
+                                                         ld_nc_global(shifted_buffer_x_int4 + i4));
+                                    } else {
+                                        UNROLLED_WARP_COPY_EMULATED(2, lane_id, hidden_int4, shifted_scatter_x,
+                                                                   shifted_buffer_x_int4, ld_nc_global, st_na_global);
+                                    }
                                 } else {
                                     UNROLLED_WARP_COPY(2, lane_id, hidden_int4, shifted_scatter_x,
                                                        shifted_buffer_x_int4, ld_nc_global, st_na_global);
@@ -804,13 +820,9 @@ __global__ void __launch_bounds__(kNumThreads, 1)
 // Copy `topk_idx` and `topk_weights`
 // With drop_on_overflow the weight copy reads `scatter_output_index`, which the scatter loop
 // above wrote, so fence the two loops the same way this block already fences its warps.
-            if (scatter_limits != nullptr) {
-                if (num_threads_per_rank > kGroupSize) {
-                    __syncthreads();
-                } else {
-                    syncwarp();
-                }
-            }
+            if (scatter_limits != nullptr)
+                peer_barrier.template arrive_and_wait<kGroupSize>(responsible_rank,
+                                                                  num_recv_warps_per_rank);
 #pragma unroll 4
             for (int idx = recv_thread_id_in_rank; idx < num_recv_tokens * num_topk;
                  idx += kGroupSize * num_recv_warps_per_rank) {
@@ -851,11 +863,8 @@ __global__ void __launch_bounds__(kNumThreads, 1)
             // Move queue
             cached_channel_head_idx += num_recv_tokens;
             total_offset += num_recv_tokens;
-            if (num_threads_per_rank > kGroupSize) {
-                __syncthreads();
-            } else {
-                syncwarp();
-            }
+            peer_barrier.template arrive_and_wait<kGroupSize>(responsible_rank,
+                                                              num_recv_warps_per_rank);
             if (recv_warp_id_in_rank == num_recv_warps_per_rank - 1 and lane_id == 0)
                 st_relaxed_sys_global(channel_head_idx.buffer(), cached_channel_head_idx);
 
@@ -1126,6 +1135,8 @@ __global__ void __launch_bounds__(kNumThreads, 1)
     const auto num_sms   = static_cast<int>(gridDim.x);
     const auto thread_id = static_cast<int>(threadIdx.x);
     constexpr int kSendWarpSize = kSuperNode ? (kNumRanks == 40 ? 16 : kEmulatedWarpSize) : kWarpSize;
+    EP_STATIC_ASSERT(kNumThreads % kNumRanks == 0 and (kNumThreads / kNumRanks) % kSendWarpSize == 0,
+                     "A rank's threads must be whole subgroups");
     const auto sm_id = static_cast<int>(blockIdx.x);
     auto lane_id = thread_id % kSendWarpSize;
     const auto num_channels        = num_sms / 2;
@@ -1140,12 +1151,15 @@ __global__ void __launch_bounds__(kNumThreads, 1)
     auto          bias_1_int4   = reinterpret_cast<const int4 *>(bias_1);
     auto          recv_int4     = reinterpret_cast<int4 *>(recv_x);
 
+    __shared__ PeerGroupBarrier<kNumRanks> peer_barrier;
+    peer_barrier.init(thread_id);
+    __syncthreads();
+
     if (is_sender) {
         // Workers for sending
         // Several warps are responsible for a single rank
         constexpr int num_send_warps_per_rank = (kNumThreads / kSendWarpSize) / kNumRanks;
         constexpr int num_send_warps          = num_send_warps_per_rank * kNumRanks;
-        const auto    num_threads_per_rank    = num_send_warps_per_rank * kSendWarpSize;
         const auto    send_thread_id          = thread_id;
         const auto    send_warp_id            = send_thread_id / kSendWarpSize;
         const auto    send_rank_id            = (responsible_channel + send_warp_id) % kNumRanks;
@@ -1253,11 +1267,8 @@ __global__ void __launch_bounds__(kNumThreads, 1)
             current_channel_tail_idx += num_round_tokens;
 
             // Move tail index
-            if (num_threads_per_rank > kSendWarpSize) {
-                __syncthreads();
-            } else {
-                syncwarp();
-            }
+            peer_barrier.template arrive_and_wait<kSendWarpSize>(send_rank_id,
+                                                                 num_send_warps_per_rank);
             if (lane_id == 0 and send_warp_id_in_rank == 0)
                 st_relaxed_sys_global(channel_tail_idx.buffer(), current_channel_tail_idx);
         }
@@ -1602,14 +1613,19 @@ void combine_gather(hipDataType type, void *recv_x, const void *x, int x_rows, c
                  float *recv_topk_weights, int num_topk) {
     constexpr int kNumThreads = 256;
     constexpr int kNumBlocks  = 1024;
+    constexpr int kWarpsPerBlock = kNumThreads / kWarpSize;
 
     // The send kernel partitions warps by `global_warp % kNumRanks`, so uneven division would
-    // silently drop each peer's tail; a `config.num_sms` grid could break it.
-    EP_HOST_ASSERT((kNumBlocks * (kNumThreads / kWarpSize)) % num_ranks == 0);
+    // silently drop each peer's tail; a `config.num_sms` grid could break it. Round the grid down
+    // to a multiple of the rank count: every group up to EP32 keeps the full 1024 blocks, and
+    // EP40 lands on 1000 x 4 warps = 100 warps per destination.
+    EP_HOST_ASSERT(kNumBlocks >= num_ranks);
+    const int num_blocks = num_ranks * (kNumBlocks / num_ranks);
+    EP_HOST_ASSERT((num_blocks * kWarpsPerBlock) % num_ranks == 0);
 
 #define COMBINE_GATHER_SEND_CASE(dtype, ranks)                                                                \
     {                                                                                              \
-        SETUP_LAUNCH_CONFIG(kNumBlocks, kNumThreads, stream);                                      \
+        SETUP_LAUNCH_CONFIG(num_blocks, kNumThreads, stream);                                      \
         LAUNCH_KERNEL_NON_COOPERATIVE(&cfg,                                                        \
                                       combine_gather_send<dtype, ranks, kNumThreads, kCombineGatherK,       \
                                                        kCombineGatherT>,                                 \
@@ -1620,7 +1636,7 @@ void combine_gather(hipDataType type, void *recv_x, const void *x, int x_rows, c
     }                                                                                              \
     break
 #define COMBINE_GATHER_SEND_DTYPE_CASE(dtype)                                                                 \
-    SWITCH_LEGACY_NVL_RANKS_WITH_DTYPE(dtype, COMBINE_GATHER_SEND_CASE);                                                 \
+    SWITCH_RANKS_WITH_DTYPE(dtype, COMBINE_GATHER_SEND_CASE);                                                 \
     break
     SWITCH_TYPES(COMBINE_GATHER_SEND_DTYPE_CASE);
 #undef COMBINE_GATHER_SEND_DTYPE_CASE
@@ -1633,12 +1649,12 @@ void combine_gather(hipDataType type, void *recv_x, const void *x, int x_rows, c
                                       rank);                                                       \
     }                                                                                              \
     break
-    SWITCH_LEGACY_NVL_RANKS(COMBINE_GATHER_BARRIER_CASE);
+    SWITCH_RANKS(COMBINE_GATHER_BARRIER_CASE);
 #undef COMBINE_GATHER_BARRIER_CASE
 
 #define COMBINE_GATHER_REDUCE_CASE(dtype, ranks)                                                              \
     {                                                                                              \
-        SETUP_LAUNCH_CONFIG(kNumBlocks, kNumThreads, stream);                                      \
+        SETUP_LAUNCH_CONFIG(num_blocks, kNumThreads, stream);                                      \
         LAUNCH_KERNEL_NON_COOPERATIVE(&cfg, combine_gather_reduce<dtype, ranks, kNumThreads>,         \
                                       reinterpret_cast<dtype *>(recv_x),                           \
                                       reinterpret_cast<const dtype *>(bias_0),                     \
@@ -1648,7 +1664,7 @@ void combine_gather(hipDataType type, void *recv_x, const void *x, int x_rows, c
     }                                                                                              \
     break
 #define COMBINE_GATHER_REDUCE_DTYPE_CASE(dtype)                                                               \
-    SWITCH_LEGACY_NVL_RANKS_WITH_DTYPE(dtype, COMBINE_GATHER_REDUCE_CASE);                                               \
+    SWITCH_RANKS_WITH_DTYPE(dtype, COMBINE_GATHER_REDUCE_CASE);                                               \
     break
     SWITCH_TYPES(COMBINE_GATHER_REDUCE_DTYPE_CASE);
 #undef COMBINE_GATHER_REDUCE_DTYPE_CASE

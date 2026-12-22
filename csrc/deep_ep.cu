@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include <ATen/dtk_macros.h>
+#include <ATen/MemoryOverlap.h>
 #include <ATen/hip/HIPContext.h>
 #include <ATen/hip/HIPDataType.h>
 #include <chrono>
@@ -400,6 +401,7 @@ void Buffer::destroy() {
 #endif
 
     // Free workspace and MoE counter
+    layout_scratch.reset();
     CUDA_CHECK(hipFree(workspace));
     CUDA_CHECK(hipFreeHost(const_cast<int *>(moe_recv_counter)));
 
@@ -518,14 +520,91 @@ void Buffer::sync(const std::vector<int>                                &device_
     available = true;
 }
 
+// This entry point runs entirely on the current stream. Caller-owned outputs
+// avoid allocation without silently overwriting tensors returned by earlier calls.
+void Buffer::get_dispatch_layout_out(const torch::Tensor &topk_idx, int num_experts,
+                                     const torch::Tensor &per_rank,
+                                     const std::optional<torch::Tensor> &per_rdma,
+                                     const torch::Tensor &per_expert, const torch::Tensor &in_rank,
+                                     bool use_layout_opt) {
+    const auto stream = get_current_torch_stream();
+    EP_HOST_ASSERT(!destroyed && stream.device_index() == device_id);
+    EP_HOST_ASSERT(topk_idx.is_cuda() && topk_idx.get_device() == device_id);
+    EP_HOST_ASSERT(topk_idx.dim() == 2 && topk_idx.is_contiguous() && num_experts > 0);
+    EP_HOST_ASSERT(num_experts % num_ranks == 0 && "num_experts must be divisible by num_ranks");
+    EP_HOST_ASSERT(topk_idx.scalar_type() == torch::kInt64);
+    EP_HOST_ASSERT(is_intranode_layout() && "get_dispatch_layout_out requires a single intranode IPC group");
+    EP_HOST_ASSERT(!per_rdma.has_value() && "intranode layout does not accept RDMA counts");
+    const int tokens = static_cast<int>(topk_idx.size(0));
+    auto check = [&](const torch::Tensor &t, at::ScalarType type, at::IntArrayRef shape) {
+        EP_HOST_ASSERT(t.device() == topk_idx.device() && t.scalar_type() == type);
+        EP_HOST_ASSERT(t.is_contiguous() && t.sizes() == shape);
+        at::assert_no_overlap(topk_idx, t);
+    };
+    check(per_rank, torch::kInt32, {num_ranks});
+    check(per_expert, torch::kInt32, {num_experts});
+    check(in_rank, torch::kBool, {tokens, num_ranks});
+    at::assert_no_overlap(per_rank, per_expert);
+    at::assert_no_overlap(per_rank, in_rank);
+    at::assert_no_overlap(per_expert, in_rank);
+
+    // Retain only the last (stream, capture) workspace. The PyTorch allocator
+    // retires old tensors on their allocation stream; captured allocations
+    // belong to the graph pool. Never share a counter with another stream or
+    // capture. A multi-layer graph needs just one initial zero, not one per layer.
+    int64_t *scratch = nullptr;
+    if (use_layout_opt && layout::use_histogram(num_ranks, num_experts) && tokens > layout::kHistogramThreads) {
+        const int size = num_experts + num_ranks;
+        hipStreamCaptureStatus status;
+        unsigned long long capture_id = 0;
+        CUDA_CHECK(hipStreamGetCaptureInfo(stream, &status, &capture_id));
+        if (status == hipStreamCaptureStatusNone)
+            capture_id = 0;
+        if (!layout_scratch.defined() || layout_stream != stream.id() ||
+            layout_capture_id != capture_id || layout_scratch.numel() < size) {
+            layout_scratch = at::zeros({size}, topk_idx.options());
+            layout_stream = stream.id();
+            layout_capture_id = capture_id;
+        }
+        scratch = layout_scratch.data_ptr<int64_t>();
+    }
+    layout::get_dispatch_layout(topk_idx.data_ptr<int64_t>(), per_rank.data_ptr<int>(),
+                                nullptr,
+                                per_expert.data_ptr<int>(), in_rank.data_ptr<bool>(), tokens,
+                                static_cast<int>(topk_idx.size(1)), num_ranks, num_experts, stream, use_layout_opt, scratch);
+}
+
 std::tuple<torch::Tensor, std::optional<torch::Tensor>, torch::Tensor, torch::Tensor,
            std::optional<EventHandle>>
 Buffer::get_dispatch_layout(const torch::Tensor &topk_idx, int num_experts,
                             std::optional<EventHandle> &previous_event, bool async,
-                            bool allocate_on_comm_stream) {
+                            bool allocate_on_comm_stream, bool use_layout_opt) {
     EP_HOST_ASSERT(topk_idx.dim() == 2);
     EP_HOST_ASSERT(topk_idx.is_contiguous());
     EP_HOST_ASSERT(num_experts > 0);
+    EP_HOST_ASSERT(num_experts % num_ranks == 0 && "num_experts must be divisible by num_ranks");
+
+    // The legacy RDMA kernel also groups ranks in fixed blocks of eight. A
+    // different IPC width can make its output larger than the allocated tensor.
+    // Normal MNVL always uses a single RDMA rank with no RDMA count output.
+    EP_HOST_ASSERT((normal_mnnvl || !low_latency_mode ||
+                    layered_nvl_peers == std::min(num_ranks, NUM_MAX_NVL_PEERS)) &&
+                   "get_dispatch_layout does not support variable IPC groups");
+    const bool allow_histogram = use_layout_opt && is_intranode_layout();
+
+    // A synchronous call has no work to overlap. Keep it on the caller's
+    // stream, avoiding two event hand-offs. Explicit dependencies and async
+    // calls retain the original communication-stream path below (without
+    // scratch, so num_tokens > kHistogramThreads falls back to the legacy kernel).
+    if (allow_histogram && !previous_event && !async && !allocate_on_comm_stream &&
+        layout::use_histogram(num_ranks, num_experts)) {
+        const auto opts = topk_idx.options().dtype(torch::kInt32);
+        auto ranks = at::empty({num_ranks}, opts);
+        auto experts = at::empty({num_experts}, opts);
+        auto mask = at::empty({topk_idx.size(0), num_ranks}, opts.dtype(torch::kBool));
+        get_dispatch_layout_out(topk_idx, num_experts, ranks, std::nullopt, experts, mask, use_layout_opt);
+        return {ranks, std::nullopt, experts, mask, std::nullopt};
+    }
 
     // Allocate all tensors on comm stream if set
     // NOTES: do not allocate tensors upfront!
@@ -560,7 +639,7 @@ Buffer::get_dispatch_layout(const torch::Tensor &topk_idx, int num_experts,
         num_tokens_per_rdma_rank.has_value() ? num_tokens_per_rdma_rank.value().data_ptr<int>()
                                              : nullptr,
         num_tokens_per_expert.data_ptr<int>(), is_token_in_rank.data_ptr<bool>(), num_tokens,
-        num_topk, num_ranks, num_experts, comm_stream);
+        num_topk, num_ranks, num_experts, comm_stream, allow_histogram);
 
     // Wait streams
     std::optional<EventHandle> event;
@@ -673,6 +752,10 @@ Buffer::intranode_dispatch(
         EP_HOST_ASSERT(topk_weights->scalar_type() == torch::kFloat32);
         topk_idx_ptr     = topk_idx->data_ptr<int64_t>();
         topk_weights_ptr = topk_weights->data_ptr<float>();
+        // An empty batch has no routes. `data_ptr()` on a zero-element tensor is not reliably
+        // null, while the kernels assert the paired pointers agree, so pin both.
+        if (num_tokens == 0)
+            topk_idx_ptr = nullptr, topk_weights_ptr = nullptr;
     }
 
     // FP8 scales checks
@@ -693,6 +776,10 @@ Buffer::intranode_dispatch(
     // Match the launcher's subgroup width: MNVL EP16 and below use full warps,
     // while larger MNVL groups use the emulated-warp specialization.
     const bool super_node_kernels = normal_mnnvl and num_ranks > 16;
+    // A scatter row resolves one route per lane inside that subgroup, so the routing width is
+    // capped by the same group the kernel runs with: 64 lanes up to EP16, 32 at EP32, 16 at EP40.
+    const int scatter_group =
+        super_node_kernels ? (num_ranks == 40 ? 16 : kEmulatedWarpSize) : kWarpSize;
 
     // Validate the fused-scatter destination before the stream switch below: a throw from these
     // must not leave the caller's current stream on our comm stream.
@@ -705,7 +792,7 @@ Buffer::intranode_dispatch(
         EP_HOST_ASSERT(scatter_output_index->scalar_type() == torch::kInt32);
         EP_HOST_ASSERT(scatter_output_index->dim() == 2 and scatter_output_index->is_contiguous());
         scatter_topk = static_cast<int>(scatter_output_index->size(1));
-        EP_HOST_ASSERT(scatter_topk <= (super_node_kernels ? kEmulatedWarpSize : kWarpSize));
+        EP_HOST_ASSERT(scatter_topk <= scatter_group);
 
         if (cached_mode) {
             // Cached scatter replay: validate the index and buffers match the forward layout.
@@ -718,7 +805,9 @@ Buffer::intranode_dispatch(
         } else {
             // Forward scatter: needs notify_dispatch's counts. With num_worst_tokens the outputs
             // are checked here before any traffic; without it they are sized after the CPU sync below.
-            EP_HOST_ASSERT(not super_node_kernels or num_ranks <= kEmulatedWarpSize);
+            // The route-per-lane resolution caps top-k at the subgroup width (checked above),
+            // not the rank count: EP40 runs 16-lane groups, EP32 32-lane ones.
+            EP_HOST_ASSERT(num_ranks <= NUM_MAX_MNNVL_PEERS);
             // notify_dispatch seeds the counters out of a fixed-size shared array, so reject the
             // oversized case here instead of trapping the device mid-run.
             EP_HOST_ASSERT(num_local_experts <= NUM_MAX_LOCAL_EXPERTS_FOR_SCATTER);
@@ -746,7 +835,9 @@ Buffer::intranode_dispatch(
             // The capacity is the caller's buffer and must stay fixed across replays. In cached
             // mode the flag is a no-op: the replay follows the forward index, which already
             // carries -1 for every dropped route and is skipped.
-            EP_HOST_ASSERT(not super_node_kernels or num_ranks <= kEmulatedWarpSize);
+            // The route-per-lane resolution caps top-k at the subgroup width (checked above),
+            // not the rank count: EP40 runs 16-lane groups, EP32 32-lane ones.
+            EP_HOST_ASSERT(num_ranks <= NUM_MAX_MNNVL_PEERS);
             EP_HOST_ASSERT(num_local_experts <= NUM_MAX_LOCAL_EXPERTS_FOR_SCATTER);
             EP_HOST_ASSERT(scatter_x->size(0) > 0);
             if (scatter_stats.has_value()) {
@@ -1217,7 +1308,10 @@ Buffer::intranode_combine(const torch::Tensor &x, const std::optional<torch::Ten
     const int64_t num_slots =
         slot_bytes > 0 ? static_cast<int64_t>(num_nvl_bytes) / (num_ranks * slot_bytes) : 0;
     if (gather_index.has_value()) {
-        EP_HOST_ASSERT(not normal_mnnvl);
+        // MNNVL peers share one address space exactly like same-host ones, so the direct peer
+        // stores plus the single barrier the gather needs are valid there too; only the rank
+        // set is bounded, and the launcher's switch enumerates it.
+        EP_HOST_ASSERT(num_ranks <= NUM_MAX_MNNVL_PEERS);
         // The gather path is where a caller can request both in-place outputs, since it owns
         // the value channels as well. Validated here, before the stream switch, so a bad
         // argument cannot leave a peer waiting on a launch that never completes.
@@ -1242,8 +1336,9 @@ Buffer::intranode_combine(const torch::Tensor &x, const std::optional<torch::Ten
             throw EPException("combine_gather", __FILE__, __LINE__,
                               "NVL slot capacity " + std::to_string(num_slots) +
                                   " < received tokens " + std::to_string(num_recv_tokens) +
-                                  "; raise num_sms or num_max_nvl_chunked_recv_tokens in the "
-                                  "DeepEP config, or turn the gather fusion off (sibling "
+                                  "; enlarge the NVL buffer (" + std::to_string(num_nvl_bytes) +
+                                  " bytes), raise num_sms or num_max_nvl_chunked_recv_tokens in "
+                                  "the DeepEP config, or turn the gather fusion off (sibling "
                                   "ranks already in the combine will report a barrier "
                                   "timeout: same root cause)");
     }
@@ -2494,7 +2589,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #endif
         .def("sync", &deep_ep::Buffer::sync)
         .def("destroy", &deep_ep::Buffer::destroy)
-        .def("get_dispatch_layout", &deep_ep::Buffer::get_dispatch_layout)
+        .def("get_dispatch_layout", &deep_ep::Buffer::get_dispatch_layout,
+             py::arg("topk_idx"), py::arg("num_experts"), py::arg("previous_event"), py::arg("async_finish"),
+             py::arg("allocate_on_comm_stream"), py::arg("use_layout_opt") = true)
+        .def("get_dispatch_layout_out", &deep_ep::Buffer::get_dispatch_layout_out,
+             py::arg("topk_idx"), py::arg("num_experts"), py::arg("per_rank"), py::arg("per_rdma"),
+             py::arg("per_expert"), py::arg("in_rank"), py::arg("use_layout_opt") = true)
         .def("intranode_dispatch", &deep_ep::Buffer::intranode_dispatch)
         .def("intranode_combine", &deep_ep::Buffer::intranode_combine)
         .def("internode_dispatch", &deep_ep::Buffer::internode_dispatch)

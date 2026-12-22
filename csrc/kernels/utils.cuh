@@ -133,6 +133,22 @@ __device__ __forceinline__ void memory_fence_cta() {
     __threadfence_block();
 }
 
+// Block-scope release that also retires outstanding VMEM traffic.
+//
+// On gfx9 `__threadfence_block()` lowers to `s_waitcnt lgkmcnt(0)` alone, which does not track
+// VMEM: the payload is moved with `global_store` and non-temporal `global_load`, both of which
+// only `vmcnt` accounts for. A publish that follows the payload -- a channel tail or head index,
+// read by a peer with a system-scope load -- has to know the payload reached the coherence
+// point, or the peer can consume a slot before its contents arrive. `vmcnt(0)` also retires the
+// loads a receiver issued before publishing its head, so a sender cannot reuse a slot that is
+// still being read.
+//
+// gfx12 splits `s_waitcnt` into per-counter waits; if this tree ever targets it, the drain has
+// to become `s_wait_dscnt 0` / `s_wait_kmcnt 0` / `s_wait_loadcnt 0` / `s_wait_storecnt 0`.
+__device__ __forceinline__ void memory_fence_cta_drain_vmem() {
+    asm volatile("s_waitcnt lgkmcnt(0) vmcnt(0)" ::: "memory");
+}
+
 __device__ __forceinline__ void st_relaxed_sys_global(int *ptr, int val) {
     __hip_atomic_store(ptr, val, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
@@ -453,6 +469,84 @@ __forceinline__ __device__ int get_emulated_lane_id() {
     int lane_id = threadIdx.x % kEmulatedWarpSize;
     return lane_id;
 }
+
+// Software stand-in for a named barrier, synchronizing only the subgroups that serve one peer.
+//
+// The intranode kernels give each destination rank its own queue, its own "wait for a free slot"
+// loop and its own tail/head publication, so they must synchronize per destination -- upstream
+// does that with `bar.sync <responsible_rank>, <num_threads_per_rank>`. CDNA has no named
+// barriers: `s_barrier` (what `__syncthreads()` compiles to) spans the whole workgroup and
+// couples subgroups serving *different* peers. A subgroup parked on a full destination queue
+// then also stops its siblings from publishing their own peer's tail, and because a combine
+// receiver cannot release a queue before every peer's rows for its token have arrived, the
+// resulting cross-rank wait graph can close into a cycle and deadlock (observed on EP8, where
+// 1024 threads / 64-wide waves / 8 ranks leave 2 subgroups per peer and therefore take the
+// `__syncthreads()` path).
+//
+// Arrival is announced by one lane per subgroup and the wait spins wave-wide, so a hardware wave
+// hosting subgroups of several groups (the emulated-warp super-node layouts, kGroupSize <
+// kWarpSize) arrives for every group it hosts before waiting on all of them -- the spin is never
+// divergent inside a wave, which would hang it.
+//
+// Ordering matches what the `__syncthreads()` this replaces was relied on for: every subgroup
+// retires its own payload before it counts as arrived, so whoever publishes the queue index
+// afterwards has the payload at the coherence point. `memory_fence_cta_drain_vmem` is what makes
+// that true on gfx9 -- `__threadfence_block()` on its own waits on `lgkmcnt` only.
+template <int kNumGroups> struct PeerGroupBarrier {
+    int arrived[kNumGroups];
+    int phase[kNumGroups];
+
+    // Must be called by the whole workgroup, followed by a `__syncthreads()`.
+    __device__ __forceinline__ void init(int thread_id) {
+        if (thread_id < kNumGroups)
+            arrived[thread_id] = phase[thread_id] = 0;
+    }
+
+    // `kGroupSize` lanes form a subgroup; `num_subgroups` of them serve `group`. Every subgroup
+    // of a group must reach this the same number of times, as it must for a named barrier.
+    template <int kGroupSize>
+    __device__ __forceinline__ void arrive_and_wait(int group, int num_subgroups) {
+        if (num_subgroups <= 1) {
+            memory_fence_cta_drain_vmem();
+            return;
+        }
+
+        memory_fence_cta_drain_vmem();
+        const bool leader  = (get_lane_id() % kGroupSize) == 0;
+        int        seen    = 0;
+        bool       waiting = false;
+        if (leader) {
+            seen = __hip_atomic_load(phase + group, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP);
+            if (__hip_atomic_fetch_add(arrived + group, 1, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_WORKGROUP) == num_subgroups - 1) {
+                __hip_atomic_store(arrived + group, 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP);
+                __hip_atomic_store(phase + group, seen + 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_WORKGROUP);
+            } else {
+                waiting = true;
+            }
+        }
+
+        constexpr int kTimeoutCheckInterval = 1024;
+        int           spin                  = 0;
+        long long     start_time            = 0;
+        if (waiting)
+            start_time = clock64();
+        while (__ballot(waiting ? 1 : 0) != 0) {
+            if (waiting and __hip_atomic_load(phase + group, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_WORKGROUP) != seen)
+                waiting = false;
+            if (waiting)
+                __builtin_amdgcn_s_sleep(1);
+            if (++spin >= kTimeoutCheckInterval) {
+                spin = 0;
+                if (waiting and clock64() - start_time > NUM_TIMEOUT_CYCLES) {
+                    printf("DeepEP peer barrier timeout: thread %d, group %d, num_subgroups = %d\n",
+                           static_cast<int>(threadIdx.x), group, num_subgroups);
+                    trap();
+                }
+            }
+        }
+        syncwarp();
+    }
+};
 
 // Set once per process by `intranode::set_store_only_barrier` (env DEEPEP_STORE_ONLY_BARRIER).
 // All ranks of a node must use the same mode: the two protocols interpret the signal slots

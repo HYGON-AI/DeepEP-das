@@ -63,11 +63,12 @@ def test_main(args: argparse.Namespace, num_sms: int, local_rank: int, num_ranks
     gbl_num_tokens_per_rank = num_tokens_per_rank.clone()
     dist.all_reduce(gbl_num_tokens_per_rank, group=group)
 
-    ref_num_tokens_per_rank, _, ref_num_tokens_per_expert, ref_is_token_in_rank, _ = \
-        buffer.get_dispatch_layout(topk_idx, num_experts)
-    assert torch.allclose(ref_num_tokens_per_rank, num_tokens_per_rank)
-    assert torch.allclose(ref_num_tokens_per_expert, num_tokens_per_expert)
-    assert torch.allclose(ref_is_token_in_rank, is_token_in_rank)
+    # Check the independent reference, then feed the actual layout to dispatch.
+    layout = buffer.get_dispatch_layout(topk_idx, num_experts)
+    assert torch.equal(layout[0], num_tokens_per_rank)
+    assert torch.equal(layout[2], num_tokens_per_expert)
+    assert torch.equal(layout[3], is_token_in_rank)
+    num_tokens_per_rank, _, num_tokens_per_expert, is_token_in_rank, _ = layout
     t = bench(lambda: buffer.get_dispatch_layout(topk_idx, num_experts))[0]
     if local_rank == 0:
         print(f'[layout] Kernel performance: {t * 1000:.3f} ms', flush=True)

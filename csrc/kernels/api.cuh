@@ -50,10 +50,16 @@ void finalize();
 // Layout kernels
 namespace layout {
 
+// Only one ordinary IPC group is supported by the histogram.
+constexpr int kHistogramThreads = 256;
+inline bool use_histogram(int ranks, int experts) {
+    return ranks <= NUM_MAX_NVL_PEERS && experts <= 4096 && experts % ranks == 0;
+}
+
 void get_dispatch_layout(const int64_t *topk_idx, int *num_tokens_per_rank,
                          int *num_tokens_per_rdma_rank, int *num_tokens_per_expert,
                          bool *is_token_in_rank, int num_tokens, int num_topk, int num_ranks,
-                         int num_experts, hipStream_t stream);
+                         int num_experts, hipStream_t stream, bool allow_histogram, int64_t *scratch = nullptr);
 
 } // namespace layout
 
