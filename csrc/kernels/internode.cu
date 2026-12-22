@@ -13,16 +13,21 @@
 #ifndef HIP_VERSION_PATCH
     #error "HIP_VERSION_PATCH not defined! Check your HIP installation."
 #endif
-// TODO: fix unroll warnings
-// #ifdef __clang__
-// #pragma clang diagnostic push
-// #pragma clang diagnostic ignored "-Wpass-failed"
-// #pragma clang diagnostic ignored "-Wdeprecated-volatile"
-// #endif // __clang__
 
 namespace deep_ep {
 
 namespace internode {
+
+#if !defined(FORCE_DUSHMEM_API) && !defined(ROCM_DISABLE_CTX)
+__device__ __forceinline__
+void drain_and_destroy_rdma_ctx(shmem_ctx_t *ctx) {
+    __syncthreads();
+    if (threadIdx.x == 0)
+        shmem_ctx_quiet(*ctx);
+    __syncthreads();
+    shmem_wg_ctx_destroy(ctx);
+}
+#endif
 
 #if !defined(FORCE_DUSHMEM_API) && !defined(ROCM_DISABLE_CTX)
 __device__ __forceinline__ void update_remote_rdma_counter(shmem_ctx_t ctx, bool rdma_atomic_set,
@@ -1031,7 +1036,7 @@ dispatch(int4 *recv_x, float *recv_x_scales, int64_t *recv_topk_idx, float *recv
         } // while(num_tokens_to_recv > 0)
     }
 #if !defined(FORCE_DUSHMEM_API) && !defined(ROCM_DISABLE_CTX)
-    shmem_wg_ctx_destroy(&ctx);
+    drain_and_destroy_rdma_ctx(&ctx);
 #endif
 }
 
@@ -1834,7 +1839,7 @@ combine(int4 *combined_x, float *combined_topk_weights, const bool *is_combined_
         }
     }
 #if !defined(FORCE_DUSHMEM_API) && !defined(ROCM_DISABLE_CTX)
-    shmem_wg_ctx_destroy(&ctx);
+    drain_and_destroy_rdma_ctx(&ctx);
 #endif
 }
 
