@@ -101,7 +101,7 @@ case "$cmd" in
       values=()
       for d in "$A" "$B"; do
         mapfile -t rows < "$d/$file" || exit 2
-        if [[ ${#rows[@]} != 1 || ! ${rows[0]} =~ ^$rank[[:blank:]]-?[0-9]+$ ]]; then
+        if [[ ${#rows[@]} != 1 || ! ${rows[0]} =~ ^${rank}[[:blank:]]-?[0-9]+$ ]]; then
           echo "ERROR: invalid rank or hash in $d/$file"
           exit 2
         fi
