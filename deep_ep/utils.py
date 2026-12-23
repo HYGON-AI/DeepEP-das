@@ -75,18 +75,18 @@ def check_nvlink_connections(group: dist.ProcessGroup):
     # TODO
 
 
-_ROCSHMEM_DEFAULT_HEAP_SIZE = 1 << 29
 _ROCSHMEM_ALLOCATOR_ALIGNMENT = 128
-_ROCSHMEM_INTERNAL_HEAP_OVERHEAD = 1 << 27
+# The only in-heap consumer besides DeepEP is rocSHMEM's internal work/sync
+# pool (~0.63 MiB with the default 40 teams). 4 MiB leaves ample headroom.
+_ROCSHMEM_HEAP_SLACK = 4 * 1024 * 1024
 
 def _get_rocshmem_heap_size(num_rdma_bytes: int) -> int:
-    required_size = num_rdma_bytes + _ROCSHMEM_INTERNAL_HEAP_OVERHEAD
-    aligned_size = (
+    required_size = num_rdma_bytes + _ROCSHMEM_HEAP_SLACK
+    return (
         (required_size + _ROCSHMEM_ALLOCATOR_ALIGNMENT - 1)
         // _ROCSHMEM_ALLOCATOR_ALIGNMENT
         * _ROCSHMEM_ALLOCATOR_ALIGNMENT
     )
-    return max(_ROCSHMEM_DEFAULT_HEAP_SIZE, aligned_size)
 
 
 def _get_env_bool(name: str, default: bool = False) -> bool:
