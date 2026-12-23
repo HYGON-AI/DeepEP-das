@@ -160,7 +160,7 @@ class Buffer:
 
         # Synchronize DUSHMEM unique IDs
         root_unique_id = None
-        if self.runtime.get_num_rdma_ranks() > 1 or low_latency_mode:
+        if num_rdma_bytes > 0 and (self.runtime.get_num_rdma_ranks() > 1 or low_latency_mode):
             # Enable IBGDA
             assert Buffer.num_sms % 3 == 0, "Internode ht requires num_sms % 3 == 0"
             self._setup_device_hca_mapping()
