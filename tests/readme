@@ -146,3 +146,52 @@ torchrun --nproc-per-node=1 --nnodes=<nnodes> --node-rank=<rank> --master-addr=$
 - `EP size ... must be a multiple of ROCSHMEM_IPC_MNVL_NPES`：总卡数不是 MNVL_NPES 的整数倍。
 - lowl_multi 下不能开 `DEEPEP_ENABLE_LL_LAYERED_OPT`（分层 kernel 假设每机 8 卡），脚本里已 unset。
 - 已知问题：`norm` 模式 EP32（8 台机器）目前 dispatch 校验失败（`test_intranode.py` 中 `recv_topk_idx.eq(i).sum() == count`），EP8/EP16 正常。
+
+## 四、节点间高吞吐一致性检验（consistency_check.sh）
+
+用于验证节点间高吞吐（`norm`）测试在相同输入、相同 seed 下各 rank 的输出校验和是否一致（例如对比修改前后的两个版本，或同一版本两次运行）。
+
+原理：在固定 seed 下运行 `test_internode.test_main` 的全部正确性用例（`skip_benchmark=True`，不做性能 tuning），每个 rank 把 dispatch 输出张量的 hash 累加值写入共享目录的 `rank_XXX.hash`，再逐 rank 对比。校验和相等不能证明所有输出逐位一致。每次运行请使用新的 label，避免复用旧结果。
+
+### 4.1 运行
+
+每个节点执行一次（类似 `run_test.sh`），`PYTHONPATH` 决定测试哪个 `deep_ep` 版本：
+
+```bash
+# 4 节点 EP32：每个节点上执行一次，node-rank 依次为 0..3
+# 先将 MASTER_ADDR 设为节点 0 的可达地址，CONSISTENCY_DIR 设为所有节点共享的目录
+# 例：测试某个 wheel 版本
+bash consistency_check.sh run 4 <node-rank> baseline
+# 测试源码目录版本（需要先编译）
+bash consistency_check.sh run 4 <node-rank> candidate
+```
+
+每个节点运行完会打印本节点 8 个 rank 的 `CONSISTENCY_HASH rank=<r> seed=<seed> value=<hash>`，并把 `rank_XXX.hash` 写到 `$CONSISTENCY_DIR/<label>/` 下（同目录还有 `node<node-rank>.log`）。
+
+### 4.2 对比
+
+任意节点执行一次即可（结果在共享目录）：
+
+```bash
+bash consistency_check.sh compare <labelA> <labelB> [expected_ranks]
+# 例如 EP32 要求 32 个 rank：
+bash consistency_check.sh compare baseline candidate 32
+```
+
+- 一致：输出 `✅ 一致性检验通过：N 个 rank 的 hash 完全一致`，退出码 0
+- 不一致：输出 `❌ 一致性检验失败` 及差异 rank 列表，退出码 1
+- 文件缺失、格式错误或 rank 编号不匹配：退出码 2
+- 会校验两次运行的 rank 数量一致（可选 `expected_ranks` 校验总数，如 EP32 为 32、EP16 为 16、EP64 为 64）
+
+### 4.3 环境变量与参数
+
+| 环境变量 | 说明 | 默认值 |
+|---|---|---|
+| `MASTER_ADDR` | 主节点 IP | 必须设置 |
+| `MASTER_PORT` | 主节点端口 | `1234` |
+| `CONSISTENCY_DIR` | 结果输出根目录 | `$PWD/consistency`（需共享） |
+| `SEED` | 随机种子（传给 `consistency_check.py --seed`） | `0` |
+
+`consistency_check.py` 还支持与 `test_internode.py` 相同的参数：`--num-processes`（默认 8）、`--num-tokens`（4096）、`--hidden`（7168）、`--num-topk-groups`（默认 `min(nnodes, 4)`）、`--num-topk`（8）、`--num-experts`（256），可直接在 `torchrun` 后追加。
+
+注意：脚本与 `run_test.sh` 一样通过 `torchrun` 启动，所有节点需使用同一份代码、同一组环境变量、同一个 `MASTER_ADDR/MASTER_PORT`。
