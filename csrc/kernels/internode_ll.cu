@@ -2545,7 +2545,7 @@ combine_ll_layered_opt(void* combined_x,
 
     // All CUs process the cross-node tokens first, initiating IB transmissions in advance,
     // and then processing the intra-node implementations to address the overlap between P2P and IB transmissions.
-    {
+    if (remote_node_count > 0) {
         const int inter_block_id = sm_id;
         const int base_blocks_per_remote = num_sms / remote_node_count;
         const int extra_blocks = num_sms % remote_node_count;
