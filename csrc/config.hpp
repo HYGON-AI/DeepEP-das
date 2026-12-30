@@ -135,7 +135,11 @@ struct Config {
             kNumMaxScales * sizeof(float) +
             sizeof(int4);
         
-        size_t num_single_rdma_control_bytes = (NUM_MAX_NVL_PEERS * 2 + 4) * sizeof(int);
+        // Pad rdma_channel_meta stride to 128B (32 ints for NUM_MAX_NVL_PEERS == 8) to avoid
+        // 64B cache-line false sharing between local GPU writes and remote NIC PeerDirect writes,
+        // plus 2 ints per send/recv half for uint64_t head and tail.
+        constexpr int kNumRDMAChannelMetaInts = ((NUM_MAX_NVL_PEERS * 2 + 2 + 31) / 32) * 32;
+        size_t num_single_rdma_control_bytes = (kNumRDMAChannelMetaInts + 2) * sizeof(int);
 
         size_t num_bytes = (num_single_rdma_bag_bytes * num_max_rdma_chunked_recv_tokens + num_single_rdma_control_bytes) *
             num_channels * num_rdma_ranks * 2;
