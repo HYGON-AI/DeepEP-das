@@ -138,13 +138,15 @@ def test_main(args: argparse.Namespace, num_sms: int,
                     assert gbl_num_tokens_per_expert.view(num_ranks, -1)[rank].tolist() == recv_num_tokens_per_expert_list
                     if not is_rand:
                         check_data(recv_x, recv_gbl_rank_prefix_sum)
+                    recv_topk_weights_clone = None
                     if with_topk:
                         # Check `topk_idx`
                         assert (recv_topk_idx.eq(-1) | ((recv_topk_idx >= 0) & (recv_topk_idx < (num_experts // num_ranks)))).sum().item() == recv_topk_idx.numel()
                         for i, count in enumerate(recv_num_tokens_per_expert_list):
                             assert recv_topk_idx.eq(i).sum().item() == count
 
-                        # Check `topk_weights`
+                        # Check `topk_weights`. Preserve the original values for the worst-case comparison below.
+                        recv_topk_weights_clone = recv_topk_weights.clone()
                         if not is_rand:
                             max_weights = recv_topk_weights.amax(dim=1, keepdim=True) # Shape: [Batch, 1]
                             recv_topk_weights = torch.where(recv_topk_idx == -1, max_weights, recv_topk_weights)
@@ -174,11 +176,65 @@ def test_main(args: argparse.Namespace, num_sms: int,
                     event.current_stream_wait() if async_mode else ()
                     check_x = combined_x.float() / is_token_in_rank.sum(dim=1).unsqueeze(1)
                     ref_x = x_pure_rand if is_rand else x
-                    assert calc_diff(check_x, ref_x) < 5e-4 if current_x is x_pure_rand_e4m3 else 5e-6
+                    assert calc_diff(check_x, ref_x) < (5e-4 if current_x is x_pure_rand_e4m3 else 5e-6)
                     if with_topk:
                         check_topk_weights = combined_topk_weights if is_rand else (combined_topk_weights / is_token_in_rank.sum(dim=1).unsqueeze(1))
                         ref_topk_weights = topk_weights_pure_rand if is_rand else topk_weights
                         assert calc_diff(check_topk_weights, ref_topk_weights) < 1e-9
+                    if with_topk:
+                        # Do not reuse symmetric buffers for worst-case dispatch until every rank
+                        # has completed the exact combine that still references them.
+                        group.barrier()
+                        torch.cuda.synchronize()
+
+                    # Run the fixed-capacity chain only after the exact-count chain has completed.
+                    if with_topk:
+                        num_worst_tokens = num_tokens * num_ranks
+                        worst_dispatch_args = dispatch_args.copy()
+                        worst_dispatch_args.update({'num_worst_tokens': num_worst_tokens})
+                        recv_worst_x, recv_worst_topk_idx, recv_worst_topk_weights, empty_list, worst_handle, event = \
+                            buffer.dispatch(**worst_dispatch_args)
+                        event.current_stream_wait() if async_mode else ()
+                        if isinstance(recv_worst_x, tuple):
+                            assert recv_worst_x[0].size(0) == num_worst_tokens
+                            assert recv_worst_x[1].size(0) == num_worst_tokens
+                            recv_worst_x = per_token_cast_pg_back(*recv_worst_x)
+
+                        actual_num_tokens = recv_x.size(0)
+                        assert not empty_list
+                        assert worst_handle[-4][-1].item() == actual_num_tokens
+                        assert num_worst_tokens == recv_worst_x.size(0)
+                        assert num_worst_tokens == recv_worst_topk_idx.size(0)
+                        assert num_worst_tokens == recv_worst_topk_weights.size(0)
+                        assert torch.equal(recv_x, recv_worst_x[:actual_num_tokens])
+                        assert torch.equal(recv_topk_idx, recv_worst_topk_idx[:actual_num_tokens])
+                        assert torch.equal(recv_topk_weights_clone, recv_worst_topk_weights[:actual_num_tokens])
+                        assert torch.all(recv_worst_topk_idx[actual_num_tokens:] == -1).item()
+                        if not is_rand:
+                            # Match the exact-count test's padding convention before combine.
+                            valid_worst_weights = recv_worst_topk_weights[:actual_num_tokens]
+                            max_worst_weights = valid_worst_weights.amax(dim=1, keepdim=True)
+                            recv_worst_topk_weights[:actual_num_tokens] = torch.where(
+                                recv_worst_topk_idx[:actual_num_tokens] == -1,
+                                max_worst_weights, valid_worst_weights)
+
+                    if with_topk:
+                        # Pass the full padded allocation: combine must obtain the real row count on device.
+                        # Compare the complete chain against this iteration's exact-count dispatch/combine.
+                        worst_combine_args = {'x': recv_worst_x, 'handle': worst_handle, 'config': config,
+                                              'async_finish': async_mode, 'topk_weights': recv_worst_topk_weights}
+                        if previous_mode:
+                            worst_combine_args.update({'previous_event': buffer.capture()})
+                        combined_worst_x, combined_worst_topk_weights, event = buffer.combine(**worst_combine_args)
+                        event.current_stream_wait() if async_mode else ()
+                        worst_x_diff = calc_diff(combined_worst_x, combined_x)
+                        worst_topk_diff = calc_diff(combined_worst_topk_weights, combined_topk_weights)
+                        assert worst_x_diff < 5e-6, f'worst-case combine x diff: {worst_x_diff}'
+                        assert worst_topk_diff < 1e-9, f'worst-case combine top-k diff: {worst_topk_diff}'
+                        # The next iteration also starts a non-cached dispatch; keep it behind
+                        # completion of this worst-case combine on every rank.
+                        group.barrier()
+                        torch.cuda.synchronize()
 
                     hash_value += hash_tensor(recv_x)
 
@@ -192,6 +248,7 @@ def test_main(args: argparse.Namespace, num_sms: int,
                         print(' passed', flush=True)
 
     if local_rank == 0:
+        print(f'[num_worst_tokens] Ordinary BF16/FP8 internode dispatch/combine passed (bound={num_tokens * num_ranks})', flush=True)
         print('', flush=True)
 
     if skip_benchmark:
@@ -295,10 +352,11 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         torch.manual_seed(rank + seed)
         ref_hash = 0
         for i in (num_sms, ):
-            ref_hash += test_main(args, i, local_rank, num_local_ranks, num_ranks, num_nodes, rank, buffer, group, args.pressure_test_mode == 1)
+            skip_benchmark = args.skip_benchmark or args.pressure_test_mode == 1
+            ref_hash += test_main(args, i, local_rank, num_local_ranks, num_ranks, num_nodes, rank, buffer, group, skip_benchmark)
             if local_rank == 0:
                 print('', flush=True)
-        if args.pressure_test_mode == 0:
+        if args.pressure_test_mode == 0 or args.skip_benchmark:
             break
         
         if local_rank == 0:
@@ -309,7 +367,8 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             torch.manual_seed(rank + seed)
             current_hash = 0
             for i in (num_sms, ):
-                current_hash += test_main(args, i, local_rank, num_local_ranks, num_ranks, num_nodes, rank, buffer, group, args.pressure_test_mode == 1)
+                current_hash += test_main(args, i, local_rank, num_local_ranks, num_ranks, num_nodes, rank, buffer, group,
+                                          args.skip_benchmark or args.pressure_test_mode == 1)
                 if local_rank == 0:
                     print('', flush=True)
             assert current_hash == ref_hash
@@ -343,6 +402,8 @@ if __name__ == '__main__':
                        help='Number of experts (default: 256')
     parser.add_argument('--test-ll-compatibility', action='store_true',
                         help='whether to test compatibility with low-latency kernels')
+    parser.add_argument('--skip-benchmark', action='store_true',
+                        help='run one correctness iteration without dispatch/combine tuning')
     args = parser.parse_args()
 
     # Set default `num_topk_groups` if not provided

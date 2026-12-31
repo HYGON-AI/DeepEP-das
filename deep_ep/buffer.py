@@ -560,7 +560,9 @@ class Buffer:
             topk_weights: `[num_tokens, num_topk]` with `torch.float`, the expert weights of each token to dispatch.
             expert_alignment: align the number of tokens received by each local expert to this variable.
             num_worst_tokens: the worst number of tokens to receive, if specified, there will be no CPU sync, and it
-                will be CUDA-graph compatible. Please also notice that this flag is for intranode only.
+                will be CUDA-graph compatible for both intranode and internode normal kernels. Internode forward
+                dispatch requires top-k IDs and weights in this mode. The bound must cover both the tokens
+                received by this rank and the RDMA tokens it forwards to all local ranks.
             config: the performance tuning config.
             previous_event: the event to wait before actually executing the kernel.
             async_finish: the current stream will not wait for the communication kernels to be finished if set.
@@ -589,18 +591,26 @@ class Buffer:
 
         # Internode
         if self.runtime.get_num_rdma_ranks() > 1:
-            # internode_dispatch has no scatter support; raise explicitly instead of relying on
-            # the num_worst_tokens assert below.
-            if (
-                scatter_x is not None
-                or scatter_x_scales is not None
-                or scatter_output_index is not None
-                or scatter_m_indices is not None
-            ):
-                raise NotImplementedError(
-                    "dispatch_scatter is only supported on the intranode path"
-                )
-            assert num_worst_tokens == 0, "Internode dispatch does not support `num_worst_tokens > 0`"
+            if self._fused_scatter is not None:
+                if (isinstance(x, tuple) or x.dtype != torch.bfloat16
+                        or scatter_x_scales is not None
+                        or num_recv_tokens_per_expert_as_cuda):
+                    raise NotImplementedError(
+                        "internode dispatch_scatter requires BF16 without scales or CUDA counts"
+                    )
+                if scatter_x is None or scatter_output_index is None:
+                    raise ValueError("internode dispatch_scatter requires scatter buffers")
+                if handle is None:
+                    if topk_idx is None or topk_weights is None:
+                        raise ValueError("uncached internode dispatch_scatter requires top-k IDs and weights")
+                else:
+                    if topk_idx is not None or topk_weights is not None:
+                        raise ValueError("cached internode dispatch_scatter does not take top-k IDs or weights")
+                    if scatter_m_indices is not None or scatter_topk_weights is not None:
+                        raise ValueError(
+                            "cached internode dispatch_scatter reuses forward m_indices and per-row weights; "
+                            "do not pass them again"
+                        )
             return self.internode_dispatch(
                 x,
                 handle,
@@ -615,6 +625,7 @@ class Buffer:
                 previous_event,
                 async_finish,
                 allocate_on_comm_stream,
+                num_worst_tokens=num_worst_tokens,
             )
 
         # Launch the kernel with cached or non-cached mode
@@ -786,15 +797,19 @@ class Buffer:
 
         # Internode
         if self.runtime.get_num_rdma_ranks() > 1:
-            # internode_combine lacks gather support; dropping these would send the expanded `x` verbatim.
-            if gather_index is not None or gather_topk_ids is not None or gather_weights is not None:
-                raise NotImplementedError(
-                    "combine_gather is only supported on the intranode combine path"
-                )
-            if out is not None or out_topk_weights is not None:
-                raise NotImplementedError(
-                    "caller-provided combine outputs are only supported on the intranode combine path"
-                )
+            if self._fused_gather is not None:
+                if x.dtype != torch.bfloat16 or bias is not None:
+                    raise NotImplementedError("internode combine_gather requires BF16 without bias")
+                if topk_weights is not None and (
+                    topk_weights.dtype != torch.float32
+                    or topk_weights.dim() != 1
+                    or topk_weights.size(0) != x.size(0)
+                ):
+                    raise ValueError(
+                        "internode combine_gather topk_weights must be FP32 [x.size(0)] weight gradients"
+                    )
+                if gather_index is None or gather_topk_ids is None or gather_weights is None:
+                    raise ValueError("internode combine_gather requires indices, top-k IDs and forward weights")
             return self.internode_combine(
                 x, handle, topk_weights, bias, config, previous_event, async_finish, allocate_on_comm_stream
             )
@@ -838,7 +853,15 @@ class Buffer:
         **kwargs,
     ):
         """Dispatch that also writes the expert-major layout, replacing a separate ep_scatter.
-        With num_worst_tokens size scatter_x for that bound plus per-expert alignment slack; without it the buffers are grown from the host-synced counts.
+        Internode supports BF16 with host counts or CUDA-graph-compatible `num_worst_tokens`,
+        plus optional fixed-capacity overflow, without scales. With a forward `handle`, pass only
+        the new payload and existing scatter buffers: cached replay reuses
+        `scatter_output_index` and must not be given top-k tensors, `scatter_m_indices` or
+        `scatter_topk_weights`. Read the payload from `scatter_x`, not the returned flat `recv_x`,
+        which is not populated. Up to 64 experts per rank and K <= 64 are supported; use K <= 8
+        above eight RDMA ranks.
+        With num_worst_tokens size scatter_x for `num_worst_tokens * num_topk` plus per-expert
+        alignment slack; without it the buffers are grown from the host-synced counts.
 
         `scatter_topk_weights` is an FP32 `[scatter_x.size(0)]` buffer that receives one routing
         weight per expert-major row, in the same row order as `scatter_x`; alignment padding reads 0.
@@ -876,12 +899,15 @@ class Buffer:
         """Combine that reduces the expanded MoE output itself, replacing a separate ep_gather.
         `x` has one row per (token, k); k with `gather_topk_ids[k] < 0` is skipped.
 
+        Internode supports BF16 forward, routing-weight gradients and caller-owned outputs.
+        Bias remains unsupported on the internode path.
         A `topk_weights` passed through `**kwargs` carries a weight *gradient* here, not a
         forward weight: it must be FP32 `[x.size(0)]`, one value per `x` row in the same row
         order as `dispatch_scatter`'s `scatter_topk_weights`, picked up through `gather_index`
-        exactly like `x` itself. The reduction still returns it as `[num_recv_tokens, num_topk]`
-        (same shape `recv_x` and `out`'s row count share), in original-token order; it is not
-        tied to `x.size(0)`.
+        exactly like `x` itself. The reduction returns `[num_source_tokens, num_topk]` in
+        original-token order, with the same row count as `recv_x` / `out`; its row count is
+        independent of the expanded `x.size(0)`. This transports externally computed routing
+        weight gradients; it is not a `torch.autograd` wrapper.
 
         `out` / `out_topk_weights` are caller-owned destinations written in place; the returned
         tensors then share their storage, so no result buffer is allocated or copied."""
@@ -908,6 +934,7 @@ class Buffer:
         previous_event: Optional[EventOverlap] = None,
         async_finish: bool = False,
         allocate_on_comm_stream: bool = False,
+        num_worst_tokens: int = 0,
     ) -> Tuple[
         Union[Tuple[torch.Tensor, torch.Tensor], torch.Tensor],
         Optional[torch.Tensor],
@@ -924,6 +951,9 @@ class Buffer:
 
         # Launch the kernel with cached or non-cached mode
         x, x_scales = x if isinstance(x, tuple) else (x, None)
+        scatter_x, _, scatter_index, scatter_m, drop_on_overflow, scatter_stats, scatter_weights = (
+            self._fused_scatter or (None, None, None, None, False, None, None)
+        )
         if handle is not None:
             assert topk_idx is None and topk_weights is None
             (
@@ -957,10 +987,13 @@ class Buffer:
                     gbl_channel_prefix_matrix,
                     recv_gbl_rank_prefix_sum,
                     expert_alignment,
+                    num_worst_tokens,
                     config,
                     getattr(previous_event, "event", None),
                     async_finish,
                     allocate_on_comm_stream,
+                    # Cached replay writes only payload rows; forward owns all routing metadata.
+                    scatter_x, scatter_index, None, None, drop_on_overflow, scatter_stats,
                 )
             )
             return (
@@ -1009,10 +1042,13 @@ class Buffer:
                 None,
                 None,
                 expert_alignment,
+                num_worst_tokens,
                 config,
                 getattr(previous_event, "event", None),
                 async_finish,
                 allocate_on_comm_stream,
+                scatter_x, scatter_index, scatter_m, scatter_weights,
+                drop_on_overflow, scatter_stats,
             )
             handle = (
                 is_token_in_rank,
@@ -1079,12 +1115,14 @@ class Buffer:
             rdma_channel_prefix_matrix,
             rdma_rank_prefix_sum,
             gbl_channel_prefix_matrix,
+            gbl_rank_prefix_sum,
             send_rdma_head,
             send_nvl_head,
             config,
             getattr(previous_event, "event", None),
             async_finish,
             allocate_on_comm_stream,
+            *(self._fused_gather if self._fused_gather is not None else (None,) * 5),
         )
         return combined_x, combined_topk_weights, EventOverlap(event)
 

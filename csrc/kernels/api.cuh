@@ -144,20 +144,41 @@ void combine_gather(hipDataType type, void *recv_x, const void *x, int x_rows, c
 // Internode kernels
 namespace internode {
 
+struct ScatterArgs {
+    int4 *x;
+    int *index, *m_indices;
+    float *weights;
+    int *counters;
+    // Non-null only for fixed-capacity overflow mode: exclusive valid-row limit per expert.
+    int *limits;
+    int rows, topk;
+};
+
+struct GatherArgs {
+    const int *index;
+    const int64_t *ids;
+    const float *weights;
+    int topk, rows;
+};
+
+// The sender reserves this many per-token destination slots at most.
+constexpr int kMaxTopkRDMARanks = 8;
+
 int get_source_meta_bytes();
 
 void notify_dispatch(const int *num_tokens_per_rank, int *moe_recv_counter_mapped, int num_ranks,
                      const int *num_tokens_per_rdma_rank, int *moe_recv_rdma_counter_mapped,
                      const int *num_tokens_per_expert, int *moe_recv_expert_counter_mapped,
                      int num_experts, const bool *is_token_in_rank, int num_tokens,
-                     int num_channels, int hidden_int4, int num_scales, int num_topk,
+                     int num_worst_tokens, int num_channels, int hidden_int4, int num_scales, int num_topk,
                      int expert_alignment, int *rdma_channel_prefix_matrix,
                      int *recv_rdma_rank_prefix_sum, int *gbl_channel_prefix_matrix,
                      int *recv_gbl_rank_prefix_sum, void *rdma_buffer_ptr, void *rdma_buffer_ptr_hdp,
                      int num_max_rdma_chunked_recv_tokens, void **buffer_ptrs,
                      int num_max_nvl_chunked_recv_tokens, int **barrier_signal_ptrs, int rank,
                      hipStream_t stream, int64_t num_rdma_bytes, int64_t num_nvl_bytes,
-                     bool low_latency_mode);
+                     bool low_latency_mode, int *scatter_counters, int *scatter_limits,
+                     int *scatter_stats, int scatter_capacity);
 
 void dispatch(void *recv_x, float *recv_x_scales, int64_t *recv_topk_idx, float *recv_topk_weights,
               void *recv_src_meta, const void *x, const float *x_scales, const int64_t *topk_idx,
@@ -171,7 +192,7 @@ void dispatch(void *recv_x, float *recv_x_scales, int64_t *recv_topk_idx, float 
               int num_max_rdma_chunked_recv_tokens, void **buffer_ptrs,
               int num_max_nvl_chunked_send_tokens, int num_max_nvl_chunked_recv_tokens, int rank,
               int num_ranks, bool is_cached_dispatch, hipStream_t stream, int num_channels,
-              bool low_latency_mode, bool rdma_atomic_set = false);
+              bool low_latency_mode, bool rdma_atomic_set, ScatterArgs scatter);
 
 void cached_notify(int hidden_int4, int num_scales, int num_topk_idx, int num_topk_weights,
                    int num_ranks, int num_channels, int num_combined_tokens,
@@ -187,12 +208,13 @@ void combine(hipDataType type, void *combined_x, float *combined_topk_weights,
              const void *bias_0, const void *bias_1, const int *combined_rdma_head,
              const int *combined_nvl_head, const void *src_meta,
              const int *rdma_channel_prefix_matrix, const int *rdma_rank_prefix_sum,
-             const int *gbl_channel_prefix_matrix, int num_tokens, int num_combined_tokens,
-             int hidden, int num_topk, void *rdma_buffer_ptr, void *rdma_buffer_ptr_hdp, int num_max_rdma_chunked_send_tokens,
+             const int *gbl_channel_prefix_matrix, const int *gbl_rank_prefix_sum,
+             int num_tokens, int num_combined_tokens, int hidden, int num_topk,
+             void *rdma_buffer_ptr, void *rdma_buffer_ptr_hdp, int num_max_rdma_chunked_send_tokens,
              int num_max_rdma_chunked_recv_tokens, void **buffer_ptrs,
              int num_max_nvl_chunked_send_tokens, int num_max_nvl_chunked_recv_tokens, int rank,
              int num_ranks, hipStream_t stream, int num_channels, bool low_latency_mode,
-             bool rdma_atomic_set = false);
+             bool rdma_atomic_set, GatherArgs gather);
 
 } // namespace internode
 
