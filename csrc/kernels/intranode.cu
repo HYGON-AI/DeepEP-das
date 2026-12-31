@@ -6,6 +6,7 @@
 #include "hip/hip_runtime.h"
 #include "launch.cuh"
 #include "utils.cuh"
+#include "fused_moe.cuh"
 
 namespace deep_ep {
 
@@ -1061,68 +1062,6 @@ void cached_notify_combine_super_node(void **buffer_ptrs, int *send_head, int nu
     SETUP_LAUNCH_CONFIG(1 + num_channels, num_threads, stream);
     SWITCH_RANKS(CACHED_NOTIFY_COMBINE_SUPER_NODE);
 #undef CACHED_NOTIFY_COMBINE_SUPER_NODE
-}
-
-// fp32, k ascending, one final cast: numerically equivalent to a standalone ep_gather, but
-// each contributing rank's partial sum takes one extra bf16 round-trip through its slot.
-template <typename dtype_t, int kConcK, int kTileInt4>
-__forceinline__ __device__ void
-fused_gather_store(int4 *dst, const int4 *x_int4, int hidden_int4, int gather_topk,
-                   int gk_row, float gk_w, int lane_id) {
-    constexpr int kDtypePerInt4 = sizeof(int4) / sizeof(dtype_t);
-    for (int c0 = 0; c0 < hidden_int4; c0 += kTileInt4 * kWarpSize) {
-        float acc[kTileInt4][kDtypePerInt4] = {};
-        for (int k0 = 0; k0 < gather_topk; k0 += kConcK) {
-            int4  stage[kConcK][kTileInt4];
-            int   rows[kConcK];
-            float ws[kConcK];
-#pragma unroll
-            for (int u = 0; u < kConcK; ++u) {
-                const int k = k0 + u;
-                rows[u]     = (k < gather_topk) ? shfl_sync(gk_row, k) : -1;
-                ws[u]       = (k < gather_topk) ? shfl_sync(gk_w, k) : 0.0f;
-            }
-#pragma unroll
-            for (int u = 0; u < kConcK; ++u) {
-                // Skipping the load beats clamping the row and loading anyway (measured 2.1x slower).
-                if (rows[u] < 0)
-                    continue;
-                auto src_ptr = x_int4 + static_cast<int64_t>(rows[u]) * hidden_int4;
-#pragma unroll
-                for (int v = 0; v < kTileInt4; ++v) {
-                    const int c = c0 + v * kWarpSize + lane_id;
-                    if (c < hidden_int4)
-                        stage[u][v] = ld_nc_global(src_ptr + c);
-                }
-            }
-#pragma unroll
-            for (int u = 0; u < kConcK; ++u) {
-                if (rows[u] < 0)
-                    continue;
-#pragma unroll
-                for (int v = 0; v < kTileInt4; ++v) {
-                    if (c0 + v * kWarpSize + lane_id >= hidden_int4)
-                        continue;
-                    auto sv = reinterpret_cast<const dtype_t *>(stage[u] + v);
-#pragma unroll
-                    for (int j = 0; j < kDtypePerInt4; ++j)
-                        acc[v][j] += static_cast<float>(sv[j]) * ws[u];
-                }
-            }
-        }
-#pragma unroll
-        for (int v = 0; v < kTileInt4; ++v) {
-            const int c = c0 + v * kWarpSize + lane_id;
-            if (c >= hidden_int4)
-                continue;
-            int4 out_int4;
-            auto ov = reinterpret_cast<dtype_t *>(&out_int4);
-#pragma unroll
-            for (int j = 0; j < kDtypePerInt4; ++j)
-                ov[j] = static_cast<dtype_t>(acc[v][j]);
-            st_na_global(dst + c, out_int4);
-        }
-    }
 }
 
 template <typename dtype_t, int kNumRanks, int kNumThreads, bool kSuperNode>

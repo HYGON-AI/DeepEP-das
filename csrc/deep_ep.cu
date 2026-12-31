@@ -1463,9 +1463,15 @@ Buffer::internode_dispatch(const torch::Tensor &x, const std::optional<torch::Te
                            const std::optional<torch::Tensor> &cached_recv_rdma_rank_prefix_sum,
                            const std::optional<torch::Tensor> &cached_gbl_channel_prefix_matrix,
                            const std::optional<torch::Tensor> &cached_recv_gbl_rank_prefix_sum,
-                           int expert_alignment, const Config &config,
+                           int expert_alignment, int num_worst_tokens, const Config &config,
                            std::optional<EventHandle> &previous_event, bool async,
-                           bool allocate_on_comm_stream) {
+                           bool allocate_on_comm_stream,
+                           const std::optional<torch::Tensor> &scatter_x,
+                           const std::optional<torch::Tensor> &scatter_output_index,
+                           const std::optional<torch::Tensor> &scatter_m_indices,
+                           const std::optional<torch::Tensor> &scatter_topk_weights,
+                           bool drop_on_overflow,
+                           const std::optional<torch::Tensor> &scatter_stats) {
 #ifndef DISABLE_ROCSHMEM
     // In dispatch, CPU will busy-wait until GPU receive tensor size metadata from other ranks,
     // which can be quite long. If users of DeepEP need to execute other Python code on other
@@ -1553,6 +1559,11 @@ Buffer::internode_dispatch(const torch::Tensor &x, const std::optional<torch::Te
         topk_idx_ptr     = topk_idx->data_ptr<int64_t>();
         topk_weights_ptr = topk_weights->data_ptr<float>();
     }
+    EP_HOST_ASSERT(num_worst_tokens >= 0);
+    if (not cached_mode and num_worst_tokens > 0) {
+        // Graph replay cannot repair a missing route table or resize its outputs on the host.
+        EP_HOST_ASSERT(topk_idx.has_value() and topk_weights.has_value());
+    }
 
     // FP8 scales checks
     float *x_scales_ptr = nullptr;
@@ -1567,6 +1578,66 @@ Buffer::internode_dispatch(const torch::Tensor &x, const std::optional<torch::Te
         x_scales_ptr        = static_cast<float *>(x_scales->data_ptr());
         scale_token_stride  = static_cast<int>(x_scales->stride(0));
         scale_hidden_stride = static_cast<int>(x_scales->stride(1));
+    }
+
+    EP_HOST_ASSERT(scatter_x.has_value() == scatter_output_index.has_value());
+    EP_HOST_ASSERT(scatter_x or (not scatter_m_indices and not scatter_topk_weights));
+    EP_HOST_ASSERT(not drop_on_overflow or scatter_x.has_value());
+    EP_HOST_ASSERT(not scatter_stats.has_value() or (drop_on_overflow and scatter_x.has_value()));
+    if (scatter_x) {
+        EP_HOST_ASSERT(not x_scales and x.is_cuda() and x.scalar_type() == torch::kBFloat16);
+        EP_HOST_ASSERT(scatter_output_index->dim() == 2);
+        const int scatter_topk = cached_mode ? static_cast<int>(scatter_output_index->size(1)) : num_topk;
+        EP_HOST_ASSERT(scatter_topk > 0 and scatter_topk <= kWarpSize and expert_alignment > 0);
+        EP_HOST_ASSERT(std::min(scatter_topk, num_rdma_ranks) <= internode::kMaxTopkRDMARanks);
+        EP_HOST_ASSERT(num_experts % num_ranks == 0 and num_local_experts <= kWarpSize);
+        if (cached_mode) {
+            // Replay has no routing tensors: the existing index completely describes placement.
+            EP_HOST_ASSERT(not scatter_m_indices and not scatter_topk_weights);
+            EP_HOST_ASSERT(scatter_output_index->size(0) == cached_num_recv_tokens);
+        } else {
+            EP_HOST_ASSERT(topk_idx->device() == x.device() and topk_weights->device() == x.device());
+        }
+        for (const auto &t : {scatter_x, scatter_output_index, scatter_m_indices,
+                              scatter_topk_weights, scatter_stats})
+            EP_HOST_ASSERT(not t or (t->device() == x.device() and t->is_contiguous()));
+        EP_HOST_ASSERT(scatter_x->dim() == 2 and scatter_x->size(1) == hidden and
+                       scatter_x->scalar_type() == torch::kBFloat16 and
+                       scatter_x->size(0) <= std::numeric_limits<int>::max());
+        EP_HOST_ASSERT(scatter_output_index->dim() == 2 and scatter_output_index->size(1) == scatter_topk and
+                       scatter_output_index->scalar_type() == torch::kInt32);
+        EP_HOST_ASSERT(not scatter_m_indices or (scatter_m_indices->dim() == 1 and
+                       scatter_m_indices->scalar_type() == torch::kInt32));
+        EP_HOST_ASSERT(not scatter_topk_weights or (scatter_topk_weights->dim() == 1 and
+                       scatter_topk_weights->scalar_type() == torch::kFloat32));
+        if (drop_on_overflow and not cached_mode) {
+            // Fixed-capacity destinations cannot grow after the notified counts arrive.
+            EP_HOST_ASSERT(scatter_x->size(0) > 0);
+            EP_HOST_ASSERT(not scatter_m_indices or
+                           scatter_m_indices->numel() >= scatter_x->size(0));
+            EP_HOST_ASSERT(not scatter_topk_weights or
+                           scatter_topk_weights->numel() >= scatter_x->size(0));
+            if (scatter_stats) {
+                EP_HOST_ASSERT(scatter_stats->scalar_type() == torch::kInt32 and
+                               scatter_stats->dim() == 2);
+                EP_HOST_ASSERT(scatter_stats->size(0) == 4 and
+                               scatter_stats->size(1) == num_local_experts);
+            }
+        }
+        if (not cached_mode and num_worst_tokens > 0) {
+            // Every replay sees the same addresses. The route table covers worst-case received
+            // tokens; the expert-major table covers K routes per token plus alignment padding.
+            EP_HOST_ASSERT(scatter_output_index->size(0) >= num_worst_tokens);
+            EP_HOST_ASSERT(not scatter_m_indices or
+                           scatter_m_indices->numel() >= scatter_x->size(0));
+            EP_HOST_ASSERT(not scatter_topk_weights or
+                           scatter_topk_weights->numel() >= scatter_x->size(0));
+            if (not drop_on_overflow) {
+                const int64_t required_rows = static_cast<int64_t>(num_worst_tokens) * num_topk +
+                    static_cast<int64_t>(num_local_experts) * (expert_alignment - 1);
+                EP_HOST_ASSERT(scatter_x->size(0) >= required_rows);
+            }
+        }
     }
 
     // Allocate all tensors on comm stream if set
@@ -1591,6 +1662,21 @@ Buffer::internode_dispatch(const torch::Tensor &x, const std::optional<torch::Te
     auto             gbl_channel_prefix_matrix  = torch::Tensor();
     auto             recv_gbl_rank_prefix_sum   = torch::Tensor();
     std::vector<int> num_recv_tokens_per_expert_list;
+
+    internode::ScatterArgs scatter{};
+    std::optional<torch::Tensor> scatter_counters, scatter_limits;
+    if (scatter_x) {
+        scatter.topk = cached_mode ? static_cast<int>(scatter_output_index->size(1)) : num_topk;
+        if (not cached_mode) {
+            scatter_counters = torch::empty({num_local_experts}, x.options().dtype(torch::kInt32));
+            scatter.counters = scatter_counters->data_ptr<int>();
+            if (drop_on_overflow) {
+                // notify_dispatch publishes the exclusive valid-row limit for each local expert.
+                scatter_limits = torch::empty({num_local_experts}, x.options().dtype(torch::kInt32));
+                scatter.limits = scatter_limits->data_ptr<int>();
+            }
+        }
+    }
 
     // Barrier or send sizes
     if (cached_mode) {
@@ -1618,8 +1704,11 @@ Buffer::internode_dispatch(const torch::Tensor &x, const std::optional<torch::Te
         gbl_channel_prefix_matrix =
             torch::empty({num_ranks, num_channels},
                          torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
-        recv_gbl_rank_prefix_sum = torch::empty(
-            {num_ranks}, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
+        // One private trailing entry carries num_worst_tokens from notify to dispatch. Return
+        // the original [num_ranks] view so the handle layout and cached checks stay unchanged.
+        auto recv_gbl_rank_prefix_sum_storage = torch::empty(
+            {num_ranks + 1}, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
+        recv_gbl_rank_prefix_sum = recv_gbl_rank_prefix_sum_storage.slice(0, 0, num_ranks);
 
         // Send sizes
         *moe_recv_counter = -1, *moe_recv_rdma_counter = -1;
@@ -1629,43 +1718,98 @@ Buffer::internode_dispatch(const torch::Tensor &x, const std::optional<torch::Te
             num_tokens_per_rank->data_ptr<int>(), moe_recv_counter_mapped, num_ranks,
             num_tokens_per_rdma_rank->data_ptr<int>(), moe_recv_rdma_counter_mapped,
             num_tokens_per_expert->data_ptr<int>(), moe_recv_expert_counter_mapped, num_experts,
-            is_token_in_rank.data_ptr<bool>(), num_tokens, num_channels, hidden_int4, num_scales,
+            is_token_in_rank.data_ptr<bool>(), num_tokens, num_worst_tokens, num_channels, hidden_int4, num_scales,
             num_topk, expert_alignment, rdma_channel_prefix_matrix.data_ptr<int>(),
             recv_rdma_rank_prefix_sum.data_ptr<int>(), gbl_channel_prefix_matrix.data_ptr<int>(),
             recv_gbl_rank_prefix_sum.data_ptr<int>(), rdma_buffer_ptr, rdma_buffer_ptr_hdp,
             config.num_max_rdma_chunked_recv_tokens, buffer_ptrs_gpu,
             config.num_max_nvl_chunked_recv_tokens, barrier_signal_ptrs_gpu, rank, comm_stream,
             config.get_rdma_buffer_size_hint(hidden_int4 * sizeof(int4), num_ranks), num_nvl_bytes,
-            low_latency_mode);
+            low_latency_mode, scatter.counters, scatter.limits,
+            scatter_stats ? scatter_stats->data_ptr<int>() : nullptr,
+            drop_on_overflow ? static_cast<int>(scatter_x->size(0)) : 0);
 
-        // Synchronize total received tokens and tokens per expert
-        auto start_time = std::chrono::high_resolution_clock::now();
-        while (true) {
-            // Read total count
-            num_recv_tokens      = static_cast<int>(*moe_recv_counter);
-            num_rdma_recv_tokens = static_cast<int>(*moe_recv_rdma_counter);
+        if (num_worst_tokens > 0) {
+            // CUDA-graph mode: all sizes stay on the device and outputs use the caller's bound.
+            num_recv_tokens = num_worst_tokens;
+            num_rdma_recv_tokens = num_worst_tokens;
+        } else {
+            // Synchronize total received tokens and tokens per expert
+            auto start_time = std::chrono::high_resolution_clock::now();
+            while (true) {
+                // Read total count
+                num_recv_tokens      = static_cast<int>(*moe_recv_counter);
+                num_rdma_recv_tokens = static_cast<int>(*moe_recv_rdma_counter);
 
-            // Read per-expert count
-            bool ready = (num_recv_tokens >= 0) and (num_rdma_recv_tokens >= 0);
-            for (int i = 0; i < num_local_experts and ready; ++i)
-                ready &= moe_recv_expert_counter[i] >= 0;
+                // Read per-expert count
+                bool ready = (num_recv_tokens >= 0) and (num_rdma_recv_tokens >= 0);
+                for (int i = 0; i < num_local_experts and ready; ++i)
+                    ready &= moe_recv_expert_counter[i] >= 0;
 
-            if (ready)
-                break;
+                if (ready)
+                    break;
 
-            // Timeout check
-            if (std::chrono::duration_cast<std::chrono::seconds>(
-                    std::chrono::high_resolution_clock::now() - start_time)
-                    .count() > get_num_cpu_timeout_secs()) {
-                printf("Global rank: %d, num_recv_tokens: %d, num_rdma_recv_tokens: %d\n", rank,
-                       num_recv_tokens, num_rdma_recv_tokens);
-                for (int i = 0; i < num_local_experts; ++i)
-                    printf("moe_recv_expert_counter[%d]: %d\n", i, moe_recv_expert_counter[i]);
-                throw std::runtime_error("DeepEP error: timeout (dispatch CPU)");
+                // Timeout check
+                if (std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::high_resolution_clock::now() - start_time)
+                        .count() > get_num_cpu_timeout_secs()) {
+                    printf("Global rank: %d, num_recv_tokens: %d, num_rdma_recv_tokens: %d\n", rank,
+                           num_recv_tokens, num_rdma_recv_tokens);
+                    for (int i = 0; i < num_local_experts; ++i)
+                        printf("moe_recv_expert_counter[%d]: %d\n", i, moe_recv_expert_counter[i]);
+                    throw std::runtime_error("DeepEP error: timeout (dispatch CPU)");
+                }
             }
+            num_recv_tokens_per_expert_list =
+                std::vector<int>(moe_recv_expert_counter, moe_recv_expert_counter + num_local_experts);
         }
-        num_recv_tokens_per_expert_list =
-            std::vector<int>(moe_recv_expert_counter, moe_recv_expert_counter + num_local_experts);
+    }
+
+    if (scatter_x) {
+        // Overflow grants are already capped by notify_dispatch. The fixed capacity, rather than
+        // their sum, is the valid replay/index bound; all other paths retain the sized-from-counts
+        // behavior. Only the route-major output index may grow in fixed-capacity mode.
+        int64_t rows = (cached_mode or drop_on_overflow or num_worst_tokens > 0)
+            ? scatter_x->size(0) : 0;
+        if (not cached_mode) {
+            if (not drop_on_overflow and num_worst_tokens == 0) {
+                for (int count : num_recv_tokens_per_expert_list)
+                    rows += count;
+            }
+            EP_HOST_ASSERT(rows <= std::numeric_limits<int>::max());
+            // Caller buffers belong to the compute stream. A growing resize may enqueue a copy.
+            if (allocate_on_comm_stream)
+                set_current_torch_stream(compute_stream);
+            const bool grow = scatter_x->size(0) < rows or scatter_output_index->size(0) < num_recv_tokens or
+                              (scatter_m_indices and scatter_m_indices->numel() < rows) or
+                              (scatter_topk_weights and scatter_topk_weights->numel() < std::max(rows, scatter_x->size(0)));
+            if (not drop_on_overflow) {
+                if (scatter_x->size(0) < rows)
+                    scatter_x->resize_({rows, hidden});
+                if (scatter_m_indices and scatter_m_indices->numel() < rows)
+                    scatter_m_indices->resize_({rows});
+                if (scatter_topk_weights and scatter_topk_weights->numel() < scatter_x->size(0))
+                    scatter_topk_weights->resize_({scatter_x->size(0)});
+            }
+            scatter_output_index->resize_({num_recv_tokens, num_topk});
+            if (allocate_on_comm_stream)
+                set_current_torch_stream(comm_stream);
+            if (grow)
+                stream_wait(comm_stream, compute_stream);
+        }
+
+        // Cached replay keeps both capacities and all existing routing metadata unchanged.
+        scatter.rows = static_cast<int>(rows);
+        scatter.x = static_cast<int4 *>(scatter_x->data_ptr());
+        scatter.index = scatter_output_index->data_ptr<int>();
+        if (not cached_mode and scatter_m_indices and scatter_m_indices->numel()) {
+            scatter.m_indices = scatter_m_indices->data_ptr<int>();
+            CUDA_CHECK(hipMemsetAsync(scatter.m_indices, 0xff, scatter_m_indices->nbytes(), comm_stream));
+        }
+        if (not cached_mode and scatter_topk_weights and scatter_topk_weights->numel()) {
+            scatter.weights = scatter_topk_weights->data_ptr<float>();
+            CUDA_CHECK(hipMemsetAsync(scatter.weights, 0, scatter_topk_weights->nbytes(), comm_stream));
+        }
     }
 
     // Allocate new tensors
@@ -1729,7 +1873,7 @@ Buffer::internode_dispatch(const torch::Tensor &x, const std::optional<torch::Te
         config.num_max_rdma_chunked_send_tokens, config.num_max_rdma_chunked_recv_tokens,
         buffer_ptrs_gpu, config.num_max_nvl_chunked_send_tokens,
         config.num_max_nvl_chunked_recv_tokens, rank, num_ranks, cached_mode, comm_stream,
-        num_channels, low_latency_mode, rdma_atomic_set);
+        num_channels, low_latency_mode, rdma_atomic_set, scatter);
 
     // Wait streams
     std::optional<EventHandle> event;
@@ -1748,7 +1892,8 @@ Buffer::internode_dispatch(const torch::Tensor &x, const std::optional<torch::Te
               cached_recv_rdma_rank_prefix_sum, cached_gbl_channel_prefix_matrix,
               cached_recv_gbl_rank_prefix_sum, recv_topk_idx, recv_topk_weights, recv_x_scales,
               recv_rdma_channel_prefix_matrix, recv_gbl_channel_prefix_matrix, send_rdma_head,
-              send_nvl_head, recv_src_meta}) {
+              send_nvl_head, recv_src_meta, scatter_x, scatter_output_index, scatter_m_indices,
+              scatter_topk_weights, scatter_stats, scatter_counters, scatter_limits}) {
             to.has_value() ? to->record_stream(comm_stream) : void();
             if (allocate_on_comm_stream)
                 to.has_value() ? to->record_stream(compute_stream) : void();
@@ -1790,9 +1935,15 @@ Buffer::internode_combine(
     const std::optional<torch::Tensor> &bias_0, const std::optional<torch::Tensor> &bias_1,
     const torch::Tensor &src_meta, const torch::Tensor &is_combined_token_in_rank,
     const torch::Tensor &rdma_channel_prefix_matrix, const torch::Tensor &rdma_rank_prefix_sum,
-    const torch::Tensor &gbl_channel_prefix_matrix, const torch::Tensor &combined_rdma_head,
-    const torch::Tensor &combined_nvl_head, const Config &config,
-    std::optional<EventHandle> &previous_event, bool async, bool allocate_on_comm_stream) {
+    const torch::Tensor &gbl_channel_prefix_matrix, const torch::Tensor &gbl_rank_prefix_sum,
+    const torch::Tensor &combined_rdma_head, const torch::Tensor &combined_nvl_head,
+    const Config &config,
+    std::optional<EventHandle> &previous_event, bool async, bool allocate_on_comm_stream,
+    const std::optional<torch::Tensor> &gather_index,
+    const std::optional<torch::Tensor> &gather_topk_ids,
+    const std::optional<torch::Tensor> &gather_weights,
+    const std::optional<torch::Tensor> &out,
+    const std::optional<torch::Tensor> &out_topk_weights) {
 #ifndef DISABLE_ROCSHMEM
     const int num_channels = config.num_sms / NUM_INTERNODE_DISPATCH_BLOCKS_PER_CHANNEL;
     EP_HOST_ASSERT(config.num_sms % NUM_INTERNODE_DISPATCH_BLOCKS_PER_CHANNEL == 0);
@@ -1812,6 +1963,8 @@ Buffer::internode_combine(
     EP_HOST_ASSERT(gbl_channel_prefix_matrix.dim() == 2 and
                        gbl_channel_prefix_matrix.is_contiguous() and
                        gbl_channel_prefix_matrix.scalar_type() == torch::kInt32);
+    EP_HOST_ASSERT(gbl_rank_prefix_sum.dim() == 1 and gbl_rank_prefix_sum.is_contiguous() and
+                       gbl_rank_prefix_sum.scalar_type() == torch::kInt32);
     EP_HOST_ASSERT(combined_rdma_head.dim() == 2 and combined_rdma_head.is_contiguous() and
                        combined_rdma_head.scalar_type() == torch::kInt32);
     EP_HOST_ASSERT(combined_nvl_head.dim() == 2 and combined_nvl_head.is_contiguous() and
@@ -1829,11 +1982,73 @@ Buffer::internode_combine(
     EP_HOST_ASSERT(rdma_rank_prefix_sum.size(0) == num_rdma_ranks);
     EP_HOST_ASSERT(gbl_channel_prefix_matrix.size(0) == num_ranks and
                        gbl_channel_prefix_matrix.size(1) == num_channels);
+    EP_HOST_ASSERT(gbl_rank_prefix_sum.size(0) == num_ranks);
     EP_HOST_ASSERT(combined_rdma_head.dim() == 2 and
                        combined_rdma_head.size(0) == num_combined_tokens and
                        combined_rdma_head.size(1) == num_rdma_ranks);
     EP_HOST_ASSERT(combined_nvl_head.dim() == 2 and
                        combined_nvl_head.size(1) == NUM_MAX_NVL_PEERS);
+
+    internode::GatherArgs gather{};
+    EP_HOST_ASSERT(gather_index.has_value() == gather_topk_ids.has_value() and
+                   gather_index.has_value() == gather_weights.has_value());
+    if (gather_index) {
+        // Fused gather is BF16-only, but it also accepts the routing-weight gradient used by
+        // the training backward path. Bias remains unsupported by the internode kernel.
+        EP_HOST_ASSERT(x.is_cuda() and x.scalar_type() == torch::kBFloat16 and not bias_0 and not bias_1);
+        EP_HOST_ASSERT(gather_index->dim() == 2 and gather_index->size(0) == src_meta.size(0) and
+                       gather_index->scalar_type() == torch::kInt32);
+        EP_HOST_ASSERT(gather_topk_ids->scalar_type() == torch::kInt64 and
+                       gather_weights->scalar_type() == torch::kFloat32);
+        EP_HOST_ASSERT(gather_index->size(1) > 0 and gather_index->size(1) <= kWarpSize);
+        EP_HOST_ASSERT(std::min(static_cast<int>(gather_index->size(1)), num_rdma_ranks) <= internode::kMaxTopkRDMARanks);
+        for (const auto &t : {gather_index, gather_topk_ids, gather_weights})
+            EP_HOST_ASSERT(t->device() == x.device() and t->is_contiguous() and t->sizes() == gather_index->sizes());
+        EP_HOST_ASSERT(x.size(0) <= std::numeric_limits<int>::max() and
+                       src_meta.size(0) <= std::numeric_limits<int>::max() and src_meta.device() == x.device());
+        gather = {gather_index->data_ptr<int>(), gather_topk_ids->data_ptr<int64_t>(), gather_weights->data_ptr<float>(),
+                  static_cast<int>(gather_index->size(1)), static_cast<int>(x.size(0))};
+        // The transport counts received tokens, not the expanded, padded expert rows.
+        num_tokens = static_cast<int>(src_meta.size(0));
+    }
+
+    // Validate all caller inputs before switching the current stream. Otherwise an exception can
+    // leave the caller on the communication stream when allocate_on_comm_stream is enabled.
+    int    num_topk         = 0;
+    float *topk_weights_ptr = nullptr;
+    if (topk_weights.has_value()) {
+        EP_HOST_ASSERT(topk_weights->is_contiguous() and topk_weights->device() == x.device());
+        EP_HOST_ASSERT(topk_weights->scalar_type() == torch::kFloat32);
+        if (gather_index) {
+            // combine_gather receives one gradient per expert-major row. The kernel maps it
+            // back to [token, top-k] through gather_index while sending the route data.
+            EP_HOST_ASSERT(topk_weights->dim() == 1 and topk_weights->size(0) == x.size(0));
+            num_topk = static_cast<int>(gather_index->size(1));
+        } else {
+            EP_HOST_ASSERT(topk_weights->dim() == 2 and topk_weights->size(0) == num_tokens);
+            num_topk = static_cast<int>(topk_weights->size(1));
+        }
+        // The combine kernels assign one top-k column per lane; wider inputs would be left unwritten.
+        EP_HOST_ASSERT(num_topk <= kWarpSize);
+        topk_weights_ptr = topk_weights->data_ptr<float>();
+    }
+
+    // Validate caller-owned outputs before switching streams. The kernel writes them in place and
+    // returns tensors sharing their storage, so no result allocation or device-to-device copy is
+    // needed. This is also required for fixed-address use cases such as graph replay.
+    if (out.has_value()) {
+        EP_HOST_ASSERT(out->dim() == 2 and out->is_contiguous());
+        EP_HOST_ASSERT(out->size(0) == num_combined_tokens and out->size(1) == hidden);
+        EP_HOST_ASSERT(out->scalar_type() == x.scalar_type() and out->device() == x.device());
+    }
+    if (out_topk_weights.has_value()) {
+        EP_HOST_ASSERT(topk_weights.has_value());
+        EP_HOST_ASSERT(out_topk_weights->dim() == 2 and out_topk_weights->is_contiguous());
+        EP_HOST_ASSERT(out_topk_weights->size(0) == num_combined_tokens and
+                       out_topk_weights->size(1) == num_topk);
+        EP_HOST_ASSERT(out_topk_weights->scalar_type() == torch::kFloat32 and
+                       out_topk_weights->device() == x.device());
+    }
 
     // Allocate all tensors on comm stream if set
     // NOTES: do not allocate tensors upfront!
@@ -1850,19 +2065,12 @@ Buffer::internode_combine(
         stream_wait(comm_stream, compute_stream);
     }
 
-    // Top-k checks
-    int    num_topk                  = 0;
     auto   combined_topk_weights     = std::optional<torch::Tensor>();
-    float *topk_weights_ptr          = nullptr;
     float *combined_topk_weights_ptr = nullptr;
     if (topk_weights.has_value()) {
-        EP_HOST_ASSERT(topk_weights->dim() == 2 and topk_weights->is_contiguous());
-        EP_HOST_ASSERT(topk_weights->size(0) == num_tokens);
-        EP_HOST_ASSERT(topk_weights->scalar_type() == torch::kFloat32);
-        num_topk         = static_cast<int>(topk_weights->size(1));
-        topk_weights_ptr = topk_weights->data_ptr<float>();
-        combined_topk_weights =
-            torch::empty({num_combined_tokens, num_topk}, topk_weights->options());
+        combined_topk_weights = out_topk_weights.has_value()
+            ? out_topk_weights.value()
+            : torch::empty({num_combined_tokens, num_topk}, topk_weights->options());
         combined_topk_weights_ptr = combined_topk_weights->data_ptr<float>();
     }
 
@@ -1896,31 +2104,35 @@ Buffer::internode_combine(
         }
 
     // Launch data combine
-    auto combined_x = torch::empty({num_combined_tokens, hidden}, x.options());
+    auto combined_x = out.has_value()
+        ? out.value()
+        : torch::empty({num_combined_tokens, hidden}, x.options());
     internode::combine(
         at::cuda::ScalarTypeToCudaDataType(x.scalar_type()), combined_x.data_ptr(),
         combined_topk_weights_ptr, is_combined_token_in_rank.data_ptr<bool>(), x.data_ptr(),
         topk_weights_ptr, bias_ptrs[0], bias_ptrs[1], combined_rdma_head.data_ptr<int>(),
         combined_nvl_head.data_ptr<int>(), src_meta.data_ptr(),
         rdma_channel_prefix_matrix.data_ptr<int>(), rdma_rank_prefix_sum.data_ptr<int>(),
-        gbl_channel_prefix_matrix.data_ptr<int>(), num_tokens, num_combined_tokens, hidden,
+        gbl_channel_prefix_matrix.data_ptr<int>(), gbl_rank_prefix_sum.data_ptr<int>(),
+        num_tokens, num_combined_tokens, hidden,
         num_topk, rdma_buffer_ptr, rdma_buffer_ptr_hdp, config.num_max_rdma_chunked_send_tokens,
         config.num_max_rdma_chunked_recv_tokens, buffer_ptrs_gpu,
         config.num_max_nvl_chunked_send_tokens, config.num_max_nvl_chunked_recv_tokens, rank,
-        num_ranks, comm_stream, num_channels, low_latency_mode, rdma_atomic_set);
+        num_ranks, comm_stream, num_channels, low_latency_mode, rdma_atomic_set, gather);
 
     // Wait streams
     std::optional<EventHandle> event;
     if (async) {
         event = EventHandle(comm_stream);
         for (auto &t : {x, src_meta, is_combined_token_in_rank, rdma_channel_prefix_matrix,
-                        rdma_rank_prefix_sum, gbl_channel_prefix_matrix, combined_x,
-                        combined_rdma_head, combined_nvl_head}) {
+                        rdma_rank_prefix_sum, gbl_channel_prefix_matrix, gbl_rank_prefix_sum,
+                        combined_x, combined_rdma_head, combined_nvl_head}) {
             t.record_stream(comm_stream);
             if (allocate_on_comm_stream)
                 t.record_stream(compute_stream);
         }
-        for (auto &to : {topk_weights, combined_topk_weights, bias_0, bias_1}) {
+        for (auto &to : {topk_weights, combined_topk_weights, bias_0, bias_1,
+                         gather_index, gather_topk_ids, gather_weights, out, out_topk_weights}) {
             to.has_value() ? to->record_stream(comm_stream) : void();
             if (allocate_on_comm_stream)
                 to.has_value() ? to->record_stream(compute_stream) : void();

@@ -288,9 +288,15 @@ public:
                        const std::optional<torch::Tensor> &cached_recv_rdma_rank_prefix_sum,
                        const std::optional<torch::Tensor> &cached_gbl_channel_prefix_matrix,
                        const std::optional<torch::Tensor> &cached_recv_gbl_rank_prefix_sum,
-                       int expert_alignment, const Config &config,
+                       int expert_alignment, int num_worst_tokens, const Config &config,
                        std::optional<EventHandle> &previous_event, bool async,
-                       bool allocate_on_comm_stream);
+                       bool allocate_on_comm_stream,
+                       const std::optional<torch::Tensor> &scatter_x,
+                       const std::optional<torch::Tensor> &scatter_output_index,
+                       const std::optional<torch::Tensor> &scatter_m_indices,
+                       const std::optional<torch::Tensor> &scatter_topk_weights,
+                       bool drop_on_overflow,
+                       const std::optional<torch::Tensor> &scatter_stats);
 
     std::tuple<torch::Tensor, std::optional<torch::Tensor>, std::optional<EventHandle>>
     internode_combine(
@@ -298,9 +304,15 @@ public:
         const std::optional<torch::Tensor> &bias_0, const std::optional<torch::Tensor> &bias_1,
         const torch::Tensor &src_meta, const torch::Tensor &is_combined_token_in_rank,
         const torch::Tensor &rdma_channel_prefix_matrix, const torch::Tensor &rdma_rank_prefix_sum,
-        const torch::Tensor &gbl_channel_prefix_matrix, const torch::Tensor &combined_rdma_head,
-        const torch::Tensor &combined_nvl_head, const Config &config,
-        std::optional<EventHandle> &previous_event, bool async, bool allocate_on_comm_stream);
+        const torch::Tensor &gbl_channel_prefix_matrix, const torch::Tensor &gbl_rank_prefix_sum,
+        const torch::Tensor &combined_rdma_head, const torch::Tensor &combined_nvl_head,
+        const Config &config,
+        std::optional<EventHandle> &previous_event, bool async, bool allocate_on_comm_stream,
+        const std::optional<torch::Tensor> &gather_index,
+        const std::optional<torch::Tensor> &gather_topk_ids,
+        const std::optional<torch::Tensor> &gather_weights,
+        const std::optional<torch::Tensor> &out,
+        const std::optional<torch::Tensor> &out_topk_weights);
 
     void clean_low_latency_buffer(int num_max_dispatch_tokens_per_rank, int hidden,
                                   int num_experts, int quant_group_size=0, int num_topk=8);
